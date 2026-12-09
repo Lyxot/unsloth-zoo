@@ -18991,6 +18991,8 @@ def _copy_source_sidecars(src_path, path):
             continue
         if name in _PACKED_QUANT_SIDECARS:
             continue
+        if name == "unsloth_reap.json":   # describes only the folder reap_prune saved, as on torch
+            continue
         if name.startswith("model-") or name.startswith("pytorch_model"):
             continue
         suffix = source.suffix
@@ -19177,6 +19179,22 @@ def _fuse_mlx_module(module, dequantize, key=None):
         return fuse(dequantize=dequantize)
     return fuse()
 
+
+def fuse_lora_adapters(model, dequantize=False):
+    """Fold every LoRA / DoRA layer into its base weight in place (mlx-lm's fuse), like PEFT's merge_and_unload."""
+    from mlx.utils import tree_unflatten
+
+    packed_only = _packed_only_modules(model)
+    fused = [
+        (n, _fuse_mlx_module(m, dequantize and id(m) not in packed_only, key=n))
+        for n, m in model.named_modules()
+        if hasattr(m, "fuse")
+    ]
+    if fused:
+        model.update_modules(tree_unflatten(fused))
+    return model
+
+
 def _model_has_quantized_module(model):
     import mlx.nn as nn
 
@@ -19343,14 +19361,26 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
         )
 
 
+def _drop_stale_shards(path):
+    """Like transformers' save_pretrained: shards an earlier save left in this folder would shadow the new index."""
+    index = Path(path) / "model.safetensors.index.json"
+    if not index.is_file():
+        return
+    current = set(json.loads(index.read_text(encoding="utf-8"))["weight_map"].values())
+    for shard in Path(path).iterdir():
+        if re.fullmatch(r"model(-\d{5}-of-\d{5})?\.safetensors", shard.name) and shard.name not in current:
+            shard.unlink()
+
+
 def save_merged_model(model, tokenizer, path, dequantize=False,
                       quantize_unquantized=False):
     """Fuse LoRA and save an HF-style merged dir (sharded safetensors, config, tokenizer, card); dequantize=True writes
     fp16/bf16 for GGUF; quantize_unquantized is only set by merged_4bit, never inferred from dequantize=False
     (push_to_hub_merged's default, which must keep precision)."""
     from mlx_lm.utils import save_model, create_model_card, dequantize_model
-    from mlx.utils import tree_unflatten
+    from .reap import raise_if_partial_reap
 
+    raise_if_partial_reap(model)
     refuse_released_vision(model, "saving")
     if (repack := sys.modules.get(f"{__package__}.repack")) is not None:
         repack.restore_model(model)   # Fast Verify layouts are not a checkpoint format
@@ -19358,16 +19388,8 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
     path.mkdir(parents=True, exist_ok=True)
     restore_after_save = None
 
-    # Fuse LoRA weights into base model (mlx-lm pattern)
     model.eval()
-    packed_only = _packed_only_modules(model)
-    fused_linears = [
-        (n, _fuse_mlx_module(m, dequantize and id(m) not in packed_only, key=n))
-        for n, m in model.named_modules()
-        if hasattr(m, "fuse")
-    ]
-    if fused_linears:
-        model.update_modules(tree_unflatten(fused_linears))
+    fuse_lora_adapters(model, dequantize)
 
     if dequantize:
         unpacked = _unpack_hadamard_modules(model)
@@ -19417,6 +19439,7 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
 
         # Save sharded safetensors + index.json
         save_model(path, de_lora_model, donate_model=False)
+        _drop_stale_shards(path)
 
         # Save config.json
         config = _get_model_config(model)
@@ -19435,7 +19458,8 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
             is_vlm=is_vlm,
         )
 
-    _save_tokenizer(tokenizer, path)
+    if tokenizer is not None:
+        _save_tokenizer(tokenizer, path)
 
     src_path = _get_src_path(model)
     if src_path is not None:
@@ -19647,6 +19671,9 @@ def save_pretrained_merged(
             f"Unsloth: Unknown save_method {save_method!r}. "
             f"Use 'lora', 'merged_16bit', or 'merged_4bit'."
         )
+    if push_to_hub and method == "lora":
+        from .reap import raise_if_local_reap_base
+        raise_if_local_reap_base(model)
 
     if method == "lora":
         adapter_tensors = collect_mlx_lora_adapter_tensors(model)

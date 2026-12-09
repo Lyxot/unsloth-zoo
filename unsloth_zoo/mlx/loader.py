@@ -11560,6 +11560,9 @@ class FastMLXModel:
     ):
         """Apply LoRA via mlx-lm; for VLMs the language model plus optionally the vision tower (train_vision=True) and
         projector (train_projector=True); no-op when loaded with full_finetuning=True."""
+        from .reap import raise_if_unsaved_reap
+
+        raise_if_unsaved_reap(model)
         _warn_block_swap(kwargs)
         _refuse_offloaded(model, "LoRA training", needs_vision=False)
         # {} is the GPU default and means no LoftQ.
