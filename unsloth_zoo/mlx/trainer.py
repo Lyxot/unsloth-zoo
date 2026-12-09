@@ -11120,14 +11120,15 @@ class MLXDecisionTrainer:
                 # As transformers' evaluation loop: a batch's loss is its mean, and batches weigh by their rows.
                 total, rows = total + loss.item() / count * len(batch), rows + len(batch)
                 if keep:
-                    logits, targets = (np.array(value.astype(mx.float32)) for value in arrays)
+                    logits, targets = (() if value is None else np.array(value.astype(mx.float32)) for value in arrays)
                     if self.preprocess_logits_for_metrics is not None:
                         logits = np.asarray(self.preprocess_logits_for_metrics(logits, targets))
                     outputs[0].append(logits)
                     outputs[1].append(targets)
         finally:
             model.train(was_training)
-        predictions, labels = (_stack_ragged(arrays) for arrays in outputs) if keep else (None, None)
+        predictions = _stack_ragged(outputs[0]) if keep else None
+        labels = (() if isinstance(outputs[1][0], tuple) else _stack_ragged(outputs[1])) if keep else None
         metrics = {}
         if self.compute_metrics is not None:
             for name, value in self.compute_metrics(_EvalPrediction(predictions, labels)).items():
@@ -11225,11 +11226,11 @@ class MLXDecisionTrainer:
             if self._cache_follows_peak:
                 prior = mx.set_cache_limit(mx.get_peak_memory())
             MLXTrainer._setup_report_to_callbacks(reporters)
-            self._report_to = reporters._report_to_callbacks
+            self._report_to, self._report_handles = reporters._report_to_callbacks, reporters._report_to_handles
             with getattr(self.model, "training_run", contextlib.nullcontext)():
                 return self._train(resume_from_checkpoint)
         finally:
-            self._report_to = (None, None)
+            self._report_to = self._report_handles = (None, None)
             for handle, close in zip(reporters._report_to_handles, ("finish", "close")):
                 if handle is not None:
                     with contextlib.suppress(Exception):

@@ -30,7 +30,7 @@ import mlx.optimizers as optim
 import numpy as np
 from mlx.utils import tree_map
 
-from .reward import MLXRewardModel, _hf_tokenizer, _save_language_model
+from .reward import MLXRewardModel, _hf_tokenizer, _save_language_model, report_scalars
 from .trainer import (
     MLXDecisionTrainer,
     MLXTrainer,
@@ -311,15 +311,7 @@ class MLXPPOTrainer:
     def _log(self, logs):
         self.state.log_history.append({**logs, "step": self.state.global_step})
         self._event("on_log", logs=logs)
-        scalars = {name: value for name, value in logs.items() if isinstance(value, (int, float))}
-        wandb_run, tb_writer = self._report_to
-        if wandb_run is not None:
-            with contextlib.suppress(Exception):
-                wandb_run.log(scalars, step=self.state.global_step)
-        if tb_writer is not None:
-            with contextlib.suppress(Exception):
-                for name, value in scalars.items():
-                    tb_writer.add_scalar(name, value, self.state.global_step)
+        report_scalars(self._report_to, logs, self.state.global_step)
 
     def _batches(self):
         args, epoch = self.args, 0
