@@ -9677,12 +9677,25 @@ class MLXTrainer:
         comm_group = self.distributed_world
 
         if is_vlm:
-            if text_assistant_only_loss:
-                raise ValueError(
-                    "Unsloth MLX VLM: assistant_only_loss=True is not supported for "
-                    "vision-language models. Set assistant_only_loss=False, or use "
-                    "train_on_responses_only for response masking."
-                )
+            if text_assistant_only_loss and getattr(self, "_vlm_response_mask_fn", None) is None:
+                try:
+                    train_on_responses_only(self, tokenizer=processor)
+                except Exception as exc:
+                    raise ValueError(
+                        "Unsloth MLX VLM: assistant_only_loss=True could not detect the "
+                        f"chat template's user / assistant markers ({exc}). Call "
+                        "train_on_responses_only(trainer, instruction_part=..., "
+                        "response_part=..., tokenizer=processor) before training instead."
+                    ) from exc
+                self._vlm_assistant_only_mask = self._vlm_response_mask_fn
+            elif (
+                not text_assistant_only_loss
+                and getattr(self, "_vlm_response_mask_fn", None) is not None
+                and self._vlm_response_mask_fn is getattr(self, "_vlm_assistant_only_mask", None)
+            ):
+                # The flag was turned off on this trainer: drop the mask it installed, keep an explicit one.
+                self._vlm_response_mask_fn = None
+                self._vlm_assistant_only_mask = None
             _vlm_mask_fn = getattr(self, '_vlm_response_mask_fn', None)
             vlm_dataset_order = _resolve_text_dataset_order(args)
             _reject_group_by_length(vlm_dataset_order, "vlm")

@@ -423,11 +423,10 @@ def test_vlm_filter_caches_only_kept_formatted_rows():
     assert formatted_items == {1: {"text": "good"}}
 
 
-def test_vlm_prompt_completion_skips_response_mask_like_cuda():
+def test_vlm_prompt_completion_is_response_masked_like_cuda():
     from unsloth_zoo.mlx.utils import create_vlm_batches
 
-    def mask_fn(_batch):
-        raise AssertionError("CUDA VLM prompt/completion returns before response masking")
+    mask_fn = lambda batch: {"labels": [[-100, -100] + list(row[2:]) for row in batch["labels"]]}  # noqa: E731
 
     batches = create_vlm_batches(
         dataset=[{"prompt": "prompt", "completion": "completion"}],
@@ -439,7 +438,7 @@ def test_vlm_prompt_completion_skips_response_mask_like_cuda():
         dataset_order="sequential",
     )
 
-    assert batches[0]["labels"].tolist() == [[-100, 101, 102, 103]]
+    assert batches[0]["labels"].tolist() == [[-100, -100, 102, 103]]
 
 
 def test_vlm_prompt_completion_honors_completion_only_loss_false():
@@ -512,6 +511,7 @@ def test_vlm_prompt_completion_uses_top_level_image_for_bare_placeholder():
     assert _extract_vlm_pc_images(
         {"image": Image.new("RGB", (8, 8), "red")}, messages, [], image_size=16,
     ) == [Image.new("RGB", (8, 8), "red")]
+    assert _extract_vlm_pc_images({"images": [Image.new("RGB", (8, 8), "red")]}, messages, [], image_size=16) == [Image.new("RGB", (8, 8), "red")]  # TRL's layout  # noqa: E501
 
 
 def test_vlm_collate_passes_studio_top_level_image_to_processor():
@@ -7269,3 +7269,32 @@ def test_text_wrapper_rejects_images_added_by_an_eager_formatter():
             formatting_func=lambda row: {"prompt": "p", "completion": "c",
                                          "images": [row["image_path"]]},
         )
+
+
+def test_vlm_assistant_only_loss_routes_to_train_on_responses_only(monkeypatch):
+    trainer, mask = _vlm_trainer_shell_for(dataset=[{"text": "101"}]), (lambda batch: batch)
+    monkeypatch.setattr("unsloth_zoo.mlx.trainer.train_on_responses_only", lambda t, tokenizer: setattr(t, "_vlm_response_mask_fn", mask))  # noqa: E501
+    trainer.args.assistant_only_loss = True
+    trainer._prepare_data(is_vlm=True)
+    assert trainer._vlm_response_mask_fn is mask
+
+
+def test_response_masking_splits_chats_whose_generation_prompt_fuses_into_the_answer(monkeypatch):
+    import unsloth_zoo.mlx.utils as mu
+    proc = lambda gen: types.SimpleNamespace(tokenizer=lambda t, **_: {"input_ids": re.findall(r" ?[^ ]| ", t)}, apply_chat_template=lambda ms, add_generation_prompt=False, **_: "".join(f"U {m['content']}\n" if m["role"] == "user" else gen + m["content"] for m in ms) + gen * add_generation_prompt)  # noqa: E501
+    chat = {"messages": [{"role": "user", "content": "OCR"}, {"role": "assistant", "content": "Zuh"}]}
+    split = [{**chat, "prompt": chat["messages"][:1], "completion": chat["messages"][1:]}]
+    assert mu._split_vlm_chats_at_generation_prompt([chat], proc("A: ")) == split and mu._split_vlm_chats_at_generation_prompt([{**chat, "completion": []}], proc("A: ")) is None and mu._split_vlm_chats_at_generation_prompt([{**chat, "images": np.zeros((2, 2, 3))}], proc("A: ")) is None and mu._split_vlm_chats_at_generation_prompt([{**chat, "suffix": "x"}], proc("A: ")) is None and mu._split_vlm_chats_at_generation_prompt([{**chat, "images": []}, {"messages": [{"role": "user", "content": [{"type": "image", "image": None}]}, *chat["messages"][1:]], "images": ["x"]}], proc("A: "))  # "A: Z" fuses as [":", " Z"] (PaddleOCR-VL)
+    for rows, gen in (([chat, {"messages": chat["messages"] * 2}], "A: "), ([chat], "A:\n"), ([{**chat, "images": ["i"]}], "A: ")):  # multi-turn; no fused space; column images, no placeholder  # noqa: E501
+        assert mu._split_vlm_chats_at_generation_prompt(rows, proc(gen)) is None
+    [monkeypatch.setattr(mu, n, lambda *a, **k: None) for n in ("normalize_vlm_processor_chat_template", "_validate_mlx_image_input", "_validate_mlx_training_row")]  # noqa: E501
+    monkeypatch.setattr(mu, "_collate_vlm_prompt_completion_batch", lambda items, *a, **k: items)
+    assert mu._collate_vlm_batch([chat], proc("A: "), 8, 16, split_generation_prompt=True) == split
+    monkeypatch.setattr(mu, "_collate_vlm_batch", lambda *a, split_generation_prompt, **k: 1 / 0 if split_generation_prompt else {}.x)  # noqa: E501
+    [pytest.raises(e, mu._build_response_masked_vlm_batch, [chat], None, None, 8, 16, response_mask_fn=m, split_generation_prompt=s) for m, s, e in ((None, True, AttributeError), (len, True, ZeroDivisionError), (len, False, AttributeError))]  # only response masking splits, unless told not to  # noqa: E501
+    monkeypatch.setattr(mu, "_format_vlm_row_gating_audio", lambda item, f, p: f(item) if f else item)  # a row the split alone supervises:  # noqa: E501
+    monkeypatch.setattr(mu, "_snapshot_formatted_vlm_row", lambda item, _pins: item)
+    monkeypatch.setattr(mu, "_build_response_masked_vlm_batch", lambda items, *a, split_generation_prompt=True, **k: {"ok": split_generation_prompt or items[0] is not chat})  # noqa: E501
+    monkeypatch.setattr(mu, "_vlm_trainable_label_rows", lambda batch: [batch["ok"]])  # kept unless a multi-turn row may share its batch  # noqa: E501
+    calls = []
+    assert [mu._filter_trainable_vlm_indices(rows, range(2), proc("A: "), {}, 8, 16, len, formatting_func=lambda r: calls.append(r) or r)[:2] for rows in ([chat, chat], [chat, {"messages": chat["messages"] * 2}])] == [([0, 1], 0), ([1], 1)] and len(calls) == 4  # formatted once  # noqa: E501

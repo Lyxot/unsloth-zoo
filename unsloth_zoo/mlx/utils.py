@@ -7580,11 +7580,13 @@ def _extract_vlm_images(
 
 
 def _extract_vlm_pc_media(item, prompt_messages, completion_messages, image_size, size_factor=None):
-    """Extract VLM PC media with CUDA's embedded-then-top-level preference."""
+    """Extract VLM PC media, embedded first as on CUDA; an images column fills bare image placeholders (TRL)."""
     messages = (prompt_messages or []) + (completion_messages or [])
     if messages:
-        # Hide the row's images (embedded-first preference) but not its videos: no branch below recovers those.
-        if isinstance(item, dict) and item.get("images") is not None:
+        # Hide the row's images unless bare placeholders await them; never its videos.
+        if isinstance(item, dict) and item.get("images") is not None and (
+            "image" not in _vlm_vision_part_state(_clean_vlm_none_keys(messages))[0]
+        ):
             item = {
                 key: value for key, value in item.items()
                 if key in ("video", "videos")
@@ -10114,11 +10116,41 @@ def _combine_vlm_prompt_completion_inputs(
     )
 
 
+def _split_vlm_chats_at_generation_prompt(items, processor):
+    """As CUDA under response masking: single-answer chats collate as prompt / completion when the generation prompt
+    fuses into the answer's first token (PaddleOCR-VL); None otherwise."""
+    fuses = getattr(processor, "_unsloth_generation_prompt_fuses_answer", None)
+    if fuses is None:
+        try:
+            from unsloth_zoo.vision_utils import _generation_prompt_fuses_answer  # imports torch
+        except ImportError:
+            return None
+        fuses = _generation_prompt_fuses_answer(processor)
+        try:
+            processor._unsloth_generation_prompt_fuses_answer = fuses
+        except Exception:
+            pass
+    if not fuses:
+        return None
+    split = []
+    for item in items:
+        messages = item.get("messages", item.get("conversations")) if isinstance(item, dict) else None
+        roles = [m.get("role") for m in messages] if isinstance(messages, list) and all(isinstance(m, dict) for m in messages) else []  # noqa: E501
+        if not roles or roles[-1] != "assistant" or roles.count("assistant") != 1 or "prompt" in item or "completion" in item or item.get("suffix") or (  # noqa: E501
+            item.get("images") is not None and not (isinstance(item["images"], (list, tuple)) and not item["images"])
+            and "image" not in _vlm_vision_part_state(_clean_vlm_none_keys(messages))[0]
+        ):  # an images column fills only bare placeholders there
+            return None
+        split.append({**item, "prompt": messages[:-1], "completion": messages[-1:]})
+    return split
+
+
 def _collate_vlm_batch(items, processor, max_seq_length, image_size,
                        reject_mlx_valued=False,
                        formatting_func=None, ignore_token_ids=None,
                        completion_only_loss=None,
-                       return_prompt_completion=False, image_context_limit=None):
+                       return_prompt_completion=False, image_context_limit=None,
+                       split_generation_prompt=False):
     """Collates VLM samples with one processor() call (tokenize, image process, pad) after uniform image resizing and
     chat templating, mirroring the GPU UnslothVisionDataCollator."""
     normalize_vlm_processor_chat_template(processor, strict=False)
@@ -10142,6 +10174,8 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
             item = formatted
         _validate_mlx_training_row(processor, item)
         formatted_items.append(item)
+    if split_generation_prompt and formatted_items:
+        formatted_items = _split_vlm_chats_at_generation_prompt(formatted_items, processor) or formatted_items
 
     if (
         formatted_items
@@ -10333,23 +10367,23 @@ def _build_response_masked_vlm_batch(
     formatting_func=None,
     ignore_token_ids=None,
     completion_only_loss=None,
-    return_prompt_completion=False,
     yield_host_staged=False,
     reject_mlx_valued=False,
     target_width=None,
     width_policy=None,
+    split_generation_prompt=True,
 ):
     """Host-staged streams finalize in one _finalize_vlm_batch call (yield_host_staged defers it for the prefetch
     producer); response-masked streams keep the legacy order and are rejected in producer modes; target_width pads
     after expansion and masking so tails stay inert."""
-    staged, is_prompt_completion = _collate_vlm_batch(
+    staged = _collate_vlm_batch(
         items, processor, max_seq_length, image_size,
         reject_mlx_valued=reject_mlx_valued,
         formatting_func=formatting_func,
         ignore_token_ids=ignore_token_ids,
         completion_only_loss=completion_only_loss,
-        return_prompt_completion=True,
         image_context_limit=_vlm_image_context_limit(config),
+        split_generation_prompt=split_generation_prompt and response_mask_fn is not None,
     )
     staged.config = config
     # Unplanned batches keep the single-pass order, including its failure ordering: a broken batch raises before the response-mask callback.
@@ -10379,7 +10413,8 @@ def _build_response_masked_vlm_batch(
             batch_dict, config, phase="positions",
         )
 
-    if response_mask_fn is not None and not is_prompt_completion:
+    if response_mask_fn is not None:
+        # As CUDA's collator, prompt/completion rows are response-masked too, on top of their completion labels.
         # Response-mask closures act on converted, compile-prepared tensors (image-token expansion shifts positions), so
         # masking stays consumer-side and cannot be staged.
         if yield_host_staged:
@@ -10397,10 +10432,7 @@ def _build_response_masked_vlm_batch(
             response_mask_fn,
             ignore_token_ids=ignore_token_ids,
         )
-        batch_dict = _seal(batch_dict)
-        if return_prompt_completion:
-            return batch_dict, is_prompt_completion
-        return batch_dict
+        return _seal(batch_dict)
     if yield_host_staged:
         if target_width is not None:
             # Staging defers conversion, so there is no width to pad yet; the sized planner owns every endpoint and never stages.
@@ -10408,13 +10440,8 @@ def _build_response_masked_vlm_batch(
                 "Unsloth MLX VLM: a planned target_width cannot be applied to "
                 "a host-staged batch; finalize on the consumer thread first."
             )
-        if return_prompt_completion:
-            return staged, is_prompt_completion
         return staged
-    batch_dict = _seal(_finalize_vlm_batch(staged, phase=phase))
-    if return_prompt_completion:
-        return batch_dict, is_prompt_completion
-    return batch_dict
+    return _seal(_finalize_vlm_batch(staged, phase=phase))
 
 
 def _filter_trainable_vlm_indices(
@@ -10432,7 +10459,7 @@ def _filter_trainable_vlm_indices(
     """Filter VLM rows before batching, matching CUDA dataset.filter order."""
     kept_indices = []
     formatted_items = {} if formatting_func is not None else None
-    supervision = {}
+    supervision, split_rows = {}, {}
     removed = 0
     # Formatted rows are kept for the batch builder, so they outlive later reads and carry the same reuse-buffer exposure as the planner.
     media_pins = []
@@ -10440,7 +10467,7 @@ def _filter_trainable_vlm_indices(
         item = _format_vlm_row_gating_audio(
             dataset[idx], formatting_func, processor,
         )
-        batch_dict, is_prompt_completion = _build_response_masked_vlm_batch(
+        batch_dict = _build_response_masked_vlm_batch(
             [item],
             processor,
             config,
@@ -10450,7 +10477,6 @@ def _filter_trainable_vlm_indices(
             formatting_func=None,
             ignore_token_ids=ignore_token_ids,
             completion_only_loss=completion_only_loss,
-            return_prompt_completion=True,
         )
         valid_rows = _vlm_trainable_label_rows(batch_dict)
         # Removal uses the causal-shift predicate while the checker flag keeps the legacy full-row one; a 1-token row can pass one and fail the other.
@@ -10460,23 +10486,31 @@ def _filter_trainable_vlm_indices(
         else:
             first_row = labels.tolist()[0]
             checker_good = any(int(x) != -100 for x in first_row)
-        if is_prompt_completion:
-            kept_indices.append(idx)
-            supervision[idx] = checker_good
-            if formatted_items is not None:
-                formatted_items[idx] = _snapshot_formatted_vlm_row(
-                    item, _pins=media_pins,
-                )
-            continue
         if valid_rows is not None and len(valid_rows) == 1 and not valid_rows[0]:
             removed += 1
             continue
         kept_indices.append(idx)
         supervision[idx] = checker_good
+        if response_mask_fn is not None:
+            split_rows[idx] = _split_vlm_chats_at_generation_prompt([item], processor) is not None
         if formatted_items is not None:
             formatted_items[idx] = _snapshot_formatted_vlm_row(
                 item, _pins=media_pins,
             )
+    # A batch splits only if all its rows can: in a mixed dataset an eligible row needs chat-path labels too.
+    if any(split_rows.values()) and not all(split_rows.values()):
+        for idx in [i for i, eligible in split_rows.items() if eligible]:
+            item = formatted_items[idx] if formatted_items is not None else _format_vlm_row_gating_audio(dataset[idx], None, processor)  # noqa: E501
+            rows = _vlm_trainable_label_rows(_build_response_masked_vlm_batch(
+                [item], processor, config, max_seq_length, image_size, response_mask_fn=response_mask_fn,
+                ignore_token_ids=ignore_token_ids, completion_only_loss=completion_only_loss, split_generation_prompt=False,
+            ))
+            if rows is not None and len(rows) == 1 and not rows[0]:
+                kept_indices.remove(idx)
+                supervision.pop(idx)
+                if formatted_items is not None:
+                    formatted_items.pop(idx)
+                removed += 1
     _verify_vlm_media_pins(media_pins)
     return kept_indices, removed, formatted_items, supervision
 
@@ -12245,6 +12279,7 @@ def _iterate_lazy_vlm_training_batches(
             yield_host_staged=yield_host_staged,
             reject_mlx_valued=reject_mlx_valued,
             width_policy=None if yield_host_staged else width_policy,
+            split_generation_prompt=False,  # a stream cannot see which rows will share a batch
         )
 
     def _filter_stream_item(item):
@@ -12261,16 +12296,14 @@ def _iterate_lazy_vlm_training_batches(
                 "streams."
             )
         item = _format_vlm_row_gating_audio(item, formatting_func, processor)
-        batch_dict, is_prompt_completion = _build_response_masked_vlm_batch(
+        batch_dict = _build_response_masked_vlm_batch(
             [item], processor, config, max_seq_length, image_size,
             response_mask_fn=response_mask_fn,
             formatting_func=None,
             ignore_token_ids=ignore_token_ids,
             completion_only_loss=completion_only_loss,
-            return_prompt_completion=True,
+            split_generation_prompt=False,
         )
-        if is_prompt_completion:
-            return item
         valid_rows = _vlm_trainable_label_rows(batch_dict)
         if valid_rows is not None and len(valid_rows) == 1 and not valid_rows[0]:
             return None
