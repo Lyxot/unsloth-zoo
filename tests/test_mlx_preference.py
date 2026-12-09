@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import itertools
 import math
 import re
 import sys
@@ -6067,3 +6068,114 @@ def test_the_grpo_trainer_evaluates_without_changing_its_training_run(tmp_path, 
     # One table per training log and per evaluated split.
     assert "| a_Reward: 1.0000 | b_Reward: 1.0000" in printed and printed.count("Prompt | Completion | <lambda> | Advantage") == 4 + 4
 
+
+
+@pytest.mark.parametrize("normalize,clip,beta", [(False, None, 0.0), (True, (-1.0, 2.5), 0.05)])
+def test_rloo_advantages_loss_and_gradient_match_trl(normalize, clip, beta):
+    import numpy as np
+    import torch
+    import mlx.core as mx
+    from unsloth_zoo.mlx.grpo import GRPOObjective
+    from unsloth_zoo.mlx.rloo import rloo_advantages, rloo_terms
+
+    g = torch.Generator().manual_seed(0)
+    per_func, kl, weights = torch.randn(9, 2, generator=g) * 2, torch.randn(9, generator=g) * 3, torch.tensor([1.0, 0.5])
+    per_func[4] = per_func[6] = per_func[7] = float("nan")  # one unscorable sibling; a group left with one scorable row
+    per_func[1, 0] = float("nan")
+    # TRL 1.19 RLOOTrainer._generate_and_score_completions
+    rewards = (per_func * weights).nansum(1)
+    rewards[torch.isnan(per_func).all(1)] = float("nan")
+    rewards = rewards.clamp(*clip) if clip else rewards
+    rewards = rewards - beta * kl
+    grouped = rewards.view(-1, 3)
+    counts, total = (~torch.isnan(grouped)).sum(1, keepdim=True), torch.nansum(grouped, 1, keepdim=True)
+    want = rewards - ((total - grouped) / (counts - 1)).view(-1)
+    if normalize:
+        want = (want - torch.nanmean(want)) / (want[~torch.isnan(want)].std() + 1e-4)
+    want = torch.nan_to_num(want)
+    got, stats = rloo_advantages(per_func.numpy(), weights.tolist(), 3, kl=kl.numpy(), beta=beta, reward_clip_range=clip, normalize=normalize)  # noqa: E501
+    assert np.allclose(got, want.numpy(), atol=1e-5) and got[4] == got[8] == 0 and got[3] != 0
+    raw = (per_func * weights).nansum(1)[~torch.isnan(per_func).all(1)]
+    assert stats["reward"] == pytest.approx(raw.mean().item(), rel=1e-5) and stats["reward_std"] == pytest.approx(raw.std().item(), rel=1e-5)  # noqa: E501
+    # TRL's _compute_loss with CUDA Unsloth's ratio cap; rows 0 and 1 overflow float32, row 2 is masked.
+    new = torch.randn(9, 5, generator=g) * 0.3 - 2
+    old = new + 0.4 * torch.randn(9, 5, generator=g)
+    old[:2] -= 40  # row 1's advantage is made positive below
+    mask = (torch.rand(9, 5, generator=g) > 0.3).float()
+    mask[2] = 0
+    advantages = want.clone()
+    advantages[0], advantages[1] = -abs(advantages[0]) - 0.5, abs(advantages[1]) + 0.5
+    leaf = new.clone().requires_grad_()
+    log_ratio = (leaf * mask).sum(1) - (old * mask).sum(1)
+    cap = torch.where(advantages > 0, torch.tensor(0.28).log1p(), torch.tensor(44.361419677734375))
+    coef_1 = torch.exp(torch.minimum(log_ratio, cap))
+    loss = -torch.min(coef_1 * advantages, coef_1.clamp(0.8, 1.28) * advantages).mean()
+    loss.backward()
+    objective = GRPOObjective("grpo", 0.0, 0.2, 0.28)
+    as_mx = lambda t: mx.array(t.detach().numpy())  # noqa: E731
+    A, M, O = as_mx(advantages), as_mx(mask), as_mx(old)
+    mean = lambda values: rloo_terms(objective, values, A, M, old=O)[0].mean()  # noqa: E731
+    assert mean(as_mx(new)).item() == pytest.approx(loss.item(), rel=1e-5) and math.isfinite(loss.item())
+    assert np.allclose(np.array(mx.grad(mean)(as_mx(new))), leaf.grad.numpy(), rtol=1e-4, atol=1e-6)
+    ratio = np.array(rloo_terms(objective, as_mx(new), A, M, old=O)[1])[1:, 0]  # uncapped, for the clip metrics
+    assert np.allclose(ratio, log_ratio[1:].exp().detach().numpy(), rtol=1e-4) and ratio[0] > 1.28
+    # Old log-probs a first pass has not kept yet are the step's own: a ratio of exactly 1.
+    unknown, known = (rloo_terms(objective, as_mx(new), A, M, old=(O, mx.array(flag)))[1] for flag in (False, True))
+    assert np.allclose(np.array(unknown), 1.0) and np.allclose(np.array(known), np.array(rloo_terms(objective, as_mx(new), A, M, old=O)[1]))  # noqa: E501
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_rloo_plan_penalizes_each_reward_by_its_completions_kl(monkeypatch, masked):
+    import numpy as np
+    import mlx.core as mx
+    from functools import partial
+    from unsloth_zoo.mlx import generate as generate_module
+    from unsloth_zoo.mlx.grpo import GRPOSampling, create_grpo_batch_plan
+    from unsloth_zoo.mlx.rloo import RLOOBatchPlan, rloo_advantages
+
+    sizes, rewards = (4, 17, 30, 43), [0.0, 1.0, 3.0, 1.0]
+    model = type("Model", (), {"__call__": lambda self, ids: ids.astype(mx.float32)[..., None] * mx.arange(16).astype(mx.float32) * 0.01})()  # noqa: E501
+    reference = types.SimpleNamespace(forward=lambda model, batch, lengths, *, response_scorer: response_scorer(model, batch, lengths) - 0.1)  # noqa: E501
+    monkeypatch.setattr(generate_module, "generate_batch", lambda model, tokenizer, requests, defaults=None: [types.SimpleNamespace(token_ids=[3 + row] * sizes[row], finish_reason="length", capped=row != 2) for row in range(len(requests))])  # noqa: E501
+    plan = create_grpo_batch_plan(
+        [{"prompt": "a" * n} for n in (130, 170)], DecodingTokenizer(), num_generations=2, batch_size=2,
+        steps_per_generation=2, num_iterations=1, grad_accum=2, sampling=GRPOSampling(max_tokens=60),
+        max_seq_length=256, shuffle=False, num_batches=2, plan_class=partial(RLOOBatchPlan, beta=0.5),
+        mask_truncated_completions=masked,
+    )
+    plan.bind(model, [lambda completion_ids, **_: rewards], reference_policy=reference, trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))  # noqa: E501
+    # Policy minus reference is 0.1 at every position, so each KL counts completion tokens only; masking leaves
+    # the one a vLLM stop string ended.
+    kl = 0.1 * np.array(sizes) * [not masked or row == 2 for row in range(4)]
+    want = dict(zip(sizes, rloo_advantages(np.array(rewards)[:, None], [1.0], 2, kl=kl, beta=0.5)[0]))
+    got = {int(end - start): float(a) for batch in (plan[0], plan[1]) for (start, end), a in zip(np.array(batch[1]), np.array(batch[3]))}  # noqa: E501
+    assert got == pytest.approx(want, abs=1e-5) and plan.pop_metrics()["kl"] == pytest.approx(0.1, rel=1e-5)
+
+
+@pytest.mark.parametrize("beta", [0.0, 0.05])
+def test_the_rloo_trainer_trains_with_its_own_loss_and_plan(tmp_path, monkeypatch, beta):
+    from unsloth_zoo.mlx.grpo import grpo_prefix_grouping
+    from unsloth_zoo.mlx.rloo import RLOOBatchPlan, make_rloo_loss_fn
+    from unsloth_zoo.mlx.trainer import MLXRLOOConfig, MLXRLOOTrainer
+
+    [monkeypatch.setenv(f"UNSLOTH_GRPO_{name}", value) for name, value in (("KL_CAP", "x"), ("ROLLOUT_LOGPROBS_AS_OLD", "1"), ("LOSS_AGGREGATION", "prompt"), ("PREFIX_GROUPER", "1"))]  # GRPO's loss settings never reach this trainer  # noqa: E501
+    common = {key: value for key, value in _generation_common(tmp_path, max_steps=2, num_generations=2, max_completion_length=4).items() if not key.startswith(("generat", "num_generation_", "eval_steps"))}  # noqa: E501
+    scores = itertools.count()  # distinct rewards, so no micro-batch is skipped for zero advantages
+    trainer = MLXRLOOTrainer(_tiny_model(lora=True), DecodingTokenizer(), _grpo_rows(), eval_dataset=_grpo_rows()[:2], reward_funcs=lambda completions, **_: [float(next(scores)) for _ in completions], args=MLXRLOOConfig(**common, beta=beta, per_device_eval_batch_size=2, eval_steps=2))  # noqa: E501
+    assert dataclasses.replace(trainer.args, steps_per_generation=None).beta == beta  # nor its refusals the resolved values
+    assert grpo_prefix_grouping(MLXRLOOConfig(**common, loss_type="bnpo", prefix_grouper=True), objective=trainer._objective(trainer.args))  # noqa: E501
+    ran, advantaged = [], []
+
+    def counted(*args, **kwargs):
+        loss_fn = make_rloo_loss_fn(*args, **kwargs)
+        run = lambda *a, **k: ran.append(kwargs.get("differentiated", True)) or loss_fn(*a, **k)  # noqa: E731
+        run.__dict__.update(loss_fn.__dict__)
+        return run
+
+    monkeypatch.setattr("unsloth_zoo.mlx.rloo.make_rloo_loss_fn", counted)
+    monkeypatch.setattr(RLOOBatchPlan, "_advantages", lambda self, *a, f=RLOOBatchPlan._advantages: advantaged.append(self.beta) or f(self, *a))  # noqa: E501
+    assert _run_generation_trainer(trainer, monkeypatch, [])["train_steps"] == 2
+    assert {True, False} <= set(ran) and set(advantaged) == {beta}  # training and evaluation losses ran
+    assert any("eval_loss" in entry for entry in trainer.state.log_history)
+    assert trainer._preference_reference_provenance["objective"] == "rloo"  # a GRPO run refuses to resume it
+    assert any("kl" in entry for entry in trainer.state.log_history) == (beta != 0)

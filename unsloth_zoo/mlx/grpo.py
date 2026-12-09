@@ -1725,15 +1725,20 @@ class GRPOBatchPlan:
         return [_VLLMRollout(output.outputs[0], self.eos_id, self._max_tokens[prompt], head)
                 for output, prompt in zip(outputs, prompts)]
 
-    def _finish_generation(self, visit, prompts, read, encoded, results):
+    def _cut(self, results):
+        """Each result's completion ids and whether its reply was truncated."""
         cut = [
             cut_completion(result.token_ids, result.finish_reason, eos_id=self.eos_id, pad_id=self.pad_id)
             for result in results
         ]
+        return [(ids, flag and getattr(result, "capped", True)) for (ids, flag), result in zip(cut, results)]
+
+    def _finish_generation(self, visit, prompts, read, encoded, results):
+        cut = self._cut(results)
         completion_ids = [ids for ids, _ in cut]
         rollout = self._rollout_logps(prompts, results, completion_ids) if self.rollout_old or self.sampler_logps else None
         heads = self._rollout_heads(prompts, results) if self.sampler_head else None
-        truncated = np.array([flag and getattr(result, "capped", True) for (_, flag), result in zip(cut, results)], dtype=bool)
+        truncated = np.array([flag for _, flag in cut], dtype=bool)
         rows = [read[prompt] for prompt in prompts]
         texts = [self._decode(ids) for ids in completion_ids]
         lengths = np.array([len(ids) for ids in completion_ids])
@@ -1754,9 +1759,7 @@ class GRPOBatchPlan:
             self._reward_funcs, rows, prompts=reward_prompts, completions=completions,
             completion_ids=completion_ids, trainer_state=self._trainer_state,
         )
-        advantages, reward_stats = group_advantages(
-            rewards, self._reward_weights, self.num_generations, self.scale_rewards,
-        )
+        advantages, reward_stats = self._advantages(rewards, truncated)
         self._record_generation(lengths, truncated, rewards, reward_stats)
         kept = ~truncated if self.mask_truncated_completions else np.ones_like(truncated)
         weights = None
@@ -1898,6 +1901,10 @@ class GRPOBatchPlan:
             rows.append((np.concatenate([np.full((pad, ids.shape[1]), -1, np.int32), ids.astype(np.int32)]),
                          np.concatenate([np.zeros((pad, ids.shape[1]), np.float32), logps.astype(np.float32)])))
         return rows
+
+    def _advantages(self, rewards, truncated):
+        """Per-row advantages, in generation order, and the reward statistics logged for them."""
+        return group_advantages(rewards, self._reward_weights, self.num_generations, self.scale_rewards)
 
     def _reencode(self, prompt, row):
         encoded = _encode_grpo_prompt(self._tokenizer, row, self._processor, vision=True)
@@ -2153,7 +2160,7 @@ def create_grpo_batch_plan(
     prefix_grouping=False,
     first_pass_old_logps=False,
     rollout_logprobs_as_old=False, sampler_logprobs=False, score_old_logps=False, sampler_head=0,
-    untruncated_logprobs=False, truncated_support=None, retained_rs=None, vllm_placeholders=None,
+    untruncated_logprobs=False, truncated_support=None, retained_rs=None, vllm_placeholders=None, plan_class=None,
 ):
     """Encode prompts once; TRL RepeatSampler schedule; batch_size counts completions;
     group_by_length sorts rows by length within each optimizer step; skip_zero_advantage puts
@@ -2201,7 +2208,7 @@ def create_grpo_batch_plan(
             f"Unsloth MLX GRPO: the dataset has {len(prompt_ids)} prompt(s), fewer "
             f"than the {chunk} one generation samples from."
         )
-    return GRPOBatchPlan(
+    return (plan_class or GRPOBatchPlan)(
         dataset, tokenizer, prompt_ids, max_tokens, schedule,
         cycle_length=cycle_length, num_generations=num_generations,
         batch_size=batch_size, steps_per_generation=steps_per_generation,
@@ -2226,7 +2233,7 @@ def create_grpo_eval_plan(
     score_temperature=None, scale_rewards="group", mask_truncated_completions=False,
     with_reference=False, max_prompt_length=None, seed=None, processor=None, model_config=None,
     rollout_logprobs_as_old=False, sampler_logprobs=False, sampler_head=0, untruncated_logprobs=False,
-    truncated_support=None, vllm_placeholders=None,
+    truncated_support=None, vllm_placeholders=None, plan_class=None,
 ):
     """TRL's eval RepeatSampler order, one generation per batch_size completions (last batch may be short), on its own
     seed stream without advancing num_input_tokens_seen; no ScaleRL sample weights, as CUDA Unsloth weights training only."""
@@ -2242,7 +2249,7 @@ def create_grpo_eval_plan(
     score_temperature = sampling.temperature if score_temperature is None else score_temperature
     # Training's own decision on the same sampling: eval scores the loss training optimizes.
     rollout_old = bool(rollout_logprobs_as_old)
-    return GRPOBatchPlan(
+    return (plan_class or GRPOBatchPlan)(
         dataset, tokenizer, prompt_ids, max_tokens, schedule,
         cycle_length=len(schedule), num_generations=num_generations,
         batch_size=batch_size, steps_per_generation=1, num_iterations=1,
@@ -2516,6 +2523,7 @@ def grpo_layout_options(objective, *, distributed=False):
 
 def grpo_prefix_grouping(
     config, *, distributed=False, model=None, announced=None, hint=True, score_centering=0, truncated_support=None,
+    objective=None,
 ):
     """Whether whole groups per micro-batch keep every step's gradient, draw no per-row noise, and fit model. Warns, on
     every rank, why a requested prefix_grouper is refused, or, when off and given hint, prints that model and config
@@ -2523,9 +2531,10 @@ def grpo_prefix_grouping(
     if not config.prefix_grouper and model is None:
         return False
     batch_size, size = config.per_device_train_batch_size, config.num_generations
+    objective = objective or grpo_objective(config)
     checks = (
-        (config.loss_type == "bnpo", "loss_type='bnpo' normalizes each micro-batch by its own tokens"),
-        (grpo_objective(config).scores_entropy, "entropies are scored on the full logits"),
+        (objective.loss_type == "bnpo", "loss_type='bnpo' normalizes each micro-batch by its own tokens"),
+        (objective.scores_entropy, "entropies are scored on the full logits"),
         (score_centering, "score centering scores the full logits"),
         (truncated_support, "kept-set scoring scores the full logits"),
         (batch_size % size, f"per_device_train_batch_size={batch_size} holds no whole groups of num_generations={size}"),
@@ -2854,7 +2863,7 @@ def resolve_grpo_config(config):
         )
     if config.mask_truncated_completions is None:
         config.mask_truncated_completions = False
-    if getattr(config, "rollout_logprobs_as_old", None) is None:
+    if config.trains_grpo_loss and getattr(config, "rollout_logprobs_as_old", None) is None:
         config.rollout_logprobs_as_old = os.environ.get("UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD", "0") == "1"
     if config.rollout_logprobs_as_old and config.loss_type == "vespo":
         warnings.warn(
@@ -2910,9 +2919,10 @@ def resolve_grpo_config(config):
             "Unsloth MLX GRPO: num_generations must be at least 2, since advantages "
             "compare completions within a group."
         )
-    _resolve_scalerl_options(config)
+    if config.trains_grpo_loss:
+        _resolve_scalerl_options(config)
+        grpo_objective(config)
     _resolve_prefix_grouper(config)
-    grpo_objective(config)
     grpo_sampling(config)
 
 

@@ -1801,6 +1801,8 @@ class MLXTrainingConfig:
             "alpha",
             "shared_prompt_forward",
             "shared_prompt_min_token_ratio",
+            "normalize_advantages",
+            "reward_clip_range",
         }
         _field_names = {field.name for field in config_fields}
         copied_all_fields = (_field_names - _appended_fields) <= set(provided)
@@ -1931,6 +1933,7 @@ class MLXGRPOConfig(MLXTrainingConfig):
     """TRL 0.24 GRPOConfig fields with CUDA Unsloth defaults; top_k/min_p None disable filters;
     max_prompt_length only warns; UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD=1 enables old-logps."""
 
+    trains_grpo_loss = True  # False: GRPO's loss options and environment variables are not read
     num_generations: int = field(default=8, kw_only=True)
     max_prompt_length: int | None = field(default=None, kw_only=True)
     max_completion_length: int = field(default=256, kw_only=True)
@@ -6259,7 +6262,8 @@ class MLXTrainer:
                     )
                 if preference_kind in ("kto", "grpo"):
                     resume_provenance = dict(resume_provenance)
-                    if resume_provenance.pop("objective", None) != preference_kind:
+                    expected = getattr(self, "checkpoint_objective", preference_kind)
+                    if resume_provenance.pop("objective", None) != expected:
                         raise ValueError(
                             f"Unsloth MLX {preference_kind.upper()}: checkpoint "
                             "objective does not match."
@@ -6419,24 +6423,15 @@ class MLXTrainer:
                     f"loss_type={objective.loss_types[0]})."
                 )
             elif preference_kind == "grpo":
-                objective = grpo_objective(
-                    args, rollout_logps_as_old=batches.rollout_old,
-                    importance_sampling=bool(args.vllm_importance_sampling_correction) and batches.sampler_logps,
-                    score_centering=batches.sampler_head, truncated_support=batches.truncated_support,
-                )
                 if _reference is None:
                     _reference = self._build_reference(model, resume_provenance=None)
                 reference_policy, provenance = _reference
-                self._preference_reference_provenance = {**provenance, "objective": "grpo"}
+                self._preference_reference_provenance = {**provenance, "objective": self.checkpoint_objective}
                 _sampling_reference = reference_policy
                 _returns_step_logps = batches.needs_step_logps
-                loss_fn = (make_grpo_cce_loss_fn(model, objective, report_logps=_returns_step_logps)
-                           if args.use_cce else make_grpo_loss_fn(objective, report_logps=_returns_step_logps))
+                loss_fn, preference_eval_fn, description = self._grpo_loss_fns(model, args, batches)
                 use_cce = hasattr(loss_fn, "_unsloth_cce_backend")
-                _main_print(
-                    f"Unsloth: Using GRPO loss (beta={objective.beta}, "
-                    f"loss_type={objective.loss_type})."
-                )
+                _main_print(f"Unsloth: Using {description}.")
             elif preference_kind == "cpo":
                 objective = resolve_preference_objective(
                     "cpo",
@@ -6486,11 +6481,7 @@ class MLXTrainer:
                 model, enabled=bool(getattr(args, "disable_dropout", True)),
             )
             # Not the training loss: that one normalizes across a window.
-            if preference_kind == "grpo":
-                preference_eval_fn = make_grpo_eval_fn(
-                    objective, scorer=loss_fn._unsloth_grpo_scorer,
-                )
-            else:
+            if preference_kind != "grpo":
                 preference_eval_fn = make_preference_eval_fn(
                     objective, reference_policy=_sampling_reference,
                     model=model if args.use_cce else None,
@@ -7307,18 +7298,7 @@ class MLXTrainer:
                 def _create_eval_batches(eval_dataset, _split_name=None):
                     """Build evaluation batches for one dataset split."""
                     if self.preference_kind == "grpo":
-                        plan = create_grpo_eval_plan(
-                            eval_dataset, self.tokenizer,
-                            num_generations=args.num_generations, batch_size=eval_batch_size,
-                            max_seq_length=args.max_seq_length, scale_rewards=args.scale_rewards,
-                            mask_truncated_completions=args.mask_truncated_completions,
-                            with_reference=self._uses_reference(args),
-                            max_prompt_length=args.max_prompt_length, seed=args.seed,
-                            **self._grpo_vision_options(),
-                            # Training's own rollout settings, as TRL fixes its generation settings when it starts.
-                            **(getattr(self, "_grpo_rollout_settings", None)
-                               or self._grpo_rollout_options(args, objective.score_centering, objective.truncated_support)),
-                        )
+                        plan = self._create_grpo_eval_plan(eval_dataset, eval_batch_size, batches)
                         plan.bind(
                             model, self.reward_funcs, trainer_state=self.state,
                             reward_weights=args.reward_weights,
@@ -10246,6 +10226,7 @@ class MLXGRPOTrainer(MLXTrainer):
 
     config_class = MLXGRPOConfig
     preference_kind = "grpo"
+    checkpoint_objective = "grpo"  # trainers built on the GRPO machinery do not share checkpoints
 
     def __init__(self, *args, reward_funcs, reward_processing_classes=None, **kwargs):
         self.reward_funcs = grpo_reward_funcs(reward_funcs, reward_processing_classes)
@@ -10287,9 +10268,10 @@ class MLXGRPOTrainer(MLXTrainer):
                 "differs from the one being trained and GRPO samples on MLX."
             )
         self._grpo_vllm = engine is not None and adapted and shared
-        if self._grpo_vllm and args.vllm_importance_sampling_correction is None:
-            args.vllm_importance_sampling_correction = not grpo_vllm_bans_tokens(args)
-        grpo_warn_unreplayed_penalties(args, self._grpo_vllm)
+        if args.trains_grpo_loss:
+            if self._grpo_vllm and args.vllm_importance_sampling_correction is None:
+                args.vllm_importance_sampling_correction = not grpo_vllm_bans_tokens(args)
+            grpo_warn_unreplayed_penalties(args, self._grpo_vllm)
         max_tokens = grpo_sampling(args).max_tokens
         if max_tokens >= args.max_seq_length:
             raise ValueError(
@@ -10307,6 +10289,36 @@ class MLXGRPOTrainer(MLXTrainer):
 
     def _uses_reference(self, args):
         return float(args.beta) != 0.0
+
+    def _grpo_loss_fns(self, model, args, plan):
+        """The training loss, the per-batch evaluation loss, and how the run announces them."""
+        objective = grpo_objective(
+            args, rollout_logps_as_old=plan.rollout_old,
+            importance_sampling=bool(args.vllm_importance_sampling_correction) and plan.sampler_logps,
+            score_centering=plan.sampler_head, truncated_support=plan.truncated_support,
+        )
+        report_logps = plan.needs_step_logps
+        loss_fn = (make_grpo_cce_loss_fn(model, objective, report_logps=report_logps)
+                   if args.use_cce else make_grpo_loss_fn(objective, report_logps=report_logps))
+        return (
+            loss_fn, make_grpo_eval_fn(objective, scorer=loss_fn._unsloth_grpo_scorer),
+            f"GRPO loss (beta={objective.beta}, loss_type={objective.loss_type})",
+        )
+
+    def _create_grpo_eval_plan(self, dataset, batch_size, train_plan):
+        args = self.args
+        return create_grpo_eval_plan(
+            dataset, self.tokenizer,
+            num_generations=args.num_generations, batch_size=batch_size,
+            max_seq_length=args.max_seq_length, scale_rewards=args.scale_rewards,
+            mask_truncated_completions=args.mask_truncated_completions,
+            with_reference=self._uses_reference(args),
+            max_prompt_length=args.max_prompt_length, seed=args.seed,
+            **self._grpo_vision_options(),
+            # Training's own rollout settings, as TRL fixes its generation settings when it starts.
+            **(getattr(self, "_grpo_rollout_settings", None)
+               or self._grpo_rollout_options(args, train_plan.sampler_head, train_plan.truncated_support)),
+        )
 
     def _grpo_vllm_params(self, plan):
         """Rollout SamplingParams kwargs when this GRPO run samples through the model's vLLM engine, else None."""
@@ -10329,25 +10341,46 @@ class MLXGRPOTrainer(MLXTrainer):
         # The off-policy mask reads the native engine's log-probs only where centering already records them.
         return reads or (self._grpo_vllm or bool(centering)) and objective.off_policy_mask_threshold is not None
 
-    def _grpo_rollout_options(self, args, centering, support):
+    def _grpo_sampling_options(self, args):
         from .vllm_utils import image_placeholders
 
+        return dict(sampling=grpo_sampling(args, self._grpo_vllm),
+                    vllm_placeholders=image_placeholders(self.model) if self._grpo_vllm else None)
+
+    def _grpo_rollout_options(self, args, centering, support):
         return dict(
-            sampling=grpo_sampling(args, self._grpo_vllm), score_temperature=args.temperature,
+            **self._grpo_sampling_options(args), score_temperature=args.temperature,
             rollout_logprobs_as_old=args.rollout_logprobs_as_old,
             sampler_logprobs=self._grpo_reads_sampler(args, centering), sampler_head=centering,
             untruncated_logprobs=grpo_untruncated_logprobs(args), truncated_support=support,
-            vllm_placeholders=image_placeholders(self.model) if self._grpo_vllm else None,
         )
 
-    def _create_grpo_plan(self, dataset, num_batches, num_epochs):
-        args = self.args
-        if args.dataset_order != "default" or args.preserve_dataset_order:
-            raise ValueError(
-                "Unsloth MLX GRPO: prompts are ordered as TRL's RepeatSampler orders "
-                "them; set shuffle_dataset=False for dataset order."
-            )
-        vision = self._grpo_vision_options()
+    def _grpo_plan_options(self, args):
+        """create_grpo_batch_plan's options for this run, apart from its dataset, tokenizer and length."""
+        return dict(
+            num_generations=args.num_generations,
+            batch_size=args.per_device_train_batch_size,
+            steps_per_generation=args.steps_per_generation,
+            num_iterations=args.num_iterations,
+            grad_accum=args.gradient_accumulation_steps,
+            max_seq_length=args.max_seq_length, scale_rewards=args.scale_rewards,
+            mask_truncated_completions=args.mask_truncated_completions,
+            with_reference=self._uses_reference(args),
+            max_prompt_length=args.max_prompt_length, shuffle=args.shuffle_dataset,
+            seed=args.seed,
+            # =1 scores every old log-prob in a forward of its own, whose dropout or NEFTune noise moves a first ratio off 1.
+            first_pass_old_logps=not grpo_scores_old_apart(),
+            **self._grpo_vision_options(), **self._grpo_loss_plan_options(args),
+        )
+
+    def _grpo_prefix_grouping(self, args, **scoring):
+        return grpo_prefix_grouping(
+            args, distributed=getattr(self, "distributed_world_size", 1) > 1, model=self.model,
+            announced=vars(self).setdefault("_grpo_prefix_announced", set()), hint=self.is_main_process, **scoring,
+        )
+
+    def _grpo_loss_plan_options(self, args):
+        """The plan options that follow the loss; a trainer with its own loss reads none of GRPO's settings here."""
         support = grpo_truncated_support(args, vllm=self._grpo_vllm)
         centering = grpo_score_centering_k(args, vllm=self._grpo_vllm, kept_set=support is not None)
         self._grpo_rollout_settings = self._grpo_rollout_options(args, centering, support)
@@ -10357,33 +10390,27 @@ class MLXGRPOTrainer(MLXTrainer):
             args, rollout_logps_as_old=bypass,
             importance_sampling=bool(args.vllm_importance_sampling_correction) and settings["sampler_logprobs"] and not bypass,
         )
-        plan = create_grpo_batch_plan(
-            dataset, self.tokenizer, num_generations=args.num_generations,
-            batch_size=args.per_device_train_batch_size,
-            steps_per_generation=args.steps_per_generation,
-            num_iterations=args.num_iterations,
-            grad_accum=args.gradient_accumulation_steps,
-            max_seq_length=args.max_seq_length, scale_rewards=args.scale_rewards,
-            mask_truncated_completions=args.mask_truncated_completions,
-            with_reference=self._uses_reference(args),
-            max_prompt_length=args.max_prompt_length, shuffle=args.shuffle_dataset,
-            seed=args.seed, num_batches=num_batches, num_epochs=num_epochs, **settings,
-            retained_rs=grpo_retained_rs(args, objective),
+        return dict(
+            **settings, retained_rs=grpo_retained_rs(args, objective),
             # A noisy training forward would score pi_old with the step's own noise draw.
             score_old_logps=bool(args.vllm_importance_sampling_correction) and (
                 grpo_stochastic_forward(self.model, args) or grpo_scores_old_apart()
             ),
-            **vision, **grpo_layout_options(
-                objective, distributed=getattr(self, "distributed_world_size", 1) > 1,
-            ),
+            **grpo_layout_options(objective, distributed=getattr(self, "distributed_world_size", 1) > 1),
             sample_weighting=grpo_sample_weighting(args),
-            prefix_grouping=grpo_prefix_grouping(
-                args, distributed=getattr(self, "distributed_world_size", 1) > 1, model=self.model,
-                announced=vars(self).setdefault("_grpo_prefix_announced", set()),
-                hint=self.is_main_process, score_centering=centering, truncated_support=support,
-            ),
-            # =1 scores every old log-prob in a forward of its own, whose dropout or NEFTune noise moves a first ratio off 1.
-            first_pass_old_logps=not grpo_scores_old_apart(),
+            prefix_grouping=self._grpo_prefix_grouping(args, score_centering=centering, truncated_support=support),
+        )
+
+    def _create_grpo_plan(self, dataset, num_batches, num_epochs):
+        args = self.args
+        if args.dataset_order != "default" or args.preserve_dataset_order:
+            raise ValueError(
+                "Unsloth MLX GRPO: prompts are ordered as TRL's RepeatSampler orders "
+                "them; set shuffle_dataset=False for dataset order."
+            )
+        plan = create_grpo_batch_plan(
+            dataset, self.tokenizer, num_batches=num_batches, num_epochs=num_epochs,
+            **self._grpo_plan_options(args),
         )
         grpo_warn_full_vocabulary_scoring(args, plan)
         # A resumed run generates at once, so its widths are planned from there.
@@ -11499,3 +11526,17 @@ class MLXDecisionTrainer:
         self._log(metrics)
         self._event("on_train_end")
         return MLXTrainOutput(metrics)
+
+
+_SUBCLASSED_TRAINERS = {
+    "MLXRLOOConfig": "rloo", "MLXRLOOTrainer": "rloo",
+}
+
+
+def __getattr__(name):
+    # These live in modules that import this one, so they load on first use.
+    if name in _SUBCLASSED_TRAINERS:
+        import importlib
+
+        return getattr(importlib.import_module(f"{__package__}.{_SUBCLASSED_TRAINERS[name]}"), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
