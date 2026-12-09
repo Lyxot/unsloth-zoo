@@ -6141,7 +6141,12 @@ def _tokenize_mlx_prompt_completion_row(
     )
 
 
-def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None):
+# assistant_only_loss value for on-policy GKD: labels also start after the final turn's generation prompt, where TRL's
+# GKD collator starts them, so the sampler regenerates from TRL's prompt (not an assistant header the template supervises).
+ASSISTANT_ONLY_AFTER_GENERATION_PROMPT = "after_generation_prompt"
+
+
+def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None, after_generation_prompt=False):
     """Tokenize one conversational row with chat-template assistant masks."""
     messages = (
         item if _looks_like_mlx_chat_messages(item)
@@ -6177,6 +6182,14 @@ def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None):
         _apply_mlx_text_label_masks(input_ids, assistant_mask=assistant_mask)
         if assistant_mask is not None else None
     )
+    if after_generation_prompt and labels is not None and messages[-1].get("role") == "assistant":
+        prompt_ids = _apply_mlx_chat_template_ids(
+            tokenizer, messages[:-1], state, tokenize=True,
+            tools=_mlx_row_tools(item), **{**template_kwargs, "add_generation_prompt": True},
+        )
+        # The prompt's last token may merge with the answer's first text, and is then masked, as in TRL.
+        if input_ids[:max(len(prompt_ids) - 1, 0)] == prompt_ids[:-1]:
+            labels = [-100] * len(prompt_ids) + list(labels[len(prompt_ids):])
     return input_ids, labels
 
 
@@ -6207,7 +6220,10 @@ def _prepare_labeled_text_dataset(
                 assistant_only_loss=assistant_only_loss,
             )
             if tokenized is None and assistant_only_loss:
-                tokenized = _tokenize_mlx_assistant_messages_row(tokenizer, row)
+                tokenized = _tokenize_mlx_assistant_messages_row(
+                    tokenizer, row,
+                    after_generation_prompt=assistant_only_loss == ASSISTANT_ONLY_AFTER_GENERATION_PROMPT,
+                )
             if tokenized is None and assistant_only_loss:
                 raise ValueError(
                     "You set `assistant_only_loss=True`, but the dataset is not "
@@ -13750,7 +13766,10 @@ def _iter_lazy_tokenized_text_rows(
                     state=state,
                 )
                 if labeled is None and assistant_only_loss:
-                    labeled = _tokenize_mlx_assistant_messages_row(tokenizer, row, state=state)
+                    labeled = _tokenize_mlx_assistant_messages_row(
+                        tokenizer, row, state=state,
+                        after_generation_prompt=assistant_only_loss == ASSISTANT_ONLY_AFTER_GENERATION_PROMPT,
+                    )
             if labeled is not None:
                 ids, labels = labeled
                 if max_seq_length is not None:
