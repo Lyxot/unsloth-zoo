@@ -49,31 +49,26 @@ class AdEMAMix(optim.Optimizer):
         self.t_beta3 = t_beta3 or None
 
     def init_single(self, parameter, state):
-        state["m1"] = mx.zeros_like(parameter)
-        state["m2"] = mx.zeros_like(parameter)
-        state["nu"] = mx.zeros_like(parameter)
+        # Float32 moments for any weight dtype: bfloat16 rounds beta2 = 0.999 to 1, so nu would never decay.
+        for key in ("m1", "m2", "nu"):
+            state[key] = mx.zeros(parameter.shape, mx.float32)
 
     def apply_single(self, gradient, parameter, state):
-        lr = self.learning_rate.astype(gradient.dtype)
+        gradient = gradient.astype(mx.float32)
+        lr = self.learning_rate.astype(mx.float32)
         b1, b2, b3 = self.betas
         # The step is an array under mx.compile, so the warmups use mx ops.
         step = self.step.astype(mx.float32)
         alpha = self.alpha
         if self.t_alpha is not None:
             alpha = mx.minimum(step * alpha / self.t_alpha, alpha)
-        c3 = 1 - b3
         if self.t_beta3 is not None and 0.0 < b1 and 0.0 < b3:
             ln1, ln3 = math.log(b1), math.log(b3)
             scale = step / self.t_beta3
             b3 = mx.minimum(mx.exp(ln1 * ln3 / ((1 - scale) * ln3 + scale * ln1)), b3)
-            # 1 - b3 before the cast: bfloat16 rounds a b3 near 1 to exactly 1.
-            b3, c3 = b3.astype(gradient.dtype), (1 - b3).astype(gradient.dtype)
-        if isinstance(alpha, mx.array):
-            alpha = alpha.astype(gradient.dtype)
-        m1 = b1 * state["m1"] + (1 - b1) * gradient
-        m2 = b3 * state["m2"] + c3 * gradient
-        nu = b2 * state["nu"] + (1 - b2) * mx.square(gradient)
+        m1 = b1 * state["m1"].astype(mx.float32) + (1 - b1) * gradient
+        m2 = b3 * state["m2"].astype(mx.float32) + (1 - b3) * gradient
+        nu = b2 * state["nu"].astype(mx.float32) + (1 - b2) * mx.square(gradient)
         state["m1"], state["m2"], state["nu"] = m1, m2, nu
-        c1 = (1 / (1 - b1 ** step)).astype(gradient.dtype)
-        c2 = mx.rsqrt(1 - b2 ** step).astype(gradient.dtype)
-        return parameter - lr * (c1 * m1 + alpha * m2) / (mx.sqrt(nu) * c2 + self.eps)
+        update = (m1 / (1 - b1**step) + alpha * m2) / (mx.sqrt(nu) * mx.rsqrt(1 - b2**step) + self.eps)
+        return (parameter.astype(mx.float32) - lr * update).astype(parameter.dtype)
