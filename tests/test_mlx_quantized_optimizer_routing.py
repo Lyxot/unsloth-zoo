@@ -106,6 +106,7 @@ def test_non_main_processes_stay_quiet(capsys):
 
 
 @pytest.mark.parametrize("name,expected", [("lion_8bit", "lion"), ("paged_lion_8bit", "lion"), ("lion_32bit", "lion"),
-                                           ("ademamix_8bit", "ademamix"), ("paged_ademamix_32bit", "ademamix")])
-def test_cuda_lion_ademamix_names_reach_their_native_optimizer(name, expected):
+                                           ("ademamix", "ademamix"), ("ademamix_8bit", "ademamix"),
+                                           ("paged_ademamix_32bit", "ademamix"), ("muon_8bit", "muon")])
+def test_cuda_lion_ademamix_muon_names_reach_their_native_optimizer(name, expected):
     assert _normalize(name) == expected

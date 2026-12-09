@@ -18,6 +18,7 @@
 
 import inspect
 import math
+import types
 
 import numpy as np
 import pytest
@@ -31,6 +32,7 @@ if "mlx_simulation" in (getattr(mx, "__file__", "") or ""):
     pytest.skip(_SKIP, allow_module_level=True)
 
 from unsloth_zoo.mlx.optimizers_ademamix import AdEMAMix
+from unsloth_zoo.mlx.optimizers_muon import Muon
 
 
 @pytest.fixture(autouse=True)
@@ -242,3 +244,125 @@ def test_trainer_builds_ademamix_for_the_cuda_names():
     optimizer = trainer._build_optimizer(total_steps=4)
     assert isinstance(optimizer, AdEMAMix) and (optimizer.alpha, optimizer.betas[2], optimizer.t_alpha) == (8.0, 0.999, 5)
     assert trainer._manual_weight_decay == pytest.approx(0.1)
+
+
+def _cuda_muon(p, grads, lr, ratio, mu=0.95):
+    def orthogonalize(x):
+        tall = x.shape[-2] > x.shape[-1]
+        x = x.swapaxes(-1, -2) if tall else x
+        x = x / (np.linalg.norm(x, axis=(-2, -1), keepdims=True) + 1e-7)
+        for _ in range(5):
+            x = 3.4445 * x + (-4.7750 * (gram := x @ x.swapaxes(-1, -2)) + 2.0315 * gram @ gram) @ x
+        return x.swapaxes(-1, -2) if tall else x
+    p, buf = p.astype(np.float64), np.zeros_like(p, dtype=np.float64)
+    for g in grads:
+        buf = mu * buf + (1 - mu) * g
+        p = p - lr * ratio * orthogonalize((1 - mu) * g + mu * buf)
+    return p
+
+
+# CUDA's (out, in) shapes: LoRA A (8, 64), mlx-lm (64, 8); experts (16, 24); PEFT expert LoRA A (8, 24), B (16, 8).
+_PEFT = {"experts.lora_a": (lambda w: w.reshape(8, 24), lambda w: w.reshape(4, 2, 24)),
+         "experts.lora_b": (lambda w: w.transpose(1, 0, 2).reshape(16, 8), lambda w: w.reshape(16, 4, 2).transpose(1, 0, 2))}
+
+
+@pytest.mark.parametrize("adjust_lr_fn,ratios", [("match_rms_adamw", (0.2 * 8, 0.2 * math.sqrt(24), 0.2 * math.sqrt(24), 0.8)),
+                                                 ("original", (1, 1, 1, math.sqrt(2)))])
+def test_muon_scales_and_routes_like_cuda_unsloth_muon(adjust_lr_fn, ratios):
+    from mlx.utils import tree_flatten, tree_unflatten
+
+    shapes = {"q_proj.lora_a": (64, 8), "mlp.experts.weight": (4, 16, 24), "experts.lora_a": (4, 2, 24),
+              "experts.lora_b": (4, 16, 2), "embed_tokens.weight": (100, 64)}
+    rng = np.random.default_rng(0)
+    weights, *grads = [{k: rng.standard_normal(s).astype(np.float32) for k, s in shapes.items()} for _ in range(4)]
+    as_tree = lambda flat: tree_unflatten([(k, mx.array(v)) for k, v in flat.items()])
+    optimizer, tree = Muon(learning_rate=1e-3, adjust_lr_fn=adjust_lr_fn), as_tree(weights)
+    update = mx.compile(lambda w, g: optimizer.apply_gradients(g, w), inputs=optimizer.state, outputs=optimizer.state)
+    for grad in grads:
+        tree = update(tree, as_tree(grad))
+        mx.eval(tree, optimizer.state)
+    tree, adamw, embed = dict(tree_flatten(tree)), optim.AdamW(learning_rate=1e-3, weight_decay=0.0, bias_correction=True), {"w": mx.array(weights["embed_tokens.weight"])}
+    for key, ratio in zip(("q_proj.lora_a", "mlp.experts.weight", "experts.lora_a", "experts.lora_b"), ratios):
+        to, back = _PEFT.get(key, (lambda w: w, lambda w: w))
+        expected = back(_cuda_muon(to(weights[key]), [to(g[key]) for g in grads], 1e-3, ratio))
+        np.testing.assert_allclose(np.array(tree[key]), expected, rtol=0, atol=2e-6)
+    for grad in grads:
+        embed = adamw.apply_gradients({"w": mx.array(grad["embed_tokens.weight"])}, embed)
+    np.testing.assert_allclose(np.array(tree["embed_tokens.weight"]), np.array(embed["w"]), rtol=0, atol=1e-6)
+
+
+def test_muon_steps_each_projection_of_a_fused_weight_as_cuda_does(monkeypatch):
+    import mlx.nn as nn
+    from mlx_lm.models import phi3
+    from unsloth_zoo.mlx.optimizers_muon import muon_fused_blocks
+
+    args = phi3.ModelArgs(model_type="phi3", hidden_size=16, num_hidden_layers=1, intermediate_size=24, num_attention_heads=4, rms_norm_eps=1e-5, vocab_size=32, num_key_value_heads=2)
+    model, mla, gdn, tree = nn.Module(), nn.Module(), nn.Module(), lambda value: {"attn": {"qkv_proj": {"weight": mx.array(value)}}}
+    mla.kv_a_proj_with_mqa, mla.kv_lora_rank, mla.qk_rope_head_dim = nn.Linear(16, 12), 8, 4
+    gdn.in_proj_qkv, gdn.key_dim, gdn.value_dim = nn.Linear(16, 20), 6, 8
+    model.attn, model.mlp, model.mla, model.gdn = phi3.Attention(args), phi3.MLP(16, 24), mla, gdn
+    key, blocks = "attn.qkv_proj.weight", muon_fused_blocks(model)
+    assert blocks == {key: [16, 24], "mlp.gate_up_proj.weight": [24], "mla.kv_a_proj_with_mqa.weight": [8], "gdn.in_proj_qkv.weight": [6, 12]}
+    w, g = np.random.default_rng(0).standard_normal((2, 32, 16)).astype(np.float32)
+    for split, cuts in ((True, blocks[key]), (False, [])):
+        got = Muon(learning_rate=1e-3, fused_blocks=blocks, split_fused=split).apply_gradients(tree(g), tree(w))["attn"]["qkv_proj"]["weight"]
+        expected = [_cuda_muon(p, [d], 1e-3, 0.2 * math.sqrt(max(p.shape))) for p, d in zip(np.split(w, cuts), np.split(g, cuts))]
+        np.testing.assert_allclose(np.array(got), np.concatenate(expected), rtol=0, atol=2e-6)
+    monkeypatch.setenv("UNSLOTH_MUON_SPLIT_FUSED", "off")
+    assert muon_fused_blocks(model) == {}
+
+
+def test_muon_splits_packed_projections_on_request_as_cuda_does(monkeypatch):
+    import mlx.nn as nn
+    from mlx_lm.models import dbrx, gpt2, gpt_bigcode, qwen
+    from unsloth_zoo.mlx.optimizers_muon import muon_fused_blocks
+
+    model, size = nn.Module(), dict(n_embd=16, n_head=4)
+    big = lambda multi_query: gpt_bigcode.Attention(types.SimpleNamespace(**size, multi_query=multi_query, attn_pdrop=0))
+    model.gpt2, model.shared, model.whole = gpt2.Attention(types.SimpleNamespace(**size)), big(True), big(False)
+    model.dbrx = dbrx.Attention(types.SimpleNamespace(n_heads=4, d_model=16, attn_config=dict(kv_n_heads=2, clip_qkv=8, rope_theta=1e4)))
+    model.qwen = qwen.Attention(types.SimpleNamespace(hidden_size=16, num_attention_heads=4, kv_channels=4, no_bias=True, rotary_emb_base=1e4))
+    assert muon_fused_blocks(model) == {}
+    monkeypatch.setenv("UNSLOTH_MUON_SPLIT_PACKED", "1")
+    assert muon_fused_blocks(model) == {"gpt2.c_attn.weight": [16, 32], "shared.c_attn.weight": [16, 20], "dbrx.Wqkv.weight": [16, 24]}
+
+
+def test_trainer_builds_muon_for_muon_8bit_with_the_cuda_optim_args():
+    import mlx.nn as nn
+
+    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
+
+    trainer, model = MLXTrainer.__new__(MLXTrainer), nn.Module()
+    # By structure: an mlx-lm `output` head, a position table as wide as proj, DBRX's norm-named NormAttnNorm block.
+    model.tok, model.output, model.ln, model.proj = nn.Embedding(100, 8), nn.Linear(8, 100, bias=False), nn.RMSNorm(8), nn.Linear(8, 8)
+    model.pos, model.blk = nn.Embedding(8, 8), type("NormAttnNorm", (nn.Module,), {})()
+    model.blk.norm, model.blk.attn, model.blk.gate_up_proj = nn.RMSNorm(8), nn.Linear(8, 8), nn.Linear(8, 8)
+    trainer.model, trainer.args = model, MLXTrainingConfig(optim="muon_8bit", optim_args="adjust_lr_fn=match_rms_adamw_unit,batched=true", adam_beta2=0.95, weight_decay=0.05)
+    optimizer = trainer._build_optimizer(total_steps=4)
+    assert isinstance(optimizer, Muon) and (optimizer.adjust_lr_fn, optimizer.betas, optimizer.fused_blocks) == ("match_rms_adamw_unit", (0.9, 0.95), {"blk.gate_up_proj.weight": [4]})
+    assert trainer._manual_weight_decay == pytest.approx(0.05) and optimizer.adamw_paths == {"tok.weight", "output.weight", "ln.weight", "pos.weight", "blk.norm.weight"}
+    optimizer.init(model.trainable_parameters())
+    assert "m" in optimizer.state["output"]["weight"] and "m" not in optimizer.state["proj"]["weight"]
+    for optim_args, error in (("ns_coefficients=1", "does not understand optim_args key 'ns_coefficients'"), ("nesterov=ture", "is not a boolean"),
+                              ("batched=maybe", "batched='maybe' is not a boolean"), ("ns_dtype=fp8", "is not bf16")):
+        trainer.args = MLXTrainingConfig(optim="muon", optim_args=optim_args)
+        with pytest.raises(ValueError, match=error):
+            trainer._build_optimizer(total_steps=4)
+
+
+def test_muon_adamw_weights_in_bfloat16_forget_an_old_gradient():
+    optimizer, params = Muon(learning_rate=1e-3, adamw_paths={"w"}), {"w": mx.zeros((2, 3), dtype=mx.bfloat16)}
+    params = optimizer.apply_gradients({"w": mx.ones((2, 3), dtype=mx.bfloat16)}, params)
+    for _ in range(1000):
+        params = optimizer.apply_gradients({"w": mx.zeros((2, 3), dtype=mx.bfloat16)}, params)
+    np.testing.assert_allclose(np.array(optimizer.state["w"]["v"]), 0.001 * 0.999**1000, rtol=0.01)
+    assert params["w"].dtype == mx.bfloat16
+
+
+def test_muon_resumes_the_state_of_mlx_own_muon():
+    weights = {"norm": {"weight": mx.ones((8,))}, "proj": {"weight": mx.ones((8, 8))}}
+    optimizer = Muon(learning_rate=1e-3)
+    optimizer.state = {"step": mx.array(3), "learning_rate": mx.array(1e-3), **{k: {"weight": {"v": v["weight"]}} for k, v in weights.items()}}
+    optimizer.init(weights)
+    updated = optimizer.apply_gradients(weights, weights)
+    assert all(sorted(optimizer.state[k]["weight"]) == ["v"] and bool(mx.all(updated[k]["weight"] < 1)) for k in weights)

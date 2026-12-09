@@ -125,6 +125,16 @@ def test_overflow_step_is_skipped(cpu, gate, init_scale, tmp_path, compile_, cli
     assert trainer._fp16_loss_scaler.state_dict() == {"scale": 2.0 ** 23, "good_steps": 0, "skipped": 1}
 
 
+@pytest.mark.parametrize("optim", ["muon", "ademamix", "lion_8bit"])
+def test_overflow_step_is_skipped_by_the_native_cuda_optimizers(cpu, init_scale, tmp_path, optim):
+    init_scale(2.0 ** 24)
+    trainer = _trainer(tmp_path, 1, True, optim=optim, weight_decay=0.1)
+    before = _params(trainer)
+    trainer.train()
+    after, state = _params(trainer), trainer.callback_handler.optimizer.state
+    assert all(mx.array_equal(before[k], after[k]).item() for k in before) and not any(mx.any(v != 0).item() for k, v in tree_flatten(state) if k != "learning_rate")
+
+
 def test_skipped_update_keeps_packed_8bit_moment(cpu):
     from unsloth_zoo.mlx.optimizers_quantized import QuantizedMomentAdamW
     opt = trainer_mod._donate_optimizer_state(QuantizedMomentAdamW(learning_rate=1e-2))
