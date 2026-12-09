@@ -29,7 +29,10 @@ import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_flatten, tree_map, tree_unflatten
 
-from .reward import MLXRewardModel, _hf_tokenizer, _save_language_model, build_optimizer, report_scalars
+from .reward import (
+    MLXRewardModel, _absolute_base, _apply_peft_config, _hf_tokenizer, _replacing_saved_model, _save_language_model, build_optimizer,
+    report_scalars,
+)
 from .trainer import (
     MLXDecisionTrainer,
     MLXTrainer,
@@ -70,6 +73,7 @@ class MLXPPOConfig(MLXTrainingConfig):
     num_mini_batches: int = field(default=1, kw_only=True)
     local_rollout_forward_batch_size: int = field(default=64, kw_only=True)
     num_sample_generations: int = field(default=10, kw_only=True)
+    per_device_eval_batch_size: int | None = field(default=8, kw_only=True)
     model_adapter_name: str | None = field(default=None, kw_only=True)
     ref_adapter_name: str | None = field(default=None, kw_only=True)
     dataset_num_proc: int | None = field(default=None, kw_only=True)
@@ -183,7 +187,8 @@ class MLXPPOTrainer:
     as ``input_ids`` (or a ``prompt`` text or message list, rendered with the generation prompt).
 
     Each update samples ``per_device_train_batch_size * gradient_accumulation_steps`` responses, then trains
-    ``num_ppo_epochs`` passes of ``num_mini_batches`` optimizer steps each over them. Rows are right-padded, so
+    ``num_ppo_epochs`` passes over them in ``num_mini_batches`` mini-batches, stepping every
+    ``gradient_accumulation_steps`` micro-batches as TRL does. Rows are right-padded, so
     each row's response starts after its own prompt; scoring indices, masks and the reward position follow TRL.
     """
 
@@ -211,14 +216,8 @@ class MLXPPOTrainer:
             )
         if value_model is None:
             raise ValueError("Unsloth MLX PPO: `value_model` is required, as in TRL; an MLXRewardModel is one.")
-        if peft_config is not None:
-            raise NotImplementedError(
-                "Unsloth MLX PPO: peft_config is not applied on MLX; add LoRA with FastLanguageModel.get_peft_model."
-            )
         if tuple(optimizers or (None, None)) != (None, None):
             raise NotImplementedError("Unsloth MLX PPO: torch optimizers cannot step MLX parameters; choose one with args.optim.")
-        if data_collator is not None and type(data_collator).__name__ != "DataCollatorWithPadding":
-            raise NotImplementedError("Unsloth MLX PPO: a custom data_collator is not supported; prompts pad natively.")
         args = args if args is not None else MLXPPOConfig()
         if args.kl_estimator not in ("k1", "k3"):
             raise ValueError("Unsloth MLX PPO: kl_estimator must be 'k1' or 'k3'.")
@@ -234,7 +233,11 @@ class MLXPPOTrainer:
         self.pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
         self.eos_token_id = tokenizer.eos_token_id
 
-        self.policy = model
+        if peft_config is not None:
+            model = _apply_peft_config(model, peft_config, merge_existing=True)
+        self.policy = _absolute_base(model)
+        # TRL's default collator only pads, which batching here does; another one's input_ids are the prompts.
+        self.data_collator = None if type(data_collator).__name__ in ("NoneType", "DataCollatorWithPadding") else data_collator
         self.reward_model = _as_reward_model(reward_model, "reward_model")
         self.value_model = value_model if isinstance(value_model, MLXRewardModel) else MLXRewardModel(
             value_model, seed=args.seed)
@@ -254,7 +257,8 @@ class MLXPPOTrainer:
             ref_adapter_name=args.ref_adapter_name, model_adapter_name=args.model_adapter_name,
             objective_name="PPO",
         )
-        self.train_dataset = [self._prompt_ids(row) for row in train_dataset]
+        rows = list(train_dataset)
+        self.train_dataset = [self._prompt_ids(row) for row in rows] if self.data_collator is None else rows
         self.eval_dataset = eval_dataset
 
         args.local_batch_size = args.per_device_train_batch_size * max(1, args.gradient_accumulation_steps)
@@ -310,16 +314,59 @@ class MLXPPOTrainer:
         self._event("on_log", logs=logs)
         report_scalars(self._report_to, logs, self.state.global_step)
 
+    def _collate(self, rows):
+        """Prompt ids of `rows`, through the data collator when one is set: its input_ids less PAD, which TRL masks."""
+        if self.data_collator is None:
+            return [row if isinstance(row, list) else self._prompt_ids(row) for row in rows]
+        ids = self.data_collator([dict(row) for row in rows])["input_ids"]
+        ids = np.asarray(ids.detach().cpu() if hasattr(ids, "detach") else ids)
+        return [[int(token) for token in row if int(token) != self.pad_token_id] for row in ids]
+
     def _batches(self):
         args, epoch = self.args, 0
         while True:
             order = list(range(len(self.train_dataset)))
             random.Random(args.seed + epoch).shuffle(order)
-            for start in range(0, len(order) - args.local_batch_size + 1, args.local_batch_size):
-                yield [self.train_dataset[i] for i in order[start:start + args.local_batch_size]]
+            starts = range(0, len(order) - args.local_batch_size + 1, args.local_batch_size)
+            for start in starts:
+                rows = [self.train_dataset[i] for i in order[start:start + args.local_batch_size]]
+                yield self._collate(rows), start == starts[0], start == starts[-1]
             epoch += 1
 
-    def _generate(self, prompts, update):
+    def generate_completions(self, sampling=False):
+        """TRL's sample table: near-greedy responses to `eval_dataset` prompts with their scores, printed and sent to
+        W&B; `sampling` stops after the first batch."""
+        args, table = self.args, {"query": [], "model response": [], "score": []}
+        rows, size = list(self.eval_dataset or ()), args.per_device_eval_batch_size or args.per_device_train_batch_size
+        was_training = self.policy.training
+        for start in range(0, len(rows) - size + 1, size):
+            prompts = self._collate(rows[start:start + size])
+            self.policy.eval()
+            try:
+                responses = self._generate(prompts, 0, temperature=0.01)
+            finally:
+                self.policy.train(was_training)
+            ids, responses, positions = self._pad(prompts, responses)
+            processed, lengths = self._postprocess(responses)
+            scores = self.reward_model(_scatter_rows(ids, positions + 1, processed), positions[:, 0] + 1 + lengths)[:, 0]
+            table["query"] += self.tokenizer.batch_decode(prompts, skip_special_tokens=True)
+            table["model response"] += self.tokenizer.batch_decode(np.array(processed).tolist())
+            table["score"] += np.array(scores.astype(mx.float32)).tolist()
+            if sampling:
+                # accelerate leaves TRL's eval dataloader active after this break, until the next training pass.
+                self._eval_loader_ended = len(rows) < 2 * size
+                break
+        for query, response, score in list(zip(*table.values()))[:5]:
+            print(f"{score:+.4f} | {query!r} -> {response!r}")
+        wandb_run = self._report_to[0]
+        if wandb_run is not None and table["query"]:
+            with contextlib.suppress(Exception):
+                import wandb
+
+                wandb_run.log({"completions": wandb.Table(columns=list(table), data=list(zip(*table.values())))})
+        return table
+
+    def _generate(self, prompts, update, temperature=None):
         from .generate import GenerationDefaults, GenerationRequest, SamplingParams, generate_batch
 
         args = self.args
@@ -328,7 +375,10 @@ class MLXPPOTrainer:
         requests = [
             GenerationRequest(
                 prompt_token_ids=prompt, max_tokens=args.response_length,
-                sampling=SamplingParams(temperature=args.temperature + 1e-7, seed=args.seed * 100003 + update * 4099 + row),
+                sampling=SamplingParams(
+                    temperature=(args.temperature if temperature is None else temperature) + 1e-7,
+                    seed=args.seed * 100003 + update * 4099 + row,
+                ),
             )
             for row, prompt in enumerate(prompts)
         ]
@@ -358,6 +408,13 @@ class MLXPPOTrainer:
         ids = mx.array([row + [self.pad_token_id] * (total - len(row)) for row in rows], dtype=mx.int32)
         return ids, mx.array(responses, dtype=mx.int32), _response_positions([len(p) for p in prompts], width)
 
+    def _postprocess(self, responses):
+        processed = responses
+        if self.stop_token_id is not None:
+            after = mx.arange(responses.shape[1])[None, :] > _first_true(responses == self.stop_token_id)[:, None]
+            processed = mx.where(after, self.pad_token_id, responses)
+        return processed, _first_true(processed == self.pad_token_id) - 1
+
     def _rollout(self, prompts, update):
         args = self.args
         responses = self._generate(prompts, update)
@@ -365,11 +422,7 @@ class MLXPPOTrainer:
         rows = ids.shape[0]
         chunk = max(1, args.local_rollout_forward_batch_size)
         logprobs, ref_logprobs, values, scores = [], [], [], []
-        processed = responses
-        if self.stop_token_id is not None:
-            after = mx.arange(responses.shape[1])[None, :] > _first_true(responses == self.stop_token_id)[:, None]
-            processed = mx.where(after, self.pad_token_id, responses)
-        sequence_lengths = _first_true(processed == self.pad_token_id) - 1
+        processed, sequence_lengths = self._postprocess(responses)
         prompt_lengths = positions[:, 0] + 1
         processed_ids = mx.array(ids)
         response_slots = positions + 1
@@ -488,24 +541,30 @@ class MLXPPOTrainer:
         state.train_batch_size = args.per_device_train_batch_size
         mx.random.seed(args.seed)
         rng = np.random.default_rng(args.seed)
-        batches = self._batches()
+        batches, self._eval_loader_ended = self._batches(), None
         started, episode = time.time(), 0
+        accumulation, micro_batches, accumulated = max(1, args.gradient_accumulation_steps), 0, None
+        sample_every = max(1, args.num_total_batches // args.num_sample_generations) if args.num_sample_generations > 0 else 0
+        follows_peak = getattr(args, "cache_limit_gb", None) is None and not getattr(args, "disable_memory_limits", False)
         state.episode = 0
         self._event("on_train_begin")
         for update in range(args.num_total_batches):
             episode += args.batch_size
             state.episode = episode
             self.model.eval()
-            rollout = self._rollout(next(batches), update)
+            prompts, starts_pass, ends_pass = next(batches)
+            if starts_pass:
+                self._eval_loader_ended = None
+            rollout = self._rollout(prompts, update)
             self.model.train()
             learning_rate = schedule(update)
-            stats = []
-            for _ in range(args.num_ppo_epochs):
+            # TRL's slots: one per (epoch, mini-batch, accumulation index); those a mini-batch leaves empty count as 0.
+            stats = {}
+            for epoch in range(args.num_ppo_epochs):
                 order = rng.permutation(args.local_batch_size)
-                for mini_start in range(0, args.local_batch_size, args.local_mini_batch_size):
+                for mini_index, mini_start in enumerate(range(0, args.local_batch_size, args.local_mini_batch_size)):
                     mini = order[mini_start:mini_start + args.local_mini_batch_size]
-                    accumulated, count = None, 0
-                    for micro_start in range(0, len(mini), args.per_device_train_batch_size):
+                    for micro_index, micro_start in enumerate(range(0, len(mini), args.per_device_train_batch_size)):
                         index = mx.array(mini[micro_start:micro_start + args.per_device_train_batch_size])
                         batch = types.SimpleNamespace(**{
                             name: getattr(rollout, name)[index]
@@ -515,16 +574,29 @@ class MLXPPOTrainer:
                         (_, stat), grads = step(self.model, batch)
                         accumulated = grads if accumulated is None else tree_map(mx.add, accumulated, grads)
                         mx.eval(accumulated, stat)
-                        stats.append({name: value.item() for name, value in stat.items()})
-                        count += 1
-                    flat = tree_flatten(tree_map(lambda g: g / count, accumulated))
-                    for names, optimizer in optimizers:
-                        optimizer.learning_rate = learning_rate
-                        optimizer.update(self.model, tree_unflatten([(n, g) for n, g in flat if n in names]))
-                    mx.eval(self.model.parameters(), [optimizer.state for _, optimizer in optimizers])
+                        for name, value in stat.items():
+                            if name not in stats:
+                                stats[name] = np.zeros((args.num_ppo_epochs, args.num_mini_batches, accumulation))
+                            stats[name][epoch, mini_index, micro_index] = value.item()
+                        # As accelerate's accumulate under TRL: a step every gradient_accumulation_steps micro-batches,
+                        # counted across mini-batches, and every micro-batch while the active dataloader has ended (the
+                        # training one after a pass's last batch, or a one-batch eval one); gradients are summed /
+                        # gradient_accumulation_steps.
+                        ended = ends_pass if self._eval_loader_ended is None else self._eval_loader_ended
+                        micro_batches = 0 if ended else micro_batches + 1
+                        if micro_batches % accumulation:
+                            continue
+                        flat = tree_flatten(tree_map(lambda g: g / accumulation, accumulated))
+                        for names, optimizer in optimizers:
+                            optimizer.learning_rate = learning_rate
+                            optimizer.update(self.model, tree_unflatten([(n, g) for n, g in flat if n in names]))
+                        mx.eval(self.model.parameters(), [optimizer.state for _, optimizer in optimizers])
+                        accumulated = None
+            if follows_peak:
+                mx.set_cache_limit(mx.get_peak_memory())
             state.global_step += 1
             state.epoch = episode / len(self.train_dataset)
-            mean = lambda name: float(np.mean([entry[name] for entry in stats]))
+            mean = lambda name: float(stats[name].mean())
             kl_sum = rollout.kl.sum(axis=1).mean().item()
             non_score = rollout.non_score_reward.sum(axis=1).mean().item()
             score = rollout.scores.mean().item()
@@ -544,13 +616,15 @@ class MLXPPOTrainer:
                 "val/clipfrac_avg": mean("vf_clipfrac"),
                 "policy/entropy_avg": mean("entropy"),
                 "val/ratio": mean("ratio"),
-                "val/ratio_var": float(np.var([entry["ratio"] for entry in stats], ddof=1)) if len(stats) > 1 else 0.0,
+                "val/ratio_var": float(stats["ratio"].var(ddof=1)) if stats["ratio"].size > 1 else 0.0,
                 "val/num_eos_tokens": int((rollout.responses == self.eos_token_id).sum().item()),
                 "lr": float(learning_rate),
                 "episode": episode,
                 "epoch": state.epoch,
             })
             self._event("on_step_end")
+            if sample_every and update % sample_every == 0:
+                self.generate_completions(sampling=True)
             at_interval = save_steps and state.global_step % save_steps == 0 or state.global_step >= args.num_total_batches
             if save_on_steps and at_interval or self.control.should_save:
                 self._save_checkpoint()
@@ -569,9 +643,8 @@ class MLXPPOTrainer:
 
     def save_model(self, output_dir=None):
         """The policy alone, as TRL saves it: its LoRA adapters, or its weights when it has none."""
-        output_dir = output_dir or self.args.output_dir
-        Path(output_dir).mkdir(parents=True, exist_ok=True)
-        _save_language_model(self.policy, output_dir, self.processing_class)
+        with _replacing_saved_model(output_dir or self.args.output_dir, self.policy) as scratch:
+            _save_language_model(self.policy, scratch, self.processing_class)
 
 
 def _scatter_rows(ids, positions, values):

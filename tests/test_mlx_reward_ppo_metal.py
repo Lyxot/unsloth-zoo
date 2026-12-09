@@ -276,8 +276,14 @@ def test_trainer_builds_the_model_from_trls_options(tmp_path):
         MLXRewardTrainer(base, args = args, train_dataset = rows, quantization_config = BitsAndBytesConfig(load_in_8bit = True))
     with pytest.raises(ValueError, match = "either on the trainer"):
         MLXRewardTrainer(base, args = MLXRewardConfig(output_dir = "o", model_init_kwargs = {"quantization_config": {}}), train_dataset = rows, quantization_config = BitsAndBytesConfig(load_in_4bit = True), peft_config = lora)
-    with pytest.raises(NotImplementedError, match = "layers_to_transform"):
-        MLXRewardTrainer(base, args = args, train_dataset = rows, peft_config = LoraConfig(r = 4, layers_to_transform = [0]))
+    with pytest.raises(NotImplementedError, match = "layers_to_transform, bias"):
+        MLXRewardTrainer(base, args = args, train_dataset = rows, peft_config = LoraConfig(r = 4, layers_to_transform = [0], bias = "all"))
+    default = MLXRewardTrainer(base, args = args, train_dataset = rows, peft_config = LoraConfig(r = 4))
+    assert {k.split(".")[-2] for k in names(default) if ".lora_" in k} == {"q_proj", "v_proj"}, "PEFT's own default targets"
+    pattern = MLXRewardTrainer(base, args = args, train_dataset = rows, peft_config = LoraConfig(r = 4, target_modules = r".*\.(q|o)_proj"))
+    assert {k.split(".")[-2] for k in names(pattern) if ".lora_" in k} == {"q_proj", "o_proj"}, "a target_modules regex, as PEFT"
+    with pytest.raises(NotImplementedError, match = "picks only some"):
+        MLXRewardTrainer(_decoder(lora = False), args = args, train_dataset = rows, processing_class = _Tokenizer(), peft_config = LoraConfig(r = 4, target_modules = r".*layers\.0\..*q_proj"))
     with pytest.raises(NotImplementedError, match = "PROMPT_TUNING"):
         MLXRewardTrainer(_decoder(lora = False), args = args, train_dataset = rows, processing_class = _Tokenizer(),
                          peft_config = PromptTuningConfig(task_type = "SEQ_CLS", num_virtual_tokens = 2))
@@ -687,6 +693,77 @@ def test_first_minibatch_ratio_is_one(tmp_path, monkeypatch):
         "the reward reads each response's last token"
     assert saved_before_end == [False], "save_strategy='no' saves nothing of its own"
     assert (tmp_path / "checkpoint-1").is_dir(), "as TRL, should_save set in on_train_end still saves"
+
+
+@pytest.mark.parametrize("eval_rows", [4, 2])
+def test_ppo_takes_trls_peft_collator_accumulation_and_sample_table(tmp_path, monkeypatch, eval_rows):
+    from peft import LoraConfig
+
+    from unsloth_zoo.mlx.utils import _fuse_mlx_module, iter_mlx_lora_modules
+
+    policy, probe = _decoder(seed = 6), mx.array([[3, 4, 5, 6]])
+    for _, module in iter_mlx_lora_modules(policy):
+        module.lora_b = 0.1 * mx.random.normal(module.lora_b.shape, key = mx.random.key(1))
+    before, state = np.array(policy(probe)), lambda: ({n for n, _ in iter_mlx_lora_modules(policy)}, {n for n, _ in tree_flatten(policy.trainable_parameters())})
+    from unsloth_zoo.mlx import loader
+
+    kept, attach = state(), loader.FastMLXModel.get_peft_model
+    with monkeypatch.context() as patch:
+        patch.setattr(loader.FastMLXModel, "get_peft_model", lambda *a, **k: (attach(*a, **k), 1 / 0))
+        with pytest.raises(ZeroDivisionError):
+            ppo._apply_peft_config(policy, LoraConfig(r = 4, target_modules = ["k_proj"]), merge_existing = True)
+    assert np.array_equal(np.array(policy(probe)), before) and state() == kept, "a failed attach leaves the policy as it was"
+    packed = _decoder(lora = False)
+    nn.quantize(packed, group_size = 32, bits = 4)
+    linear_to_lora_layers(packed, 2, {"rank": 4, "scale": 2.0, "dropout": 0.0, "keys": ["self_attn.q_proj"]})
+    for _, module in iter_mlx_lora_modules(packed):
+        module.lora_b = 0.01 * mx.random.normal(module.lora_b.shape, key = mx.random.key(1))
+    exported = {name: _fuse_mlx_module(module, False, key = name) for name, module in iter_mlx_lora_modules(packed)}
+    ppo._apply_peft_config(packed, LoraConfig(r = 4, target_modules = ["k_proj"]), merge_existing = True)
+    assert all(mx.array_equal(dict(packed.named_modules())[name][part], module[part]) for name, module in exported.items() for part in ("weight", "scales", "biases")), "keyed as save_pretrained_merged"
+    monkeypatch.setattr(ppo.MLXPPOTrainer, "_generate", lambda self, batch, update, temperature = None: [[5, 6, EOS], [7, EOS]] * (len(batch) // 2))
+    left_pad = lambda features: {"input_ids": torch.tensor([[PAD] * (4 - len(f["input_ids"])) + [2, *f["input_ids"]] for f in features])}
+    args = ppo.MLXPPOConfig(output_dir = str(tmp_path), per_device_train_batch_size = 2, gradient_accumulation_steps = 4, num_mini_batches = 2,
+                            num_ppo_epochs = 2, total_episodes = 32, num_sample_generations = 1, per_device_eval_batch_size = 2,
+                            learning_rate = 1e-2, warmup_steps = 0, seed = 0, save_steps = 0)
+    trainer = ppo.MLXPPOTrainer(args, _Tokenizer(), policy, None, MLXRewardModel(_decoder(seed = 10, lora = False), pad_token_id = PAD),
+                                [{"input_ids": [3, 4]}, {"input_ids": [3, 4, 5, 6]}] * 8, value_model = MLXRewardModel(_decoder(seed = 11), pad_token_id = PAD),
+                                data_collator = left_pad, eval_dataset = [{"input_ids": [9, 8]}, {"input_ids": [7]}, {"input_ids": [5]}, {"input_ids": [6]}][:eval_rows],
+                                peft_config = LoraConfig(r = 4, target_modules = r".*\.q_proj"))
+    assert np.allclose(np.array(trainer.policy(probe)), before, atol = 1e-4), "as TRL, the policy's adapters merge before new ones"
+    assert {name.rsplit(".", 1)[-1] for name, _ in iter_mlx_lora_modules(trainer.policy)} == {"q_proj"}
+    assert trainer._collate(trainer.train_dataset[:2]) == [[2, 3, 4], [2, 3, 4, 5, 6]], "the collator's input_ids, less padding"
+    steps, tables, peaks, micro = [], [], [], []
+    build, sample, value_and_grad = trainer._optimizers, trainer.generate_completions, nn.value_and_grad
+    recorded = lambda out: micro.append(dict(tree_flatten(out[1]))) or out
+    monkeypatch.setattr(nn, "value_and_grad", lambda model, fn: lambda *a: recorded(value_and_grad(model, fn)(*a)))
+
+    def counted():
+        groups = build()
+        for _, optimizer in groups:
+            optimizer.update = lambda model, grads, update = optimizer.update: steps.append((len(micro), dict(tree_flatten(grads)))) or update(model, grads)
+        return groups
+
+    monkeypatch.setattr(trainer, "_optimizers", counted)
+    monkeypatch.setattr(trainer, "generate_completions", lambda sampling = False: tables.append(sample(sampling)))
+    monkeypatch.setattr(mx, "get_peak_memory", lambda: 12345)
+    set_limit = mx.set_cache_limit
+    monkeypatch.setattr(mx, "set_cache_limit", lambda limit: peaks.append(limit) or set_limit(limit))
+    trainer.train()
+    assert ppo.MLXPPOConfig(output_dir = "o").per_device_eval_batch_size == 8, "TRL's default sizes the sample table"
+    ends = sorted({n for n, _ in steps})
+    # A one-batch eval loader left active has ended, so the rest of that pass steps every micro-batch.
+    assert ends == [4, 8, *([12, 16] if eval_rows == 4 else range(9, 17)), 20, 24, *range(25, 33)], \
+        "as accelerate under TRL: a step per 4 micro-batches; per micro-batch as a pass ends, unless a sample table left the eval loader active"
+    for n, grads in steps:
+        name, start = next(iter(grads)), ([0] + ends)[ends.index(n)]
+        assert np.allclose(np.array(grads[name]), sum(np.array(micro[i][name]) for i in range(start, n)) / 4, atol = 1e-6), "summed / 4, then cleared"
+    log = trainer.state.log_history[0]
+    assert log["val/ratio"] == pytest.approx(0.5, abs = 0.05), "TRL's empty accumulation slots count as zeros"
+    assert peaks.count(12345) == 4 + 1, "the cache limit follows the peak after each update"
+    expected = [trainer.reward_model(mx.array([row]))[0, 0].item() for row in ([2, 9, 8, 5, 6, EOS], [2, 7, 7, EOS])]
+    assert len(tables) == 1 and tables[0]["score"] == pytest.approx(expected, abs = 1e-4)
+    assert tables[0]["query"] == trainer.tokenizer.batch_decode([[2, 9, 8], [2, 7]], skip_special_tokens = True)
 
 
 def test_rollouts_stop_only_at_the_stop_token_and_keep_it(tmp_path, monkeypatch):

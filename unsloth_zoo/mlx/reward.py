@@ -642,6 +642,32 @@ def _is_reward_folder(name, revision=None, token=None):
     return _read_config(name, _HEAD_CONFIG, revision, token) is not None or _hf_reward_kind(name, revision, token) is not None
 
 
+def _pattern_targets(model, pattern):
+    """PEFT matches a string target_modules as a regex over full module names; MLX LoRA targets leaf names, so the
+    pattern must pick every linear of each leaf name it picks. A pattern matching nothing stays a bare name."""
+    import re
+
+    from .utils import _get_text_model, iter_mlx_lora_modules
+
+    # Over the text model's linears (experts too), named from the full model as PEFT names them: LoRA here trains
+    # the text model, so a vision tower's projections of the same name are not missed targets.
+    text = next(name for name, module in model.named_modules() if module is _get_text_model(model))
+    wrapped = {name for name, _ in iter_mlx_lora_modules(model)}
+    linears = [name.rsplit(".", 1)[0] if name.rsplit(".", 1)[0] in wrapped else name
+               for name, module in model.named_modules()
+               if type(module).__name__.endswith("Linear") and (not text or name.startswith(text + "."))]
+    picked = {name for name in linears if re.fullmatch(pattern, name)}
+    leaves = {name.rsplit(".", 1)[-1] for name in picked}
+    if not picked:
+        return pattern
+    if any(name.rsplit(".", 1)[-1] in leaves and name not in picked for name in linears):
+        raise NotImplementedError(
+            f"Unsloth MLX: target_modules={pattern!r} picks only some {sorted(leaves)} layers; MLX LoRA targets "
+            "every layer of a name."
+        )
+    return sorted(leaves)
+
+
 _LORA_OPTIONS = {
     "r", "lora_alpha", "lora_dropout", "target_modules", "use_rslora", "use_dora", "init_lora_weights", "modules_to_save",
     "bias", "task_type", "peft_type", "auto_mapping", "peft_version", "base_model_name_or_path", "revision",
@@ -649,17 +675,16 @@ _LORA_OPTIONS = {
 }
 
 
-def _apply_peft_config(model, peft_config, train_embeddings=False):
-    """PEFT's LoraConfig as the same LoRA (or DoRA) through `FastMLXModel.get_peft_model`."""
+def _apply_peft_config(model, peft_config, train_embeddings=False, merge_existing=False):
+    """PEFT's LoraConfig as the same LoRA (or DoRA) through `FastMLXModel.get_peft_model`; adapters the model already
+    has are merged first when `merge_existing` (TRL's PPO), else refused (its RewardTrainer)."""
     from .loader import FastMLXModel
-    from .utils import iter_mlx_lora_modules
+    from .utils import _fuse_mlx_module, iter_mlx_lora_modules
 
     kind = getattr(peft_config, "peft_type", "LORA")
     kind = str(getattr(kind, "value", kind)).upper()
     if kind != "LORA":
         raise NotImplementedError(f"Unsloth MLX: peft_config must be a LoraConfig; MLX trains LoRA and DoRA, not {kind}.")
-    if next(iter(iter_mlx_lora_modules(model)), None) is not None:
-        raise ValueError("Unsloth MLX: the model already has LoRA adapters; pass it without peft_config, as TRL requires.")
     defaults = type(peft_config)() if is_dataclass(peft_config) else None
     unsupported = [
         option.name for option in (fields(defaults) if defaults else ()) if option.name not in _LORA_OPTIONS
@@ -671,19 +696,50 @@ def _apply_peft_config(model, peft_config, train_embeddings=False):
     if getattr(model, "_unsloth_full_finetuning", False):
         raise ValueError("Unsloth MLX: the model was loaded with full_finetuning=True, which trains no LoRA; load it "
                          "without full_finetuning to use peft_config.")
+    target = getattr(peft_config, "target_modules", None)
+    if target is None:
+        from peft.utils.constants import TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING as defaults
+
+        from .utils import _get_model_config
+
+        config = _get_model_config(model)
+        model_type = config.get("model_type")
+        target = defaults.get(model_type) or defaults.get((config.get("text_config") or {}).get("model_type"))
+        if target is None:
+            raise ValueError(f"Unsloth MLX: LoraConfig needs target_modules for {model_type}, as PEFT does.")
+    if isinstance(target, str) and target != "all-linear":
+        target = _pattern_targets(model, target)
+    existing = list(iter_mlx_lora_modules(model))
+    leaves, trainable = model.leaf_modules(), [name for name, _ in tree_flatten(model.trainable_parameters())]
+    if existing and merge_existing:
+        print("Unsloth MLX: merging the model's LoRA adapters before adding peft_config's, as TRL does; saved adapters "
+              "hold only the new ones, so reload them onto these merged weights (save_pretrained_merged).")
+        model.update_modules(tree_unflatten([(name, _fuse_mlx_module(module, False, key=name)) for name, module in existing]))
+    elif existing:
+        raise ValueError("Unsloth MLX: the model already has LoRA adapters; pass it without peft_config, as TRL requires.")
     # A SEQ_CLS task saves the score head with the adapters; the reward head trains and saves on its own here.
     keep = [name for name in getattr(peft_config, "modules_to_save", None) or () if name not in ("score", "classifier")]
     if train_embeddings and "embed_tokens" not in keep:
         # TRL trains a cloned template's new token rows; MLX trains the embedding they live in.
         keep.append("embed_tokens")
-    target = getattr(peft_config, "target_modules", None)
-    return FastMLXModel.get_peft_model(
-        model, r=peft_config.r, lora_alpha=peft_config.lora_alpha, lora_dropout=peft_config.lora_dropout,
-        target_modules=sorted(target) if isinstance(target, (set, frozenset)) else target, bias=peft_config.bias,
-        use_rslora=bool(getattr(peft_config, "use_rslora", False)), use_dora=bool(getattr(peft_config, "use_dora", False)),
-        init_lora_weights=getattr(peft_config, "init_lora_weights", True), modules_to_save=keep or None,
-        use_gradient_checkpointing=False,
-    )
+    try:
+        return FastMLXModel.get_peft_model(
+            model, r=peft_config.r, lora_alpha=peft_config.lora_alpha, lora_dropout=peft_config.lora_dropout,
+            target_modules=sorted(target) if isinstance(target, (set, frozenset)) else target,
+            use_rslora=bool(getattr(peft_config, "use_rslora", False)), use_dora=bool(getattr(peft_config, "use_dora", False)),
+            init_lora_weights=getattr(peft_config, "init_lora_weights", True), modules_to_save=keep or None,
+            use_gradient_checkpointing=False,
+        )
+    except BaseException:
+        # Put back the model as it came: its adapters, every module the attempt replaced, and what was trainable.
+        model.update_modules(tree_unflatten(existing))
+        model.update_modules(leaves)
+        model.freeze()
+        modules = dict(model.named_modules())
+        for name in trainable:
+            owner, _, key = name.rpartition(".")
+            modules[owner].unfreeze(recurse=False, keys=[key])
+        raise
 
 
 def _resize_token_embeddings(model, size):
