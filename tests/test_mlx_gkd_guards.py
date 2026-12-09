@@ -584,3 +584,22 @@ def test_distillation_trainer_samples_every_prompt_at_its_temperature(monkeypatc
     saved = pd.read_parquet(tmp_path / "completions" / "completions_00007.parquet").values.tolist()
     assert saved == [[7, "p", "a"], [7, "p", "b"], [7, "q", "c"]]
     assert logged[0][1] == 7 and logged[0][0]["completions"]["completion"].tolist() == ["a", "c"]
+
+
+def test_server_distillation_trainer_follows_trls_config_rules():
+    from unsloth_zoo.mlx.trainer import MLXServerDistillationConfig, MLXServerDistillationTrainer
+
+    def spec(**options):
+        trainer = MLXServerDistillationTrainer.__new__(MLXServerDistillationTrainer)
+        trainer.args = MLXServerDistillationConfig(output_dir="/tmp/s", teacher_model_server_url="http://t", **options)
+        return trainer._distillation_spec()
+
+    with pytest.raises(ValueError, match="teacher_model_server_url"):
+        MLXServerDistillationTrainer(None, None, [], args=MLXServerDistillationConfig(output_dir="/tmp/s"))
+    for bad, match in (({"loss_top_k": 2}, "must be 1 with beta>0"), ({"beta": 0.0, "loss_top_k": 0}, "positive"),
+                       ({"reverse_kl_top_1_mode": "argmax"}, "argmax")):
+        with pytest.raises(ValueError, match=match):
+            spec(**bad)
+    assert spec(beta=0.0, loss_top_k=5).report_entropy is False and MLXServerDistillationConfig().vllm_server_port == 8001
+    with pytest.warns(UserWarning, match="trains nothing"):  # as CUDA Unsloth warns
+        spec(beta=1.0, loss_add_tail=False)

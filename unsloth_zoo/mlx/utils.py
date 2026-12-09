@@ -13388,6 +13388,8 @@ def _create_ordered_text_plan(
         base_seed = _normalize_seed(seed)
         if dataset_order == "torch_randperm":
             return _torch_randperm_order(len(tokenized), base_seed + epoch)
+        if dataset_order == "default":
+            return _length_grouped_permutation(len(tokenized), base_seed + epoch)
         if dataset_order == "length_grouped":
             return _length_grouped_order(
                 [_text_row_length(row) for row in tokenized],
