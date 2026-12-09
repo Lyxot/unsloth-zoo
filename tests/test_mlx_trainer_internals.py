@@ -4984,8 +4984,7 @@ def test_best_checkpoint_survives_save_total_limit_rotation(tmp_path):
     for step in (1, 2, 3):
         (tmp_path / f"checkpoint-{step}").mkdir()
 
-    # limit 1 keeps the best AND the latest, as HF does by raising its own limit.
-    _prune_stale_checkpoints(str(tmp_path), 1, keep_step=1)
+    _prune_stale_checkpoints(str(tmp_path), 1, str(tmp_path / "checkpoint-1"))
     assert sorted(p.name for p in tmp_path.iterdir()) == [
         "checkpoint-1", "checkpoint-3",
     ]
@@ -4996,10 +4995,16 @@ def test_best_checkpoint_survives_save_total_limit_rotation(tmp_path):
     # Protecting an old best must not stop the limit binding; excluding it from the stale slice retained save_total_limit + 1 checkpoints.
     for step in (1, 2, 3, 4):
         (tmp_path / f"checkpoint-{step}").mkdir(exist_ok=True)
-    _prune_stale_checkpoints(str(tmp_path), 2, keep_step=1)
+    _prune_stale_checkpoints(str(tmp_path), 2, str(tmp_path / "checkpoint-1"))
     assert sorted(p.name for p in tmp_path.iterdir()) == [
         "checkpoint-1", "checkpoint-4",
     ]
+    # Resumed from checkpoint-1 next to a later run's checkpoint-4: checkpoint-2 was written last; best and newest, it alone stays.
+    for step, mtime in ((1, 100), (4, 200), (2, 300)):
+        (tmp_path / f"checkpoint-{step}").mkdir(exist_ok=True)
+        os.utime(tmp_path / f"checkpoint-{step}", (mtime, mtime))
+    _prune_stale_checkpoints(str(tmp_path), 1, str(tmp_path / "checkpoint-2"))
+    assert [p.name for p in tmp_path.iterdir()] == ["checkpoint-2"]
 
 
 def test_save_total_limit_one_keeps_a_single_checkpoint_when_best_is_the_latest(tmp_path):
@@ -5009,7 +5014,7 @@ def test_save_total_limit_one_keeps_a_single_checkpoint_when_best_is_the_latest(
     for step in (1, 2, 3):
         (tmp_path / f"checkpoint-{step}").mkdir()
 
-    _prune_stale_checkpoints(str(tmp_path), 1, keep_step=3)
+    _prune_stale_checkpoints(str(tmp_path), 1, str(tmp_path / "checkpoint-3"))
 
     assert [p.name for p in tmp_path.iterdir()] == ["checkpoint-3"]
 
@@ -5091,6 +5096,60 @@ def test_best_checkpoint_path_is_recorded_for_callbacks(monkeypatch):
     # Visible to on_save at the time it fires, not only afterwards.
     assert spy.paths[-1] == expected
     assert trainer.state.best_model_checkpoint == expected
+
+
+def test_resume_true_finds_the_latest_complete_checkpoint_and_limit_one_keeps_the_best(monkeypatch):
+    _patch_value_and_grad_with_aux(monkeypatch)
+    best_is_first = types.SimpleNamespace(on_step_end=lambda args, state, control, **kw: setattr(state, "best_global_step", state.best_global_step or 1))
+    out_dir = tempfile.mkdtemp()
+    make = lambda: _epoch_flush_loop_trainer(out_dir, microbatches_per_epoch=4, grad_accum=2, epochs=1, save_steps=1, callbacks=[best_is_first], save_total_limit=1)[0]
+    make().train()
+    assert sorted(name for name in os.listdir(out_dir) if name.startswith("checkpoint")) == ["checkpoint-1", "checkpoint-2"], "a run that did not ask for its best model keeps the newest"
+    (wants_best := make()).args.load_best_model_at_end = True
+    wants_best.train()
+    assert sorted(name for name in os.listdir(out_dir) if name.startswith("checkpoint")) == ["checkpoint-1"]
+    os.makedirs(os.path.join(out_dir, "checkpoint-9"))
+    __import__("shutil").copytree(os.path.join(out_dir, "checkpoint-1"), os.path.join(out_dir, "checkpoint-0"))
+    os.makedirs(os.path.join(out_dir, ".checkpoint-3-0123abcd"))
+    (resumed := make()).train(resume_from_checkpoint=True)
+    assert resumed._resume_from_checkpoint == os.path.join(out_dir, "checkpoint-1")
+    assert not os.path.exists(os.path.join(out_dir, ".checkpoint-3-0123abcd"))
+    # As the trainer's own best tracking does: a new best at steps 2 (saved) and 3 (not saved) points at output_dir/best.
+    best_saved_then_unsaved = types.SimpleNamespace(on_step_end=lambda args, state, control, **kw: vars(state).update(best_global_step=state.global_step, best_model_checkpoint=os.path.join(out_dir, "best")) if state.global_step in (2, 3) else None)
+    for segments in ((6,), (2, 4, 6)):  # one run, then the same run resumed twice
+        out_dir, resume = tempfile.mkdtemp(), None
+        for steps in segments:
+            _epoch_flush_loop_trainer(os.path.relpath(out_dir) if resume and steps == 6 else out_dir, microbatches_per_epoch=2 * steps, grad_accum=2, epochs=1, save_steps=2, callbacks=[best_saved_then_unsaved], save_total_limit=2)[0].train(resume_from_checkpoint=resume)
+            resume = os.path.join(out_dir, f"checkpoint-{steps}")
+        assert sorted(name for name in os.listdir(out_dir) if name.startswith("checkpoint")) == ["checkpoint-2", "checkpoint-6"], "the last saved best stays"
+
+
+@pytest.mark.parametrize("stop_at,save_on_stop,saved,left", [(3, True, [2, 3], ["checkpoint-2", "checkpoint-3"]), (3, False, [2], ["checkpoint-2", "checkpoint-9"]), (2, True, [2], ["checkpoint-2", "checkpoint-9"])])
+def test_a_stop_that_saves_ends_on_a_full_checkpoint(monkeypatch, stop_at, save_on_stop, saved, left):
+    _patch_value_and_grad_with_aux(monkeypatch)
+    out_dir, saves = tempfile.mkdtemp(), []
+    os.makedirs(stale := os.path.join(out_dir, "checkpoint-9"))  # a later step of an earlier run
+    os.utime(stale, (100, 100))
+    def on_step_end(args, state, control, **kw):
+        trainer.save_on_stop, trainer.stop_requested = save_on_stop, state.global_step == stop_at
+        if args.load_best_model_at_end:
+            state.best_global_step = 1
+    stop = types.SimpleNamespace(on_step_end=on_step_end, on_save=lambda args, state, control, **kw: saves.append(state.global_step))
+    trainer = _epoch_flush_loop_trainer(out_dir, microbatches_per_epoch=12, grad_accum=2, epochs=1, save_steps=2, callbacks=[stop], save_total_limit=2)[0]
+    trainer.train()
+    assert saves == saved and sorted(name for name in os.listdir(out_dir) if name.startswith("checkpoint")) == left
+    states = [__import__("json").load(open(os.path.join(out_dir, name, "trainer_state.json"))) for name in left if name != "checkpoint-9"]
+    assert states[-1]["global_step"] == saved[-1] and states[-1].keys() == states[0].keys()
+    trainer.args.output_dir, trainer.args.save_steps = tempfile.mkdtemp(), 1
+    trainer.args.save_total_limit, trainer.args.load_best_model_at_end = 1, True
+    trainer.train()  # the best checkpoint alone, plus the one the stop asked for
+    assert sorted(os.listdir(trainer.args.output_dir)) == ["checkpoint-1"] + [f"checkpoint-{stop_at}"] * save_on_stop
+    trainer.args.save_steps, trainer.args.load_best_model_at_end = 2, False
+    if stop_at == 3 and save_on_stop:  # a failed stop save leaves the stopped run to end normally
+        monkeypatch.setattr("unsloth_zoo.mlx.trainer.save_trainable_adapters", lambda model, path: (_ for _ in ()).throw(OSError("disk full")) if path.endswith("checkpoint-3") else None)
+        trainer.args.output_dir = tempfile.mkdtemp()
+        trainer.train()
+        assert trainer._global_step == 3
 
 
 def _tiny_lm_for_loop_tests():
@@ -6042,6 +6101,8 @@ def test_missing_best_weights_clears_callback_best_state(monkeypatch, best_weigh
     shutil.copytree(ckpt, os.path.join(dir_b, "checkpoint-2"))
     if best_weights_present:
         shutil.copytree(os.path.join(dir_a, "best"), os.path.join(dir_b, "best"))
+    else:
+        os.rename(ckpt, ckpt + "-gone")  # the recorded best is not at its old path either
 
     spy = BestSpy()
     resumed = build(dir_b, 8, [1.5, 1.4, 1.3],
@@ -6054,6 +6115,43 @@ def test_missing_best_weights_clears_callback_best_state(monkeypatch, best_weigh
         assert resumed.state.global_step == 4
         assert (resumed._best_metric, resumed._best_step) == (0.9, 2)
         assert resumed.state.best_metric == pytest.approx(0.9)
+        # best/ may hold a later best of the first run: the resumed run ends on the numbered best unless it improves on it.
+        best_dir, state_file = os.path.join(dir_a, "best"), os.path.join(ckpt, "trainer_state.json")
+        def resume(eval_loss, checkpoint=ckpt, steps=4, **state):
+            with open(state_file, "w") as fh:
+                json.dump({**saved, **state}, fh)
+            again, loaded = build(dir_a, steps, [eval_loss], []), []
+            again.model.load_weights = lambda path, strict=True: loaded.append(os.path.relpath(path, dir_a).split("/")[0])
+            again.train(resume_from_checkpoint=checkpoint)
+            return again, loaded[-1]
+        assert resume(1.5)[1] == "best"
+        with open(os.path.join(best_dir, "best_metric.json")) as fh:
+            assert json.load(fh) == [2, 0.9]
+        with open(os.path.join(best_dir, "best_metric.json"), "w") as fh:
+            json.dump([3, 0.8], fh)  # the first run went on to a better step 3
+        assert resume(1.5)[1] == "checkpoint-2"
+        assert resume(1.5, os.path.join(dir_a, "checkpoint-4"), 6)[1] == "checkpoint-2", "nor after a second resume"
+        assert resume(1.5, best_step=1)[1] == "checkpoint-2", "the last saved best stands in for an unsaved one"
+        again, loaded = resume(1.5, best_model_checkpoint=None)
+        assert (again._best_metric, again._best_step, loaded) == (1.5, 4, "best"), "no weights of the recorded best are left"
+        assert resume(0.5)[1] == "best"
+        open(os.path.join(best_dir, "best_metric.json"), "w").close()  # a write cut short
+        assert resume(1.5)[1] == "checkpoint-2"
+        shutil.rmtree(best_dir)
+        assert resume(1.5)[1] == "checkpoint-2", "the numbered best is enough"
+        for native in (True, False):  # False: only the callbacks' state tracks the best
+            dir_c, source = tempfile.mkdtemp(), ckpt
+            with open(state_file, "w") as fh:
+                json.dump(saved if native else {**saved, "best_metric": None, "best_step": None}, fh)
+            for steps in (4, 6):  # into a new output_dir, then on from there: the best stays where it was saved
+                moved = build(dir_c, steps, [1.5], [])
+                moved.args.load_best_model_at_end = native
+                moved.train(resume_from_checkpoint=source)
+                source = os.path.join(dir_c, f"checkpoint-{steps}")
+                with open(os.path.join(source, "trainer_state.json")) as fh:
+                    state = json.load(fh)
+                assert (state["callback_best_metric"], state["callback_best_step"], state["best_model_checkpoint"]) == (0.9, 2, ckpt)
+                assert state["best_step"] == (2 if native else None)
     else:
         # Tracking restarted without best/, so callbacks must see no watermark and the run must not stop against a model it cannot restore.
         assert spy.seen[0] == (4, None, None, None)
@@ -6737,7 +6835,7 @@ def test_max_steps_ragged_pass_flushes_before_the_epoch_callbacks(monkeypatch):
 
 def _epoch_flush_loop_trainer(
     out_dir, *, microbatches_per_epoch, grad_accum, epochs, save_steps=0,
-    callbacks=(), cycle_length=None,
+    callbacks=(), cycle_length=None, save_total_limit=-1,
 ):
     """Trainer running the real loop over recorded micro-batch visits; cycle_length makes the plan a prebuilt
     multi-epoch schedule (torch_randperm path): microbatches_per_epoch is then the whole schedule and cycle_length is
@@ -6771,6 +6869,7 @@ def _epoch_flush_loop_trainer(
         gradient_accumulation_steps=grad_accum,
         logging_steps=10 ** 6,
         save_steps=save_steps,
+        save_total_limit=save_total_limit,
         warmup_steps=5,
         learning_rate=6e-4,
         lr_scheduler_type="linear",
