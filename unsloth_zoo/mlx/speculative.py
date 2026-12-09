@@ -714,8 +714,10 @@ class DraftController:
         if bucket not in self.plain_cost or self.plain_cost[bucket].count < 2:
             return RoundPlan("plain", max(1, min(max(self.min_window, 3), room)))  # long enough to time a running step
 
+        limit = (min(self.max_width, 1 + (self.max_depth if rows[0].can_draft else 0))
+                 if len(rows) == 1 and not rows[0].copy_available else self.max_width)
         rounds = {}
-        for width in range(2, self.max_width + 1):
+        for width in range(2, limit + 1):
             candidate = self._round_at(width, rows, floor)
             if candidate.width > 1:
                 rounds.setdefault(candidate.width, candidate)
@@ -801,6 +803,15 @@ class DraftController:
 
     def _choose(self, candidates, rows, bucket) -> tuple[RoundPlan, bool]:
         trimmed_ready = self.trims and self._cycle_ready(rows)
+        scores = {}
+
+        def score(plan):
+            key = id(plan)
+            value = scores.get(key)
+            if value is None:
+                value = scores[key] = self.score(plan, rows)
+            return value
+
         if self._probe_left > 0:
             # A probe runs a few rounds: one sample moves a rarely drafted position too little.
             probe = next((p for p in candidates if self._identity(p, bucket) == self._probe), None)
@@ -809,26 +820,26 @@ class DraftController:
             if (probe is not None and probe.kind == "round" and len(rows) == 1 and probe.rows[0].source == "draft"
                     and rows[0].priming and not rows[0].folded_replay):
                 # Its width can now draft a prompt still to prime, which only a probe admitted at that price may pay.
-                best = max(candidates, key = lambda plan: self.score(plan, rows))
+                best = max(candidates, key = score)
                 probe = probe if self._affordable(probe, best, rows) else None
             if probe is not None:
                 self._probe_left -= 1
-                self._reference = max(self.score(plan, rows) for plan in candidates)
+                self._reference = max(score(plan) for plan in candidates)
                 return self._shorten(probe), True
             self._probe_left = 0
         # Plain decoding samples no acceptance, so it must beat drafting at the rates the load's samples still allow.
         rounds = [plan for plan in candidates if plan.kind == "round"]
         doubt = 1.0 if not rounds else (
-            max(self.score(plan, rows) for plan in rounds) / max(self.score(plan, rows, optimism = self.optimism) for plan in rounds)
+            max(score(plan) for plan in rounds) / max(self.score(plan, rows, optimism = self.optimism) for plan in rounds)
         )
-        worth = lambda plan: self._worth(plan, rows) * (doubt if plan.kind == "plain" else 1.0)
+        worth = lambda plan: score(plan) * self.plain_margin * doubt if plan.kind == "plain" else score(plan)
         best = max(candidates, key = worth)
         current = next((p for p in candidates if self._identity(p, bucket) == self._current), None)
         if current is not None and worth(best) < worth(current) * self.hysteresis:
             best = current
         if self.steps >= self._next_probe:
             self._next_probe = self.steps + self.probe_every
-            top = self.score(best, rows)
+            top = score(best)
 
             def stale(plan):
                 identity = self._identity(plan, bucket)
@@ -839,13 +850,13 @@ class DraftController:
                 plan for plan in candidates
                 if plan is not best
                 and not (trimmed_ready and self._all_draft(plan))
-                and (self.score(plan, rows) * self.probe_margin >= top or stale(plan))
+                and (score(plan) * self.probe_margin >= top or stale(plan))
             ]
             probe = min(rivals, key = lambda plan: self._measured_at.get(self._identity(plan, bucket), -1), default = None)
             if probe is not None and self._affordable(self._shorten(probe), best, rows, self.probe_rounds):
                 self._probe, self._probe_left = self._identity(probe, bucket), self.probe_rounds - 1
                 self._reference = top
-                if self.score(probe, rows) * self.probe_margin < top:
+                if score(probe) * self.probe_margin < top:
                     gap = self._stale_gap.get(self._probe, self.stale_after)
                     self._stale_gap[self._probe] = min(2 * gap, self.max_stale_after)
                 return self._shorten(probe), True
@@ -860,10 +871,6 @@ class DraftController:
         if held is None or held[1] != "round" or any(state.remaining is None or state.remaining >= held[2] for state in rows):
             self._current = identity
         return best, False
-
-    def _worth(self, plan: RoundPlan, rows: Sequence[RowState]) -> float:
-        # A round's planning, bookkeeping and broken pipelining are not in its measured seconds, so it must clearly win.
-        return self.score(plan, rows) * (self.plain_margin if plan.kind == "plain" else 1.0)
 
     def _shorten(self, plan: RoundPlan) -> RoundPlan:
         return RoundPlan("plain", min(self.min_window, plan.length)) if plan.kind == "plain" else plan

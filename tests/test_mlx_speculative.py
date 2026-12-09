@@ -1348,6 +1348,13 @@ def test_prepared_plans_preserve_controller_state_and_choices():
             else:
                 c.record_plain(s, actual.length, 0.02 * actual.length, 0.02)
     assert controller.cycle_cost[2].points[4][1] == 64
+    c2, widths, calls = DraftController(max_depth = 3, max_copy = 16, min_window = 2, probe_every = 1), [], []
+    c2.draft_acceptance[:], c2.copy_acceptance, c2._credit = [_Ema(0.6, 2)] * 3, _Ema(0.6, 50), 0.0
+    c2._warmup.clear(), c2.plain_cost.update({1: _Ema(0.01, 5), 2: _Ema(0.0312, 5)}), c2.draft_cost.update({1: _Ema(0.03, 5), 2: _Ema(0.03, 5), 3: _Ema(0.03, 5)}), c2.verify_cost.update({2: {w: _Ema(0.035 + 0.005 * w, 5) for w in range(2, 18)}})
+    s1, s2 = [RowState(c2.new_reply())], [RowState(c2.new_reply()), RowState(c2.new_reply(), can_draft = False, copy_available = 2)]
+    orig_ra, orig_sc, c2._round_at, c2.score, c2._affordable, c2.steps = c2._round_at, c2.score, (lambda w, r, f: (widths.append(w), orig_ra(w, r, f))[1]), (lambda p, r, **kw: (calls.append((id(p), kw)), orig_sc(p, r, **kw))[1]), (lambda *a: True), c2._next_probe
+    c2.plan(s1)
+    assert widths == [2, 3, 4] and len(p := [i for i, k in calls if not k]) == len(set(p)) == 4 and (c2.__dict__.update(_next_probe = 999, _probe_left = 0) or [r.stats.probe_at.update(draft = 999, copy = 999) for r in s2]) and c2.plan(s2) == RoundPlan("round", rows = (RowPlan(), RowPlan("copy", 2)))
 def test_tree_budget_runs_the_widest_tree_until_measured_then_the_best_rate_and_keeps_probing():
     budget = TreeBudget({8: 1.0, 16: 1.1}, {8: 1.0}, trained_rows = 8)
     assert {budget.choose() for _ in range(budget.MIN_SAMPLES)} == {16}
