@@ -5446,3 +5446,21 @@ def test_the_grpo_trainer_evaluates_without_changing_its_training_run(tmp_path, 
     # One table per training log and per evaluated split.
     assert "| a_Reward: 1.0000 | b_Reward: 1.0000" in printed and printed.count("Prompt | Completion | <lambda> | Advantage") == 4 + 4
 
+
+
+def test_streaming_preference_reads_the_rows_max_steps_uses_in_stream_order(tmp_path):
+    from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer, MLXGRPOTrainer
+    def trainer(dataset, **overrides):
+        common = _generation_common(tmp_path, reference_free=True, generate_during_eval=False, eval_steps=0)
+        return MLXDPOTrainer(_tiny_model(), Tokenizer(), dataset, args=MLXDPOConfig(**{**common, **overrides}))
+    read, sized = [], trainer(rows(8), max_steps=2, preserve_dataset_order=True)._prepare_data(False)[0]
+    streamed = trainer((read.append(i) or row for i, row in enumerate(rows(12))), max_steps=2, streaming=True)
+    plans = [streamed._prepare_data(False)[0] for _ in range(2)]  # the generator is read once, then its rows reused
+    assert read == list(range(8)) and all(p.rows == sized.rows and p.schedule == sized.schedule for p in plans)
+    streamed.args.max_steps = 3
+    with pytest.raises(ValueError, match="one-shot iterator"):
+        streamed._prepare_data(False)
+    declared = type("Declared", (), {"__iter__": lambda s: iter(rows(5)), "__len__": lambda s: 3, "__getitem__": lambda s, k: []})  # noqa: E501
+    assert len(trainer(declared(), max_steps=-1, streaming=True, per_device_train_batch_size=1)._prepare_data(False)[0].rows) == 3  # noqa: E501
+    with pytest.raises(ValueError, match="GRPO: streaming datasets are not supported"):
+        MLXGRPOTrainer(_tiny_model(), DecodingTokenizer(), iter(_grpo_rows()), reward_funcs=lambda **_: [0.0], args=_grpo_config(tmp_path, streaming=True, compile=False))._prepare_data(False)  # noqa: E501

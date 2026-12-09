@@ -5030,6 +5030,8 @@ def test_final_metrics_separate_sample_and_token_throughput(monkeypatch):
         4 / metrics["train_runtime"], rel=1e-6,
     )
     assert metrics["train_samples_per_second"] != metrics["train_tokens_per_second"]
+    (s := _epoch_flush_loop_trainer(tempfile.mkdtemp(), microbatches_per_epoch=4, grad_accum=2, epochs=1)[0]).args.max_steps, s._train_dataset_for_batches = 2, lambda: iter(())  # a stream: HF counts max_steps x GA x batch  # noqa: E501
+    assert (m := dict(getattr(r := s.train(), "metrics", r)))["train_samples_per_second"] == pytest.approx(4 * s.args.per_device_train_batch_size / m["train_runtime"], rel=1e-6)  # noqa: E501
 
 
 def test_pre_loop_stop_still_reports_a_numeric_epoch(monkeypatch):

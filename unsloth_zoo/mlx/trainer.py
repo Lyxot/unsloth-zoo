@@ -44,6 +44,7 @@ import concurrent.futures
 import contextlib
 import hashlib
 import inspect
+import itertools
 import json
 import math
 import numbers
@@ -2815,6 +2816,40 @@ class MLXTrainer:
                   "batch size 4 with 600-word prompts and 40-160-word answers.")
             notices.add(None)
         return None
+
+    def _read_preference_stream(self, dataset, args):
+        """The rows a streaming preference dataset trains on, bounded as Hugging Face's Trainer bounds a stream."""
+        if args.max_steps > 0:
+            needed = args.max_steps * args.gradient_accumulation_steps * args.per_device_train_batch_size
+        else:
+            needed = _mlx_declared_iterable_length(dataset)
+        if needed is None:
+            raise ValueError(
+                "Unsloth MLX preference: a streaming dataset without a declared "
+                "length needs max_steps > 0."
+            )
+        cached = getattr(self, "_preference_stream_rows", None)
+        if cached is not None and cached[0] is dataset:
+            if needed > cached[1]:
+                raise ValueError(
+                    "Unsloth MLX preference: this streaming dataset is a one-shot "
+                    "iterator that an earlier, shorter run already consumed; pass "
+                    "the dataset again to train longer."
+                )
+            return cached[2][:needed]
+        source = iter(dataset)
+        try:
+            # Deep-copied: a generator may yield and then mutate the same objects.
+            rows = [
+                copy.deepcopy(dict(row) if isinstance(row, collections.abc.Mapping) else row)
+                for row in itertools.islice(source, needed)
+            ]
+        finally:
+            if source is not dataset and hasattr(source, "close"):
+                source.close()  # release the source's file or connection; it is read afresh next time
+        if source is dataset:
+            self._preference_stream_rows = (dataset, needed, rows)
+        return rows
 
     def _preference_vision_options(self):
         """What a preference plan needs to encode rows for a vision-language model."""
@@ -9251,10 +9286,9 @@ class MLXTrainer:
         )
 
         try:
-            _rows_per_pass = len(self._train_dataset_for_batches())
-        except Exception:
-            _rows_per_pass = 0
-        _train_samples = _rows_per_pass * float(self.state.epoch or 0)
+            _train_samples = len(self._train_dataset_for_batches()) * float(self.state.epoch or 0)
+        except Exception:  # a stream, counted as HF's Trainer does
+            _train_samples = max(args.max_steps, 0) * args.gradient_accumulation_steps * args.per_device_train_batch_size * distributed_world_size  # noqa: E501
         # The run's aggregate metrics, dispatched below and returned unchanged so
         # a caller reading MLXTrainOutput and a callback reading on_log agree.
         final_metrics = {
@@ -9436,9 +9470,10 @@ class MLXTrainer:
                 raise ValueError(
                     "Unsloth MLX preference: distributed training is not supported."
                 )
-            if args.streaming:
+            if args.streaming and self.preference_kind == "grpo":
                 raise ValueError(
-                    "Unsloth MLX preference: streaming datasets are not supported."
+                    "Unsloth MLX GRPO: streaming datasets are not supported, as in "
+                    "TRL's GRPOTrainer, whose prompt sampler needs a sized dataset."
                 )
             _reject_group_by_length(_resolve_text_dataset_order(args), "preference")
             # A cadence is optional (a callback can raise should_evaluate), but selecting a best model needs a metric only an evaluation produces.
@@ -9604,6 +9639,11 @@ class MLXTrainer:
                         f"Unsloth MLX {self.preference_kind.upper()}: "
                         "precompute_ref_batch_size must be at least 1."
                     )
+            stream_order = False
+            if args.streaming and _is_mlx_lazy_text_source(train_dataset):
+                train_dataset = self._read_preference_stream(train_dataset, args)
+                # As with Hugging Face's Trainer, a stream trains in its own order.
+                stream_order = args.dataset_order in (None, "default")
             try:
                 len(train_dataset)
                 train_dataset[0]
@@ -9639,7 +9679,7 @@ class MLXTrainer:
                     append_eos=bool(args.append_eos),
                     formatting_func=self.formatting_func,
                     dataset_order=args.dataset_order,
-                    preserve_dataset_order=args.preserve_dataset_order,
+                    preserve_dataset_order=args.preserve_dataset_order or stream_order,
                     seed=args.seed,
                     **self._preference_vision_options(),
                 ), None
@@ -9652,7 +9692,7 @@ class MLXTrainer:
                 num_epochs=preference_epochs,
                 grad_accum=args.gradient_accumulation_steps,
                 dataset_order=args.dataset_order,
-                preserve_dataset_order=args.preserve_dataset_order,
+                preserve_dataset_order=args.preserve_dataset_order or stream_order,
                 seed=args.seed,
                 append_eos=bool(args.append_eos),
                 formatting_func=self.formatting_func,
