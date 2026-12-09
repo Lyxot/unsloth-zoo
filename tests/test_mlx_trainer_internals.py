@@ -1266,7 +1266,7 @@ def test_adamw_weight_decay_uses_hf_bias_norm_filter():
     assert not MLXTrainer._should_apply_weight_decay("vision.blocks.0.norm1.weight")
 
 
-@pytest.mark.parametrize("optim_name", ["muon", "lion"])
+@pytest.mark.parametrize("optim_name", ["lion"])
 def test_decoupled_optimizers_use_hf_parity_manual_decay(optim_name):
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 

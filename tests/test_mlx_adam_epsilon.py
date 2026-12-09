@@ -22,6 +22,8 @@ def _trainer(model=None, **config_kwargs):
         def trainable_parameters(self):
             return {}
 
+        named_modules = staticmethod(list)
+
     trainer = MLXTrainer.__new__(MLXTrainer)
     trainer.model = DummyModel() if model is None else model
     trainer.args = MLXTrainingConfig(**config_kwargs)
@@ -39,6 +41,7 @@ _OPTIMIZER_CONSTRUCTORS = {
         None,
         ("QuantizedMomentAdam", "QuantizedMomentAdamW"),
     ),
+    "unsloth_zoo.mlx.optimizers_muon": (None, ("Muon",)),
 }
 
 
@@ -61,8 +64,6 @@ def _forwarded(monkeypatch, optim_name, model=None, **config_kwargs):
     for target, constructors in targets:
         for constructor in constructors:
             monkeypatch.setattr(target, constructor, _recorder(constructor))
-    trainer_module = importlib.import_module("unsloth_zoo.mlx.trainer")
-    monkeypatch.setattr(trainer_module, "_PerExpertMuon", _recorder("Muon"))
 
     _trainer(
         model=model, optim=optim_name, **config_kwargs,
@@ -91,7 +92,7 @@ def test_config_accepts_adam_epsilon():
     assert MLXTrainingConfig().adam_epsilon is None
 
 
-@pytest.mark.parametrize("optim_name", _EPSILON_TAKING_OPTIMIZERS)
+@pytest.mark.parametrize("optim_name", [*_EPSILON_TAKING_OPTIMIZERS, "muon"])
 def test_adam_epsilon_reaches_the_optimizer(monkeypatch, optim_name):
     _name, kwargs = _forwarded(monkeypatch, optim_name, adam_epsilon=1e-6)
     assert kwargs["eps"] == pytest.approx(1e-6)
@@ -180,7 +181,7 @@ def test_the_lion_optimizer_keeps_the_betas_it_is_given():
     assert tuple(stored) == (pytest.approx(0.95), pytest.approx(0.98))
 
 
-@pytest.mark.parametrize("optim_name", ["sgd", "muon", "lion"])
+@pytest.mark.parametrize("optim_name", ["sgd", "lion"])
 def test_epsilon_is_not_forwarded_to_epsilon_free_optimizers(monkeypatch, optim_name):
     _name, kwargs = _forwarded(monkeypatch, optim_name, adam_epsilon=1e-6)
     assert "eps" not in kwargs
@@ -215,7 +216,7 @@ def test_the_adafactor_fallback_rejects_a_bad_epsilon():
         )._build_optimizer(total_steps=4)
 
 
-@pytest.mark.parametrize("optim_name", ["sgd", "muon", "lion", "adafactor"])
+@pytest.mark.parametrize("optim_name", ["sgd", "lion", "adafactor"])
 @pytest.mark.parametrize("bad", [-1.0, float("nan"), "not-a-number"])
 def test_epsilon_free_optimizers_ignore_an_invalid_epsilon(
     monkeypatch, optim_name, bad,

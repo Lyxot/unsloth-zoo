@@ -853,6 +853,7 @@ def _text_assistant_only_loss_arg(args):
 _FULL_PRECISION_STATE_NAMES = {
     "lion_8bit": "lion", "paged_lion_8bit": "lion", "lion_32bit": "lion", "paged_lion_32bit": "lion",
     "ademamix_8bit": "ademamix", "paged_ademamix_8bit": "ademamix", "paged_ademamix_32bit": "ademamix",
+    "muon_8bit": "muon",
 }
 _ANNOUNCED_FULL_PRECISION_STATE = set()
 
@@ -912,8 +913,8 @@ def _packed_like(optimizer, new, old, shape):
 def _donate_optimizer_state(optimizer):
     """The no-op reshape splits mx.compile's multi-output kernel, which never donates inputs, so state updates in place."""
     apply_single = getattr(type(optimizer), "apply_single", None)
-    if apply_single is None:
-        return optimizer
+    if apply_single is None or apply_single is getattr(optim.Optimizer, "apply_single", None):
+        return optimizer  # Muon overrides apply_gradients instead, so nothing here would run
     # Weak: a strong self-reference would hold the optimizer until a cyclic GC.
     owner = weakref.ref(optimizer)
 
@@ -1029,33 +1030,6 @@ class _BiasCorrectedAdamax(optim.Adamax):
         state["v"] = v
         clr = (lr / (1 - b1 ** self.step)).astype(gradient.dtype)
         return parameter - clr * m / (v + self.eps)
-
-
-class _PerExpertMuon(optim.Muon):
-    """mx.optim.Muon flattens stacked MoE experts to one row each: step every expert as its own matrix, as CUDA does."""
-
-    def apply_gradients(self, gradients, parameters):
-        # update() passes the model. Its switch layers and their LoRA wrappers declare num_experts.
-        self._expert_ids = {
-            id(value) for module in parameters.modules() if hasattr(module, "num_experts") for value in module.values()
-        }
-        return super().apply_gradients(gradients, parameters)
-
-    def apply_single(self, gradient, parameter, state):
-        step = super().apply_single
-
-        def one_matrix(gradient, parameter, v):
-            state = {"v": v}
-            return step(gradient, parameter, state), state["v"]
-
-        # In float16 the norm of a small gradient underflows to 0, and the step divides by it.
-        arrays = (gradient, parameter, state["v"])
-        if gradient.dtype == mx.float16:
-            arrays = tuple(array.astype(mx.float32) for array in arrays)
-        experts = gradient.ndim == 3 and id(parameter) in self._expert_ids
-        updated, v = (mx.vmap(one_matrix) if experts else one_matrix)(*arrays)
-        state["v"] = v.astype(state["v"].dtype)
-        return updated.astype(parameter.dtype)
 
 
 _part_is_norm = _mlx_norm_path_part_is_norm
@@ -4403,8 +4377,17 @@ class MLXTrainer:
             self._coupled_weight_decay = float(wd or 0.0)
             optimizer = optim.SGD(learning_rate=initial_lr, weight_decay=0.0)
         elif opt_name == "muon":
+            from .optimizers_muon import Muon, muon_adamw_paths, muon_fused_blocks, muon_kwargs_from_optim_args
             self._manual_weight_decay = float(wd or 0.0)
-            optimizer = _PerExpertMuon(learning_rate=initial_lr, weight_decay=0.0)
+            adam_epsilon = getattr(self.args, "adam_epsilon", None)
+            optimizer = Muon(
+                learning_rate=initial_lr,
+                adamw_paths=muon_adamw_paths(self.model),
+                fused_blocks=muon_fused_blocks(self.model),
+                betas=(0.9 if adam_beta1 is None else float(adam_beta1), 0.999 if adam_beta2 is None else float(adam_beta2)),
+                eps=1e-8 if adam_epsilon is None else _resolve_adam_epsilon(adam_epsilon),
+                **muon_kwargs_from_optim_args(getattr(self.args, "optim_args", None)),
+            )
         elif opt_name == "lion":
             self._manual_weight_decay = float(wd or 0.0)
             # Unset betas keep MLX's Lion default (0.9, 0.99).

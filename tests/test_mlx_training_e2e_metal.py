@@ -28,7 +28,7 @@ if _METAL:
     import mlx.optimizers as optim
     from mlx.utils import tree_flatten, tree_map, tree_unflatten
     from mlx_lm.models.switch_layers import SwitchLinear
-    from mlx_lm.tuner.lora import LoRALinear, LoRASwitchLinear
+    from mlx_lm.tuner.lora import LoRALinear
     from unsloth_zoo.mlx import inference, matmul
     from unsloth_zoo.mlx.loader import FastMLXModel
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
@@ -93,7 +93,7 @@ def test_muon_steps_every_moe_expert_as_its_own_matrix(compiled):
     class Model(nn.Module):
         def __init__(self):
             super().__init__()
-            self.experts = LoRASwitchLinear(6, 32, 4, r=1)
+            self.experts = SwitchLinear(6, 32, 4, bias=False)
             self.dense = nn.Linear(6, 32)
             self.conv = nn.Conv1d(6, 32, 4)
             self.depthwise_conv = nn.Conv1d(32, 32, 4, groups=32)
@@ -120,15 +120,16 @@ def test_muon_steps_every_moe_expert_as_its_own_matrix(compiled):
         mx.eval(state)
 
     def alone(value, value_grads):
-        muon = optim.Muon(learning_rate=0.1, weight_decay=0.0)
+        from unsloth_zoo.mlx.optimizers_muon import Muon
+        muon = Muon(learning_rate=0.1)
         for grad in value_grads:
             value = muon.apply_gradients({"w": grad}, {"w": value})["w"]
         return value
 
     for name, trained in tree_flatten(model.parameters()):
         value, value_grads = start[name], [grad[name] for grad in grads]
-        if name.startswith("experts."):
-            expected = mx.stack([alone(value[i], [grad[i] for grad in value_grads]) for i in range(4)])
+        if value.ndim == 3:
+            expected = mx.stack([alone(value[i], [grad[i] for grad in value_grads]) for i in range(len(value))])
         else:
             expected = alone(value, value_grads)
         assert mx.allclose(trained, expected, atol=1e-5), name
