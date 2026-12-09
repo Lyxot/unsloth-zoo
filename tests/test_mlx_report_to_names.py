@@ -83,3 +83,12 @@ def test_defaults_are_unchanged(fake_loggers, tmp_path):
     _setup(str(tmp_path))
     assert fake_loggers["wandb"]["name"] is None
     assert fake_loggers["tensorboard"] == str(tmp_path / "runs")
+
+
+def test_wandb_config_names_servers_without_their_login(fake_loggers, tmp_path):
+    from unsloth_zoo.mlx.trainer import _without_url_logins
+
+    held = {"m": "https://me:p@s s@host:80/v1", "q": "http://h?to=a@b", "json": r'{"a": "http:\/\/me:pw\u0040a", "b": "http://b/x@y"}', "n": 3}
+    assert _without_url_logins(held) == {"m": "https://host:80/v1", "q": "http://h?to=a@b", "json": '{"a": "http://a", "b": "http://b/x@y"}', "n": 3}
+    _setup(str(tmp_path), run_name="http://me:pw@host")
+    assert fake_loggers["wandb"]["config"]["run_name"] == "http://host"
