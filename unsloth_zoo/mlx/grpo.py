@@ -2315,22 +2315,38 @@ def grpo_distillation_sampler_problem(sampling, score_temperature, *, rollout_lo
 
 def grpo_terminal_logps(model, batch, temperature, terminal=None, excess=False):
     """completion_logps, except that a target in terminal (token ids) scores the log of the set's summed probability;
-    with excess, only what that adds over the target's own log-prob (zero off the set)."""
-    if terminal is None:
+    with excess, only what that adds over the target's own log-prob (zero off the set). A text head GKD's hidden route
+    supports is projected a chunk of positions at a time, never as [rows, T, V] logits."""
+    from .distill import DEFAULT_CHUNK_SIZE, _gkd_head_spec, _head_inputs, _project
+
+    if terminal is None and isinstance(batch, Mapping):
         return mx.stop_gradient(completion_logps(model, batch, temperature))
-    logits = _preference_logits(model, batch).astype(mx.float32)
-    if max(terminal) >= logits.shape[-1]:  # the logit width, which a config's (padded) vocab_size need not be
-        raise ValueError(f"Unsloth: unsloth_distillation_terminal_tokens id {max(terminal)} is past the model's "
-                         f"{logits.shape[-1]} logits.")
-    if temperature != 1.0:
-        logits = logits / temperature
     targets = _preference_ids(batch)[:, 1:]
-    targets = mx.where((targets >= 0) & (targets < logits.shape[-1]), targets, 0)
-    token = -nn.losses.cross_entropy(logits, targets, reduction="none").reshape(targets.shape)
-    ids = mx.array(terminal, dtype=mx.int32)
-    stop = mx.logsumexp(logits[..., ids], axis=-1) - mx.logsumexp(logits, axis=-1)
-    in_set = (targets[..., None] == ids).any(axis=-1)
-    return mx.stop_gradient(mx.where(in_set, stop - token, 0.0) if excess else mx.where(in_set, stop, token))
+    spec = None if isinstance(batch, Mapping) else _gkd_head_spec(model)
+    if spec is None:
+        chunks = [(_preference_logits(model, batch).astype(mx.float32), targets)]
+    else:
+        hidden, head = _head_inputs(model, spec, _preference_ids(batch)[:, :-1])
+        chunks = ((_project(hidden[:, start:start + DEFAULT_CHUNK_SIZE], head, spec)[0].astype(mx.float32),
+                   targets[:, start:start + DEFAULT_CHUNK_SIZE]) for start in range(0, targets.shape[1], DEFAULT_CHUNK_SIZE))
+    scored = []
+    for logits, chunk in chunks:
+        if terminal is not None and max(terminal) >= logits.shape[-1]:  # the logit width, not a padded vocab_size
+            raise ValueError(f"Unsloth: unsloth_distillation_terminal_tokens id {max(terminal)} is past the model's "
+                             f"{logits.shape[-1]} logits.")
+        if temperature != 1.0:
+            logits = logits / temperature
+        chunk = mx.where((chunk >= 0) & (chunk < logits.shape[-1]), chunk, 0)
+        total = mx.logsumexp(logits, axis=-1)
+        token = mx.take_along_axis(logits, chunk[..., None], axis=-1)[..., 0] - total
+        if terminal is not None:
+            ids = mx.array(terminal, dtype=mx.int32)
+            stop = mx.logsumexp(logits[..., ids], axis=-1) - total
+            in_set = (chunk[..., None] == ids).any(axis=-1)
+            token = mx.where(in_set, stop - token, 0.0) if excess else mx.where(in_set, stop, token)
+        scored.append(mx.stop_gradient(token))
+        mx.eval(scored[-1])  # frees this chunk's logits
+    return scored[0] if len(scored) == 1 else mx.concatenate(scored, axis=1)
 
 
 def grpo_distillation_teacher(teacher_model=None, teacher_policy=None):
