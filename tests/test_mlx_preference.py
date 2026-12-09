@@ -4583,6 +4583,8 @@ def test_grpo_rollout_warper_matches_hf_sampling_processors(settings):
         assert torch.equal(hf_logits_warper(penalized, [placeholder, 1, placeholder])(torch.tensor([placeholder, 2]), scores.clone()), plain)
     tied =hf_logits_warper(GRPOSampling(top_p=0.5), [1])(torch.tensor([1]), torch.tensor([[0.0, 1.0, 1.0, 1.0]]))
     assert torch.isfinite(tied).sum() == 2  # HF keeps two of the three tied logits
+    tied = hf_logits_warper(GRPOSampling(top_p=0), [1])(torch.tensor([1]), torch.tensor([[0.0, 2.0, 2.0]]))
+    assert torch.isfinite(tied).tolist() == [[False, True, False]]  # argmax, as greedy decoding takes
     plain, rows = GRPOSampling(**{**settings, "repetition_penalty": 1.0}), torch.randn(3, 12) * 3
     batched = _rollout_sampling(plain, ())[1](rows[:, None])[:, 0]  # every row at once, shaped as decode logits
     assert torch.allclose(batched, torch.cat([hf_logits_warper(plain, [1])(torch.tensor([1]), row[None]) for row in rows]))
@@ -5111,7 +5113,7 @@ def test_grpo_config_resolves_as_cuda_unsloth(overrides, expected, warns):
     ({"temperature": 10.0}, "between 0 and 10"),
     ({"loss_type": "cispo"}, "loss_type='cispo'"),
     ({"use_liger_loss": True}, "use_liger_loss"),
-    ({"generation_kwargs": {"num_beams": 2}}, r"\['num_beams'\] are not supported"),
+    ({"generation_kwargs": {"num_beams": 2}}, r"^Unsloth MLX: generation_kwargs \['num_beams'\] are not supported"),
     ({"generation_kwargs": {"do_sample": False}}, "do_sample must be True"),
     ({"top_p": 1.5}, "top_p=1.5 is out of range"),
     ({"generation_batch_size": 4, "steps_per_generation": 2}, "not both"),
@@ -5150,9 +5152,9 @@ def test_vllm_rollout_params_let_vllm_sampling_params_override_all_but_what_grpo
     rescoring = lambda params: grpo_distillation_sampler_problem(sampling, 0.9, rollout_logps=False, vllm_params=params)  # noqa: E731
     assert rescoring(vllm_rollout_params(sampling, 5, user)) is None
     assert "structured_outputs" in rescoring({**base, "top_p": 1.0, "stop": ["</s>"], "structured_outputs": object()})
-    # top_p=0 keeps the most likely token, which vLLM spells top_k=1 (it rejects top_p=0).
+    # top_p=0 keeps the most likely token, which vLLM spells temperature=0 (it rejects top_p=0).
     zero = GRPOSampling(max_tokens=8, top_p=0.0, top_k=5)
-    assert vllm_rollout_params(zero, 5) == {**base, "temperature": 1.0, "top_p": 1.0, "top_k": 1}
+    assert vllm_rollout_params(zero, 5) == {**base, "temperature": 0.0, "top_p": 1.0, "top_k": 1}
     assert vllm_rollout_params(zero, 5, user)["top_k"] == 5  # unless vllm_sampling_params sets its own top_p
 
 

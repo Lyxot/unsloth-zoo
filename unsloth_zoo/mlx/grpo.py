@@ -156,8 +156,8 @@ def vllm_rollout_params(sampling, eos_id, vllm_sampling_params=None):
             }
         params.update((name, value) for name, value in overrides.items()
                       if name in names and name not in _VLLM_CONFIG_OWNED)
-    if params["top_p"] == 0:  # keeps only the most likely token (HF's min_tokens_to_keep=1); vLLM wants 0 < top_p <= 1
-        params.update(top_p=1.0, top_k=1)
+    if params["top_p"] == 0:  # keeps only the most likely token (HF's min_tokens_to_keep=1), vLLM's greedy decoding
+        params.update(temperature=0.0, top_p=1.0, top_k=1)
     return params
 
 
@@ -741,6 +741,8 @@ def hf_logits_filter(sampling, logits):
         logits = logits / sampling.temperature
     removed = mx.array(-float("inf"), mx.float32)
     vocab = logits.shape[-1]
+    if sampling.top_p == 0:  # one token is kept, the first of a tie as greedy decoding takes
+        return mx.where(mx.arange(vocab) == mx.argmax(logits, axis=-1, keepdims=True), logits, removed)
     if sampling.top_k:
         kept = vocab - min(int(sampling.top_k), vocab)
         cutoff = mx.sort(logits, axis=-1)[..., kept:kept + 1]
@@ -1868,7 +1870,7 @@ def grpo_sampling(config):
     unsupported = sorted(set(kwargs) - set(_GENERATION_KWARGS))
     if unsupported:
         raise ValueError(
-            f"Unsloth MLX GRPO: generation_kwargs {unsupported} are not supported; "
+            f"Unsloth MLX: generation_kwargs {unsupported} are not supported; "
             f"MLX rollouts take {', '.join(_GENERATION_KWARGS)}."
         )
     if kwargs.pop("do_sample", True) is not True:
