@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""On real MLX: the reward model, its TRL preprocessing and pairwise loss, and the reward trainer."""
+"""On real MLX: the reward model and trainer, and PPO's rewards, advantages and losses against TRL's torch code."""
 
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ import mlx.nn as nn  # noqa: E402
 from mlx.utils import tree_flatten  # noqa: E402
 from mlx_lm.models import gpt2, gpt_neox, qwen3  # noqa: E402
 
+from unsloth_zoo.mlx import ppo  # noqa: E402
 from unsloth_zoo.mlx.loader import linear_to_lora_layers  # noqa: E402
 from unsloth_zoo.mlx.utils import mlx_training_patches_active  # noqa: E402
 from unsloth_zoo.mlx.reward import (  # noqa: E402
@@ -219,3 +220,265 @@ def test_head_saves_and_refuses_a_model_of_another_width(tmp_path, monkeypatch):
     other.score = nn.Linear(16, 1, bias = False)
     with pytest.raises(ValueError, match = "hidden_size"):
         other.load_head(tmp_path)
+
+
+# ---- PPO -------------------------------------------------------------------------------------------------------------
+
+
+def _trl_block(logprobs, ref_logprobs, values, scores, sequence_lengths, new_logprobs, vpred, args):
+    """TRL 0.23's PPOTrainer.train tensor code, verbatim but for the names, on one micro-batch."""
+    from trl.core import masked_mean, masked_whiten
+
+    t = lambda x: torch.tensor(np.array(x), dtype = torch.float32)
+    logprobs, ref_logprobs, values, scores = map(t, (logprobs, ref_logprobs, values, scores))
+    new_logprobs, vpred = t(new_logprobs), t(vpred)
+    sequence_lengths = torch.tensor(sequence_lengths)
+    response_idxs = torch.arange(logprobs.shape[1]).repeat(logprobs.shape[0], 1)
+    padding_mask = response_idxs > sequence_lengths.unsqueeze(1)
+    logprobs = torch.masked_fill(logprobs, padding_mask, 1.0)
+    ref_logprobs = torch.masked_fill(ref_logprobs, padding_mask, 1.0)
+    sequence_lengths_p1 = sequence_lengths + 1
+    padding_mask_p1 = response_idxs > (sequence_lengths_p1.unsqueeze(1))
+    values = torch.masked_fill(values, padding_mask_p1, 0)
+    logr = ref_logprobs - logprobs
+    kl = -logr if args.kl_estimator == "k1" else (logr.exp() - 1) - logr
+    non_score_reward = -args.kl_coef * kl
+    rewards = non_score_reward.clone()
+    actual_start = torch.arange(rewards.size(0))
+    actual_end = torch.where(sequence_lengths_p1 < rewards.size(1), sequence_lengths_p1, sequence_lengths)
+    rewards[actual_start, actual_end] += scores
+    if args.whiten_rewards:
+        rewards = masked_whiten(rewards, mask = ~padding_mask_p1, shift_mean = False)
+        rewards = torch.masked_fill(rewards, padding_mask_p1, 0)
+    lastgaelam, advantages_reversed, gen_length = 0, [], logprobs.shape[1]
+    for step in reversed(range(gen_length)):
+        nextvalues = values[:, step + 1] if step < gen_length - 1 else 0.0
+        delta = rewards[:, step] + args.gamma * nextvalues - values[:, step]
+        lastgaelam = delta + args.gamma * args.lam * lastgaelam
+        advantages_reversed.append(lastgaelam)
+    advantages = torch.stack(advantages_reversed[::-1], axis = 1)
+    returns = advantages + values
+    advantages = masked_whiten(advantages, ~padding_mask)
+    advantages = torch.masked_fill(advantages, padding_mask, 0)
+
+    new_logprobs = torch.masked_fill(new_logprobs, padding_mask, 1.0)
+    vpred = torch.masked_fill(vpred, padding_mask_p1, 0)
+    vpredclipped = torch.clamp(vpred, values - args.cliprange_value, values + args.cliprange_value)
+    vf_loss = 0.5 * masked_mean(torch.max(torch.square(vpred - returns), torch.square(vpredclipped - returns)), ~padding_mask_p1)
+    ratio = torch.exp(new_logprobs - logprobs)
+    pg_losses = -advantages * ratio
+    pg_losses2 = -advantages * torch.clamp(ratio, 1.0 - args.cliprange, 1.0 + args.cliprange)
+    pg_loss = masked_mean(torch.max(pg_losses, pg_losses2), ~padding_mask)
+    return {"rewards": rewards, "advantages": advantages, "returns": returns, "loss": pg_loss + args.vf_coef * vf_loss,
+            "pg_loss": pg_loss, "vf_loss": vf_loss}
+
+
+@pytest.mark.parametrize("kl_estimator, whiten_rewards", [("k1", False), ("k3", True)])
+def test_rewards_advantages_and_losses_match_trl(kl_estimator, whiten_rewards):
+    args = ppo.MLXPPOConfig(kl_estimator = kl_estimator, whiten_rewards = whiten_rewards, kl_coef = 0.3, gamma = 0.97, lam = 0.9)
+    rng = np.random.default_rng(0)
+    rows, width = 9, 6
+    # A full row (score at its own last token), short rows, and one with no valid token.
+    sequence_lengths = np.array([5, 2, 0, -1, 3, 4, 1, 5, 2])
+    logprobs, ref_logprobs, new_logprobs = (rng.normal(-2, 0.5, (rows, width)) for _ in range(3))
+    values, vpred = rng.normal(0, 1, (rows, width)), rng.normal(0, 1, (rows, width))
+    scores = rng.normal(0, 2, rows)
+    expected = _trl_block(logprobs, ref_logprobs, values, scores, sequence_lengths, new_logprobs, vpred, args)
+
+    lengths = mx.array(sequence_lengths)
+    steps = mx.arange(width)[None, :]
+    padding_mask, padding_mask_p1 = steps > lengths[:, None], steps > (lengths + 1)[:, None]
+    lp = mx.where(padding_mask, ppo.INVALID_LOGPROB, mx.array(logprobs, mx.float32))
+    ref = mx.where(padding_mask, ppo.INVALID_LOGPROB, mx.array(ref_logprobs, mx.float32))
+    vals = mx.where(padding_mask_p1, 0.0, mx.array(values, mx.float32))
+    rewards, _, _ = ppo._ppo_rewards(lp, ref, mx.array(scores, mx.float32), lengths, args.kl_coef, args.kl_estimator)
+    if whiten_rewards:
+        rewards = mx.where(padding_mask_p1, 0.0, ppo.masked_whiten(rewards, mx.logical_not(padding_mask_p1), shift_mean = False))
+    advantages = ppo.gae_advantages(rewards, vals, args.gamma, args.lam)
+    returns = advantages + vals
+    advantages = mx.where(padding_mask, 0.0, ppo.masked_whiten(advantages, mx.logical_not(padding_mask)))
+    new = mx.where(padding_mask, ppo.INVALID_LOGPROB, mx.array(new_logprobs, mx.float32))
+    vp = mx.where(padding_mask_p1, 0.0, mx.array(vpred, mx.float32))
+    loss, stats = ppo.ppo_losses(new, lp, advantages, vp, vals, returns, mx.logical_not(padding_mask),
+                                 mx.logical_not(padding_mask_p1), args)
+    for name, got in (("rewards", rewards), ("advantages", advantages), ("returns", returns)):
+        assert np.allclose(np.array(got), expected[name].numpy(), atol = 1e-5), name
+    for name, got in (("loss", loss), ("pg_loss", stats["pg_loss"]), ("vf_loss", stats["vf_loss"])):
+        assert got.item() == pytest.approx(expected[name].item(), rel = 1e-5, abs = 1e-6), name
+
+
+def test_right_padded_rows_score_each_response_as_alone():
+    policy = _decoder(seed = 4, lora = False)
+    value = MLXRewardModel(_decoder(seed = 5, lora = False), pad_token_id = PAD)
+    prompts, responses = [[3, 4, 5, 6, 7], [9, 10]], [[11, 12, EOS], [13, 14, 15]]
+    trainer = ppo.MLXPPOTrainer.__new__(ppo.MLXPPOTrainer)
+    trainer.pad_token_id = PAD
+    ids, padded, positions = trainer._pad(prompts, responses)
+    logprobs, _ = ppo._response_logprobs(policy, ids, positions, padded, 0.7)
+    values = ppo._token_values(value, ids, positions)
+    for row, (prompt, response) in enumerate(zip(prompts, responses)):
+        alone = mx.array([prompt + response])
+        lp, _ = ppo._response_logprobs(policy, alone, ppo._response_positions([len(prompt)], len(response)), mx.array([response]), 0.7)
+        assert np.allclose(np.array(logprobs[row]), np.array(lp[0]), atol = 1e-4), row
+        # The logits before each response token score it.
+        logits = policy(alone)[0, len(prompt) - 1:-1].astype(mx.float32) / 0.7
+        direct = (logits - mx.logsumexp(logits, axis = -1, keepdims = True))[mx.arange(len(response)), mx.array(response)]
+        assert np.allclose(np.array(lp[0]), np.array(direct), atol = 1e-4), row
+        v = ppo._token_values(value, alone, ppo._response_positions([len(prompt)], len(response)))
+        assert np.allclose(np.array(values[row]), np.array(v[0]), atol = 1e-4), row
+        direct = (value.hidden_states(alone)[0, len(prompt) - 1:-1].astype(mx.float32) @ value.score.weight.T)[:, 0]
+        assert np.allclose(np.array(v[0]), np.array(direct), atol = 1e-4), row
+
+
+def test_one_update_starts_on_policy_and_trains_policy_and_value_only(tmp_path, monkeypatch):
+    policy = _decoder(seed = 6)
+    reward_model = MLXRewardModel(_decoder(seed = 7, lora = False), pad_token_id = PAD, seed = 7)
+    value_model = MLXRewardModel(_decoder(seed = 8), pad_token_id = PAD, seed = 8)
+    rng = np.random.default_rng(2)
+    prompts = [{"input_ids": rng.integers(2, VOCAB, rng.integers(2, 7)).tolist()} for _ in range(8)]
+    prompts[0]["input_ids"] = [PAD, prompts[0]["input_ids"][0], PAD, *prompts[0]["input_ids"][1:], PAD]
+
+    def generate(self, batch, update):
+        # Distinct lengths, one row without EOS, one that stops at once.
+        return [[*rng.integers(2, VOCAB, n).tolist(), EOS][: 5] for n in (4, 1, 0, 6, 2, 3, 4, 1)][: len(batch)]
+
+    monkeypatch.setattr(ppo.MLXPPOTrainer, "_generate", generate)
+    args = ppo.MLXPPOConfig(
+        output_dir = str(tmp_path), per_device_train_batch_size = 4, gradient_accumulation_steps = 2, num_ppo_epochs = 1,
+        total_episodes = 8, learning_rate = 1e-2, warmup_steps = 0, stop_token = "eos", missing_eos_penalty = 1.0, seed = 0,
+        save_steps = 500,
+    )
+    trainer = ppo.MLXPPOTrainer(args, _Tokenizer(), policy, None, reward_model, prompts, value_model = value_model)
+    assert trainer.train_dataset[0] == [token for token in prompts[0]["input_ids"] if token != PAD]
+    snapshot = lambda module: {k: np.array(v) for k, v in tree_flatten(module.parameters())}
+    policy_before, value_before, reward_before = snapshot(policy), snapshot(value_model), snapshot(reward_model)
+    active, forward = [], MLXRewardModel.hidden_states
+    monkeypatch.setattr(MLXRewardModel, "hidden_states", lambda self, ids: active.append(mlx_training_patches_active()) or forward(self, ids))
+    trainer.train()
+    assert True in active and not mlx_training_patches_active(), "trains under the training patches, then releases them"
+    (log,) = trainer.state.log_history
+    # The rollout policy starts at the reference: its LoRA B is zero.
+    assert log["objective/kl"] == pytest.approx(0.0, abs = 1e-5)
+    changed = lambda before, module: [k for k, v in tree_flatten(module.parameters()) if not np.array_equal(np.array(v), before[k])]
+    assert changed(reward_before, reward_model) == []
+    assert any(k.endswith("lora_b") for k in changed(policy_before, policy))
+    assert "score.weight" in changed(value_before, value_model)
+    assert set(changed(policy_before, policy)) <= {k for k, _ in tree_flatten(policy.trainable_parameters())}
+    assert (tmp_path / "checkpoint-1" / "adapters.safetensors").is_file(), "a steps run saves its last update"
+    assert trainer.state.episode == 8
+
+
+def test_first_minibatch_ratio_is_one(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    seen = []
+    original = ppo.ppo_losses
+
+    def record(*args, **kwargs):
+        loss, stats = original(*args, **kwargs)
+        seen.append((stats["ratio"].item(), stats["approxkl"].item()))
+        return loss, stats
+
+    monkeypatch.setattr(ppo, "ppo_losses", record)
+    monkeypatch.setattr(ppo.MLXPPOTrainer, "_generate", lambda self, batch, update: [[5, 6, EOS], [7], [8, 9, 10, 11]] * 2)
+    args = ppo.MLXPPOConfig(output_dir = str(tmp_path), per_device_train_batch_size = 6, gradient_accumulation_steps = 1,
+                            num_ppo_epochs = 2, total_episodes = 6, learning_rate = 1e-2, warmup_steps = 0, seed = 0,
+                            save_steps = 1)
+    args.save_strategy = "no"
+    prompts = [{"input_ids": [3, 4]}, {"input_ids": [3, 4, 5, 6]}, {"input_ids": [9]}] * 2
+    trainer = ppo.MLXPPOTrainer(args, _Tokenizer(), _decoder(seed = 9), None,
+                                MLXRewardModel(_decoder(seed = 10, lora = False), pad_token_id = 5),
+                                prompts, value_model = MLXRewardModel(_decoder(seed = 11), pad_token_id = PAD))
+    assert trainer.reward_model.pad_token_id == 5, "the caller's reward model is left as given"
+    written = []
+    failing = SimpleNamespace(log = lambda *args, **kwargs: written.append("wandb") or 1 / 0, finish = lambda: written.append("finished") or 1 / 0)  # a sink that errors stops nothing
+    writer = SimpleNamespace(add_scalar = lambda *entry: written.append(entry), close = lambda: written.append("closed") or 1 / 0)
+    score, scored_at = MLXRewardModel.__call__, []
+    monkeypatch.setattr(MLXRewardModel, "__call__", lambda self, ids, indices = None: (
+        scored_at.extend(zip(np.array(ids).tolist(), np.array(indices).tolist())) if self is trainer.reward_model else None)
+        or score(self, ids, indices))
+    caps = []
+    monkeypatch.setattr(ppo.MLXTrainer, "_configure_memory_limits", lambda limits: caps.append(limits.args.memory_limit_gb))
+    monkeypatch.setattr(ppo.MLXTrainer, "_restore_memory_limits", lambda limits: caps.append("restored"))
+    monkeypatch.setattr(ppo.MLXTrainer, "_setup_report_to_callbacks", lambda reporters: setattr(reporters, "_report_to_handles", (failing, writer)))
+    from transformers import TrainerCallback
+
+    saved_before_end, logs_seen = [], []
+
+    class SaveAtEnd(TrainerCallback):
+        def on_log(self, args, state, control, logs = None, **kwargs):
+            logs_seen.append(dict(logs))
+
+        def on_train_end(self, args, state, control, **kwargs):
+            saved_before_end.append(any(tmp_path.iterdir()))
+            control.should_save = True
+
+    trainer.callback_handler.add_callback(SaveAtEnd())
+    trainer.train()
+    (first_ratio, first_kl), (second_ratio, _) = seen
+    assert first_ratio == pytest.approx(1.0, abs = 1e-5) and first_kl == pytest.approx(0.0, abs = 1e-8)
+    assert second_ratio != pytest.approx(1.0, abs = 1e-5)
+    ratio_var = [log["val/ratio_var"] for log in logs_seen if "val/ratio_var" in log]
+    assert ratio_var == [pytest.approx(np.var([first_ratio, second_ratio], ddof = 1), rel = 1e-4)], "sample variance, as TRL"
+    assert ("val/ratio_var", ratio_var[0], 1) in written and "wandb" in written and written[-2:] == ["finished", "closed"], "report_to gets every scalar"
+    assert caps == [args.memory_limit_gb, "restored"], "MLXTrainer's memory caps apply around training"
+    assert len(scored_at) == 6 and all(row[i] in (EOS, 7, 11) and row[i + 1:i + 2] in ([], [PAD]) for row, i in scored_at), \
+        "the reward reads each response's last token"
+    assert saved_before_end == [False], "save_strategy='no' saves nothing of its own"
+    assert (tmp_path / "checkpoint-1").is_dir(), "as TRL, should_save set in on_train_end still saves"
+
+
+def test_rollouts_stop_only_at_the_stop_token_and_keep_it(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from unsloth_zoo.mlx import generate
+
+    seen = []
+
+    def generate_batch(model, tokenizer, requests, defaults):
+        seen.append((defaults.stop_token_ids, defaults.prefill_batch_size, defaults.completion_batch_size, len(requests)))
+        outputs = {2: SimpleNamespace(token_ids = [5, 6], finish_reason = "stop"), 3: SimpleNamespace(token_ids = [5, 6, 7], finish_reason = "length")}
+        return [outputs[request.prompt_token_ids[0]] for request in requests]
+
+    monkeypatch.setattr(generate, "generate_batch", generate_batch)
+    trainer = lambda tokenizer = None, **kwargs: ppo.MLXPPOTrainer(
+        ppo.MLXPPOConfig(output_dir = str(tmp_path), response_length = 3, **kwargs), tokenizer or _Tokenizer(), _decoder(lora = False), None,
+        MLXRewardModel(_decoder(lora = False), pad_token_id = PAD), [{"input_ids": [2, 3]}] * 16,
+        value_model = MLXRewardModel(_decoder(), pad_token_id = PAD))
+    assert trainer(stop_token = "eos")._generate([[2], [3]], 0) == [[5, 6, EOS], [5, 6, 7]]
+    assert trainer(stop_token_id = 9, local_rollout_forward_batch_size = 1)._generate([[2], [3]], 0) == [[5, 6, 9], [5, 6, 7]]
+    # Without one, TRL clears the model's EOS: nothing stops a response early.
+    plain = trainer()
+    plain._generate([[2], [3]], 0)
+    assert seen == [((EOS,), 2, 2, 2), ((9,), 1, 1, 1), ((9,), 1, 1, 1), ((), 2, 2, 2)], "generation keeps to local_rollout_forward_batch_size"
+    # A policy without LoRA or unsloth's savers still checkpoints.
+    plain.save_model(str(tmp_path / "full"))
+    assert {"config.json", "model.safetensors"} <= {path.name for path in (tmp_path / "full").iterdir()}
+    plain.policy.freeze()
+    plain.policy.model.embed_tokens.unfreeze()  # modules_to_save without LoRA: its tensors, not a merged model
+    plain.save_model(str(tmp_path / "embed"))
+    saved = {path.name for path in (tmp_path / "embed").iterdir()}
+    assert "adapters.safetensors" in saved and "model.safetensors" not in saved
+    with pytest.raises(ValueError, match = "tokenizer"):
+        MLXRewardModel(_decoder(lora = False)).save_pretrained(tmp_path / "untokenized")
+    assert not any((tmp_path / "untokenized").iterdir()), "refused before writing"
+    nn.quantize(quantized := _decoder(lora = False), group_size = 32)
+    quantized.freeze()
+    MLXRewardModel(quantized, pad_token_id = PAD).save_pretrained(tmp_path / "head", _Tokenizer())
+    assert isinstance(quantized.layers[0].self_attn.q_proj, nn.QuantizedLinear) and quantized.training, "saving left the live model as it was"
+    # Padding falls back to EOS here; a prompt's own EOS delimiters stay.
+    tokenizer = _Tokenizer(pad = False)
+    tokenizer.chat_template = "{% for m in messages %}{{ m['content'] }} {{ eos_token }} {% endfor %}"
+    no_pad = trainer(tokenizer)
+    assert no_pad._prompt_ids({"prompt": "t3 <eos> t4"}) == [3, EOS, 4]
+    assert no_pad._prompt_ids({"prompt": [{"role": "user", "content": "t3"}]}) == [3, EOS]
+
+
+def test_value_model_cannot_share_the_reward_model_and_only_adamw_trains(tmp_path):
+    reward_model = MLXRewardModel(_decoder(lora = False), pad_token_id = PAD)
+    with pytest.raises(ValueError, match = "share a model"):
+        ppo.MLXPPOTrainer(ppo.MLXPPOConfig(output_dir = str(tmp_path)), _Tokenizer(), _decoder(), None, reward_model,
+                          [{"input_ids": [2, 3]}] * 16, value_model = reward_model)
+    with pytest.raises(NotImplementedError, match = "optim='sgd'"):
+        ppo.MLXPPOTrainer(ppo.MLXPPOConfig(output_dir = str(tmp_path), optim = "sgd"), _Tokenizer(), _decoder(), None,
+                          reward_model, [{"input_ids": [2, 3]}] * 16, value_model = MLXRewardModel(_decoder()))
