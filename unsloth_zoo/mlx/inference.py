@@ -8703,7 +8703,13 @@ def _lazy_replay_verifier(verify, body):
                                     args = [ast.Name(id = "entry", ctx = ast.Load())], keywords = [])
     function = _function_from_ast(body, tree)
     from .speculative import _committed_eval_state
-    namespace = {**body.__globals__, "_unsloth_prefix_state": _committed_eval_state}
+
+    def _prefix_state(entry):
+        if getattr(_VERIFY_STATE, "skip_prefix_eval", False):
+            return []
+        return _committed_eval_state(entry, getattr(_VERIFY_STATE, "deferred", None))
+
+    namespace = {**body.__globals__, "_unsloth_prefix_state": _prefix_state}
     bindings += [(body.__globals__, name, body.__globals__[name])
                  for name in body.__code__.co_names if name in body.__globals__]
     routed = FunctionType(function.__code__, namespace, function.__name__, body.__defaults__, body.__closure__)
@@ -8711,9 +8717,10 @@ def _lazy_replay_verifier(verify, body):
     return routed, bindings
 
 
-def _verify_with_lazy_replay(model, inputs, cache, sampler):
+def _verify_with_lazy_replay(model, inputs, cache, sampler, *, skip_prefix_eval = False):
     verify = model.speculative_verify_logits
-    if not any("_unsloth_pending" in vars(entry) for entry in cache):
+    if (not skip_prefix_eval and not getattr(_VERIFY_STATE, "deferred", None)
+            and not any("_unsloth_pending" in vars(entry) for entry in cache)):
         return verify(inputs, cache, sampler)
     body = getattr(model, "_speculative_verify", None)
     bound = getattr(verify, "__self__", None) is model and getattr(body, "__self__", None) is model
@@ -8722,7 +8729,12 @@ def _verify_with_lazy_replay(model, inputs, cache, sampler):
     if (plan is not None and not model.training and getattr(model, "_unsloth_verify_scopes", 0)
             and _bindings_intact(plan[1])):
         # The next fused block consumes the replay inputs instead of its materialized state.
-        return plan[0](model, inputs, cache, sampler)
+        outer_skip = getattr(_VERIFY_STATE, "skip_prefix_eval", False)
+        _VERIFY_STATE.skip_prefix_eval = skip_prefix_eval
+        try:
+            return plan[0](model, inputs, cache, sampler)
+        finally:
+            _VERIFY_STATE.skip_prefix_eval = outer_skip
     return verify(inputs, cache, sampler)
 
 

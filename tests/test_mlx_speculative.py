@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("mlx.core")
+mx = pytest.importorskip("mlx.core")
 from unsloth_zoo.mlx.speculative import (
     SizedTreeBudget,
     TreeBudget,
@@ -840,7 +840,13 @@ def test_the_bare_engine_has_every_attribute_init_sets():
     assert all(getattr(engine, name) is None for name in names)
 
 
-def test_committed_cache_submission_defers_only_a_pending_fold_replay():
+class _LazyVerifyStub:
+    training, _unsloth_verify_scopes = False, 1
+    def speculative_verify_logits(self, inputs, cache, sampler): return self._speculative_verify(inputs, cache, sampler)
+    def _speculative_verify(self, inputs, cache, sampler): return mx.async_eval([entry.state for entry in cache]) or ("h", None, "tx", "logits")
+
+def test_committed_cache_submission_defers_only_a_pending_fold_replay(monkeypatch):
+    from unsloth_zoo.mlx import inference, speculative
     from unsloth_zoo.mlx.speculative import _committed_eval_state
 
     class Cache:
@@ -855,6 +861,22 @@ def test_committed_cache_submission_defers_only_a_pending_fold_replay():
     assert _committed_eval_state(Cache((first, last))) == (first, last)
     assert _committed_eval_state(Cache(replay, replay)) == []
     assert _committed_eval_state(Cache(first, replay)) is first
+    import sys, types
+    evals, seen_skip, m, ctrl = [], [], _LazyVerifyStub(), DraftController(max_depth = 2)
+    (a0, a1, a2, a3, aux0, aux1, a4, a5, baux, boff, n0, n1), u0 = [mx.array([i], mx.int32) for i in range(12)], mx.array([20, 21], mx.int32)
+    _Arr, _KV = type("_Arr", (), {"state": property(lambda s: s.cache)}), type("_KV", (), {"state": property(lambda s: [s.keys, s.values])})
+    _QSA, _BQSA = type("_QSA", (_KV,), {"state": property(lambda s: [s.keys, s.values, s.index_keys, s.index_position_ids])}), type("_BQSA", (), {"state": property(lambda s: [(s.kv_cache.keys, s.kv_cache.values, s.kv_cache.offset), s.index_keys])})
+    (c_mod := types.ModuleType("mlx_vlm.models.cache")).__dict__.update(ArraysCache = _Arr, KVCache = _KV, BatchKVCache = _KV)
+    arr_c, qsa_c, nest_c, bkv, bqsa_c, unk_c = _Arr(), _QSA(), _QSA(), _KV(), _BQSA(), SimpleNamespace(state = u0)
+    arr_c.__dict__.update(cache = [a0, a1]), qsa_c.__dict__.update(keys = a2, values = a3, index_keys = aux0, index_position_ids = aux1), nest_c.__dict__.update(keys = n0, values = n1, index_keys = aux0, index_position_ids = aux1, blocks = [aux0]), bkv.__dict__.update(keys = a4, values = a5, offset = boff), bqsa_c.__dict__.update(kv_cache = bkv, index_keys = baux)
+    row = SimpleNamespace(pending = 1, emitted = 0, finished = False, draft_n = 0, draft_n_accepted = 0, draft = None, proposer = SimpleNamespace(propose = lambda _t, _n: [2]), tokens = [1], logprobs = lambda l, *_a: l, draw = lambda l, e: (mx.array([2, 3], mx.int32), None), take = lambda t, sc: t)
+    [monkeypatch.setitem(sys.modules, "mlx_vlm.models.cache", c_mod)] + [monkeypatch.setattr(*p, raising = False) for p in ((mx, "async_eval", lambda *x: evals.append(x)), (inference, "_resolved_bindings", lambda _c: [(_LazyVerifyStub.__dict__, n, getattr(_LazyVerifyStub, n)) for n in ("_speculative_verify", "speculative_verify_logits")]), (inference._VERIFY_STATE, "deferred", {id(arr_c): (arr_c, 1)}))]
+    assert (inference._verify_with_lazy_replay(m, None, [arr_c, qsa_c], None, skip_prefix_eval = True), inference._verify_with_lazy_replay(m, None, [arr_c, qsa_c], None)) and evals == [([[], []],), ([[a0], [a2, a3, aux0, aux1]],)] and not getattr(inference._VERIFY_STATE, "skip_prefix_eval", False)
+    monkeypatch.setattr(inference._VERIFY_STATE, "deferred", None, raising = False), evals.clear()
+    eng = _bare_engine(SpeculativeEngine, lm = m, controller = ctrl, _rows = [row], _cache = [arr_c, qsa_c, nest_c, bqsa_c, unk_c], _invariant = True, _stream = mx.default_stream(mx.default_device()), _verify = lambda x: (mx.zeros((1, 2, 4)), mx.ones((1, 2, 4)), SimpleNamespace(validate = lambda _a: None, commit = lambda _a: None)), _observe_extension = lambda *_a: None, _prepare_next_plan = lambda: None, _time_cycle = lambda *_a: None, _tapped = lambda: speculative.nullcontext(lambda out: out))
+    assert (eng._round(RoundPlan("round", rows = (RowPlan("copy", 1),)), [RowState(ctrl._reply_stats())]), eng._cache_clean)[1] and evals == [([[], [aux0, aux1], [n0, n1, aux0, aux1], [baux, boff], u0],)]
+    monkeypatch.setattr(inference, "_verify_with_lazy_replay", lambda *x, skip_prefix_eval = False: (seen_skip.append(skip_prefix_eval), (mx.zeros((1, 2, 4)), None, SimpleNamespace(commit = lambda _a: None), mx.ones((1, 2, 4))))[1]), eng._verify_block(mx.zeros((1, 2), mx.int32)), setattr(eng, "cache", [arr_c, qsa_c]), eng._verify_block(mx.zeros((1, 2), mx.int32))
+    assert seen_skip == [True, False] and eng._cache_clean is False
 
 
 def test_only_the_verify_forward_is_built_as_a_verify_block(monkeypatch):

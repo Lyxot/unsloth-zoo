@@ -1688,6 +1688,39 @@ def _committed_eval_state(cache, deferred = None):
     return [] if state is deferred else state
 
 
+def _steady_cache_types():
+    caches = sys.modules.get("mlx_vlm.models.cache")
+    if caches is None:
+        return None, ()
+    kv = tuple(t for n in ("KVCache", "QuantizedKVCache", "BatchKVCache", "BatchQuantizedKVCache",
+                           "RotatingKVCache", "BatchRotatingKVCache") if isinstance(t := getattr(caches, n, None), type))
+    arrays = getattr(caches, "ArraysCache", None)
+    return (arrays if isinstance(arrays, type) else None), kv
+
+
+def _steady_eval_state(entry, deferred, cache_types):
+    arrays_type, kv_types = cache_types
+    kv = getattr(entry, "kv_cache", None)
+    if arrays_type is not None and type(entry) is arrays_type:
+        sources, skip = (entry,), {"cache"}
+    elif kv_types and isinstance(entry, kv_types):
+        sources, skip = (entry,), {"keys", "values"}
+    elif kv_types and isinstance(kv, kv_types):
+        sources, skip = (entry, kv), {"keys", "values", "kv_cache"}
+    else:
+        return _committed_eval_state(entry, deferred)
+    extra = []
+    for obj in sources:
+        for key, val in vars(obj).items():
+            if key in skip or key.startswith("_unsloth_") or val is None or isinstance(val, (int, float, bool, str)):
+                continue
+            if isinstance(val, mx.array):
+                extra.append(val)
+            else:
+                return _committed_eval_state(entry, deferred)
+    return extra
+
+
 def _initial_tree_rows(model, controller, drafter, row):
     if (not isinstance(drafter, ContextDrafter) or (budget := getattr(drafter, "tree_budget", None)) is None
             or not row.drafts or row.sampling.temperature != 0 or row.processors
@@ -1766,6 +1799,7 @@ class SpeculativeEngine:
         self.retiring: dict = {}
         self._extension_streak = False
         self._prepared_plan = None
+        self._cache_clean = False
 
     @property
     def cache(self) -> list | None:
@@ -1778,6 +1812,8 @@ class SpeculativeEngine:
         self._cache = value
 
     def _materialize_deferred(self) -> None:
+        if self.__dict__.get("_cache_clean"):
+            self._cache_clean = False
         deferred = self.__dict__.get("_deferred")
         if deferred:
             from .inference import _materialize_all_deferred
@@ -2047,7 +2083,8 @@ class SpeculativeEngine:
                 else:
                     self.lm._rope_deltas = self._row_deltas()
             with self._tapped() as tapped:
-                hidden, _, transaction, logits = _verify_with_lazy_replay(self.lm, inputs, self._cache, lambda logits: logits)
+                hidden, _, transaction, logits = _verify_with_lazy_replay(
+                    self.lm, inputs, self._cache, lambda logits: logits, skip_prefix_eval = bool(getattr(self, "_cache_clean", False)))
                 try:
                     out = tapped(SimpleNamespace(hidden_states = [hidden]))
                 except BaseException:
@@ -2357,8 +2394,14 @@ class SpeculativeEngine:
         if any(row.finished for row in rows):
             self._materialize_deferred()
         # A pending replay fold is evaluated by its next verifier.
-        committed = [_committed_eval_state(entry, deferred) for entry in [*self._cache, *(self.draft_cache or [])]]
+        if ((self._exact or self._invariant) and not any(row.finished for row in rows)
+                and not self.draft_cache and not self.controller.trims):
+            cache_types = _steady_cache_types()
+            committed = [_steady_eval_state(entry, deferred, cache_types) for entry in self._cache]
+        else:
+            committed = [_committed_eval_state(entry, deferred) for entry in [*self._cache, *(self.draft_cache or [])]]
         mx.async_eval(committed)
+        self._cache_clean = not any(row.finished for row in rows)
         seconds, first_use = time.perf_counter() - start, first_use_work() != work
         budget = getattr(self.drafter, "tree_budget", None)
         if isinstance(budget, TreeBudget) and not first_use and len(rows) == 1 and plan.rows[0].source == "draft":
