@@ -4066,6 +4066,24 @@ def test_grpo_skips_only_micro_steps_without_gradient(monkeypatch, loss_type, it
     assert options == [True, False, False, False, True, False]
 
 
+def test_grpo_binds_replayed_routes_to_every_forward_and_trains_them_eagerly(monkeypatch):
+    from contextlib import contextmanager
+    from unsloth_zoo.mlx import routing_replay
+    from unsloth_zoo.mlx.grpo import GRPOObjective
+    rollouts, binds = [], []
+    monkeypatch.setattr(routing_replay, "replay_installed", lambda model: True)
+    monkeypatch.setattr(routing_replay, "rollout", contextmanager(lambda model, owner, capture: (yield rollouts.append(capture))))  # noqa: E501
+    monkeypatch.setattr(routing_replay, "bind_rows", lambda model, owner, rows, width, natural: binds.append((rows, width)))  # noqa: E501
+    batches, _, plan = _grpo_window(monkeypatch, GRPOObjective("dapo", 0.04, max_completion_length=60), [0.0, 1.0, 3.0, 1.0], iterations=2)  # noqa: E501
+    assert rollouts == [True] and all(plan.runs_eager(index) for index in range(len(batches)))
+    # Old then reference scoring per chunk, then each micro-step's own rows.
+    assert len(binds) == 4 + len(batches) and all(width == batch[0].shape[1] and [list(row) for row in rows] == [list(map(int, ids[:len(row)])) for ids, row in zip(batch[0].tolist(), rows)]  # noqa: E501
+               for (rows, width), batch in zip(binds[4:], batches))
+    rows = lambda chunks: [[tuple(map(int, row)) for row in chunk[0]] for chunk in chunks]  # noqa: E731
+    assert rows(binds[:2]) == rows(binds[2:4]) and [width for _, width in binds[:2]] == [width for _, width in binds[2:4]]  # noqa: E501
+    assert sorted(sum(rows(binds[:2]), [])) == sorted(set(sum(rows(binds[4:]), [])))
+
+
 def test_grpo_first_passes_leave_old_log_probs_unknown_until_kept(monkeypatch):
     from unsloth_zoo.mlx.grpo import GRPOObjective
     objective = GRPOObjective("dapo", 0.0, max_completion_length=60)

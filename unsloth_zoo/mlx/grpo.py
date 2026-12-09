@@ -33,6 +33,7 @@ import numpy as np
 from mlx.utils import tree_flatten
 
 from . import generate as generate_module
+from . import routing_replay
 from .generate import GenerationDefaults, GenerationRequest, SamplingParams
 from .preference import (
     PromptVideo, _VLM_TOKEN_SPAN_KEYS, _chat_template, _make_preference_cce_scorer, _media_inputs, _preference_ids,
@@ -1004,6 +1005,7 @@ class GRPOBatchPlan:
         if self._prefix and scorer is None:
             raise ValueError("Unsloth MLX GRPO: a shared-prompt plan needs the loss's runtime CCE scorer.")
         self._model = model
+        routing_replay.install_routing_replay(model)
         self._reward_funcs = list(reward_funcs)
         self._reward_weights = (
             [1.0] * len(self._reward_funcs) if reward_weights is None
@@ -1261,6 +1263,7 @@ class GRPOBatchPlan:
                 values.extend([None] * len(chunk))
                 continue
             inputs, lengths, width, prefix = self._slot_inputs(visit, start, chunk, prompt_lengths, media, held)
+            self._bind_routes(chunk, width, prefix, None if media is None else media[start:start + self.batch_size])
             logps = np.array(
                 scorer(inputs, mx.array(lengths), self._cce_indices(lengths, width), prefix), dtype=np.float32,
             )
@@ -1276,6 +1279,12 @@ class GRPOBatchPlan:
         return self._inputs(
             batch, lengths, media, ids_only=prefix is not None, features=features, held=held, key=(start, width),
         ), lengths, width, prefix
+
+    def _bind_routes(self, sequences, width, prefix, media):
+        """Replayed MoE routes for the next forwards over these rows; media rows and shared-prompt forwards keep theirs."""
+        natural = () if media is None else {row for row, item in enumerate(media) if len(item[1])}
+        model = getattr(self, "_model", None)
+        routing_replay.bind_rows(model, self, None if prefix is not None else sequences, width, natural)
 
     def _generation_family_drift(self, visit, sequences, prompt_lengths, media):
         """The first micro-batch of a generation whose vision family left its survey, found before any is scored."""
@@ -1304,7 +1313,9 @@ class GRPOBatchPlan:
         encoded = {prompt: self._reencode(prompt, row) for prompt, row in read.items()} if self.vision else {}
         images = any(inputs is not None for *_, inputs in encoded.values())
         if self._vllm_params is not None and not images:
-            return self._finish_generation(visit, prompts, read, encoded, self._generate_vllm(visit, prompts))
+            with routing_replay.rollout(self._model, self, capture=False):
+                results = self._generate_vllm(visit, prompts)
+            return self._finish_generation(visit, prompts, read, encoded, results)
         engine = None if images else generate_module.text_engine_model(self._model)
         text = engine is not None
         requests = [
@@ -1322,7 +1333,9 @@ class GRPOBatchPlan:
         # Shared prefixes are all held until the generation ends, so share only when it decodes in one wave; and a
         # native text RoPE that picks frequencies from the batch's largest offset would rotate isolated prefills apart.
         native = engine is self._model and isinstance(self._model, nn.Module)
-        share = rows >= len(requests) and not (native and _length_dependent_ropes(self._model))
+        # Captured rollout routes are matched to each row's own forwards, which a shared prefix prefill is not.
+        share = rows >= len(requests) and not (native and _length_dependent_ropes(self._model)) \
+            and not (text and routing_replay.captures_rollouts(self._model))
         defaults = GenerationDefaults(
             max_tokens=self.sampling.max_tokens, stop_token_ids=(self.eos_id,),
             logits_warp=_rollout_sampling(self.sampling, (), self.rollout_old)[1], batched_draws=True,
@@ -1332,7 +1345,7 @@ class GRPOBatchPlan:
             # Rows prefilled already start decoding at once; full prompts keep the ordinary prefill width.
             prefill_batch_size=rows if text and share else GenerationDefaults.prefill_batch_size,
         )
-        with self._rollout_context():
+        with self._rollout_context(), routing_replay.rollout(self._model, self, capture=text):
             results = generate_module.generate_batch(
                 engine or self._model,
                 (getattr(self._processor, "tokenizer", self._processor) if text else self._processor) or self._tokenizer,
@@ -1454,6 +1467,8 @@ class GRPOBatchPlan:
         prompt_lengths = prompt_lengths[order]
         media = [encoded[prompts[row]][1:3] for row in order] if encoded else None
         self._features = self._shared_image_features(prompts, encoded, order)
+        # Replayed routes are bound per forward in Python, which a compiled trace would keep.
+        eager = eager or routing_replay.replay_installed(self._model)
         if self._families is not None:
             # A family that left its survey trains eagerly, so its old and reference log-probs are scored eagerly too.
             if not eager and self._step_compiled() and (self.with_old_logps or self.with_reference):
@@ -1589,6 +1604,7 @@ class GRPOBatchPlan:
         features = None if generation.features is None else generation.features[position:position + self.batch_size]
         # The shared prompt carries each group's images, so the rows' own batch skips the processor.
         prefix = self._prefix_ids(batch, lengths, media, features)
+        self._bind_routes(sequences, width, prefix, media)
         materialized = (
             self._inputs(batch, lengths, media, ids_only=prefix is not None, features=features,
                          held=generation.vision_inputs, key=(position, width)), mx.array(lengths),
