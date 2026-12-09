@@ -662,7 +662,9 @@ from .grpo import (
     make_grpo_cce_loss_fn,
     make_grpo_eval_fn,
     make_grpo_loss_fn,
+    replay_installed,
     resolve_grpo_config,
+    uninstall_routing_replay,
     vllm_rollout_params,
 )
 from .compile import (
@@ -5712,6 +5714,7 @@ class MLXTrainer:
                 finally:
                     self._preference_run_context = None
             self._remove_neftune()
+            uninstall_routing_replay(model)
             if args.gradient_checkpointing:
                 try:
                     remove_gradient_checkpointing(model)
@@ -6901,6 +6904,13 @@ class MLXTrainer:
                 )
                 _use_compile = False
                 _compile_fallback_reason = "stream_capture_unstable"
+        if _use_compile and replay_installed(model) and _effective_compile_mode(
+            compile_policy, _compile_decision,
+        ) == "strict":
+            raise RuntimeError(
+                "Unsloth: strict mx.compile cannot run MoE routing replay, which binds routes per forward in Python "
+                "and so trains eagerly; turn the routing replay switches off or use compile_mode='best_effort'."
+            )
         _compile_state = state
         class _DDPCompiledLocalGradError(RuntimeError):
             """Marks failures from the compiled DDP local-gradient graph."""
@@ -8062,7 +8072,8 @@ class MLXTrainer:
                 rng_state_before = _mlx_rng_key()
                 compile_state_before = _compile_state_snapshot(state)
             try:
-                result = step_fn(batch_data, prev_state, do_update)
+                local_step = _ddp_eager_local_step_fn if _stream_eager_batch else step_fn
+                result = local_step(batch_data, prev_state, do_update)
                 _eval_local_result(result)
             except BaseException as e:
                 if isinstance(e, _DDPCompiledLocalGradError):
