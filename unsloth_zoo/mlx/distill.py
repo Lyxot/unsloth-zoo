@@ -739,7 +739,7 @@ def gkd_spec(args):
 
 
 def gkd_stop_ids(tokenizer, model = None):
-    """Every id generation stops on, as TRL's GKD stops on each of generation_config.eos_token_id."""
+    """Every id generation stops on, as TRL's GKD and GRPO stop on each of generation_config.eos_token_id."""
     from .generate import _eos_stop_tokens
 
     # generation_config's ids, which mlx-vlm merges into model.config and mlx-lm into the config kept as model._config;
