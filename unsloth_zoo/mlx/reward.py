@@ -16,9 +16,11 @@
 
 """Reward models on MLX: a scalar head over a language model, trained on TRL RewardTrainer's pairwise objective."""
 
+import inspect
 import json
+import os
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 
 import mlx.core as mx
@@ -231,6 +233,165 @@ def load_reward_model(path, num_labels=1, **kwargs):
     return reward_model, tokenizer
 
 
+def _load_named_model(name, args, quantization_config=None, peft_config=None):
+    """TRL's `model` given by name or path: a saved reward model as saved, else a language model loaded as TRL loads
+    it (full precision for full fine-tuning, `quantization_config` for adapters)."""
+    from .loader import FastMLXModel
+
+    kwargs = dict(getattr(args, "model_init_kwargs", None) or {})
+    if quantization_config is not None:
+        if "quantization_config" in kwargs:
+            raise ValueError("Unsloth MLX: set quantization_config either on the trainer or in model_init_kwargs.")
+        kwargs["quantization_config"] = quantization_config
+    if kwargs.get("quantization_config") is not None and peft_config is None:
+        raise ValueError("Unsloth MLX: a quantized model trains through adapters; pass peft_config as well.")
+    dtype = kwargs.pop("torch_dtype", None) or kwargs.pop("dtype", None)
+    if dtype is not None and not isinstance(dtype, (str, mx.Dtype)):
+        dtype = str(dtype).rsplit(".", 1)[-1]
+    if dtype not in (None, "auto"):
+        kwargs["dtype"] = dtype
+    kwargs.setdefault("trust_remote_code", bool(getattr(args, "trust_remote_code", False)))
+    if _is_reward_folder(name):
+        return load_reward_model(name, **kwargs)
+    kwargs = {"load_in_4bit": False, "full_finetuning": peft_config is None, "text_only": True, **kwargs}
+    return FastMLXModel.from_pretrained(os.fspath(name), **kwargs)
+
+
+def _is_reward_folder(name):
+    return (Path(os.fspath(name)) / _HEAD_CONFIG).is_file()
+
+
+_LORA_OPTIONS = {
+    "r", "lora_alpha", "lora_dropout", "target_modules", "use_rslora", "use_dora", "init_lora_weights", "modules_to_save",
+    "bias", "task_type", "peft_type", "auto_mapping", "peft_version", "base_model_name_or_path", "revision",
+    "fan_in_fan_out", "runtime_config", "megatron_core", "qalora_group_size",
+}
+
+
+def _apply_peft_config(model, peft_config, train_embeddings=False):
+    """PEFT's LoraConfig as the same LoRA (or DoRA) through `FastMLXModel.get_peft_model`."""
+    from .loader import FastMLXModel
+    from .utils import iter_mlx_lora_modules
+
+    kind = getattr(peft_config, "peft_type", "LORA")
+    kind = str(getattr(kind, "value", kind)).upper()
+    if kind != "LORA":
+        raise NotImplementedError(f"Unsloth MLX: peft_config must be a LoraConfig; MLX trains LoRA and DoRA, not {kind}.")
+    if next(iter(iter_mlx_lora_modules(model)), None) is not None:
+        raise ValueError("Unsloth MLX: the model already has LoRA adapters; pass it without peft_config, as TRL requires.")
+    defaults = type(peft_config)() if is_dataclass(peft_config) else None
+    unsupported = [
+        option.name for option in (fields(defaults) if defaults else ()) if option.name not in _LORA_OPTIONS
+        and getattr(peft_config, option.name) != getattr(defaults, option.name)
+        and (getattr(peft_config, option.name) or getattr(defaults, option.name))
+    ] + (["bias"] if getattr(peft_config, "bias", "none") not in (None, "none") else [])
+    if unsupported:
+        raise NotImplementedError(f"Unsloth MLX: LoraConfig {', '.join(unsupported)} are not supported on MLX.")
+    if getattr(model, "_unsloth_full_finetuning", False):
+        raise ValueError("Unsloth MLX: the model was loaded with full_finetuning=True, which trains no LoRA; load it "
+                         "without full_finetuning to use peft_config.")
+    # A SEQ_CLS task saves the score head with the adapters; the reward head trains and saves on its own here.
+    keep = [name for name in getattr(peft_config, "modules_to_save", None) or () if name not in ("score", "classifier")]
+    if train_embeddings and "embed_tokens" not in keep:
+        # TRL trains a cloned template's new token rows; MLX trains the embedding they live in.
+        keep.append("embed_tokens")
+    target = getattr(peft_config, "target_modules", None)
+    return FastMLXModel.get_peft_model(
+        model, r=peft_config.r, lora_alpha=peft_config.lora_alpha, lora_dropout=peft_config.lora_dropout,
+        target_modules=sorted(target) if isinstance(target, (set, frozenset)) else target, bias=peft_config.bias,
+        use_rslora=bool(getattr(peft_config, "use_rslora", False)), use_dora=bool(getattr(peft_config, "use_dora", False)),
+        init_lora_weights=getattr(peft_config, "init_lora_weights", True), modules_to_save=keep or None,
+        use_gradient_checkpointing=False,
+    )
+
+
+def _resize_token_embeddings(model, size):
+    """Grow the text model's input embeddings (and an untied output head) to `size` rows, new rows at the mean row."""
+    if not _grow_embeddings(model, size):
+        raise NotImplementedError("Unsloth MLX: cannot find this model's token embeddings to add the template's tokens.")
+    _set_vocab_size(model, size)
+
+
+def _grow_embeddings(model, size):
+    from .loader import _cast_embedding_output
+    from .utils import _get_text_model
+
+    text, config = _get_text_model(model), _model_config(model)
+    # Only token-indexed tables: learned position tables (GPT-2's wpe) keep their rows.
+    indexed = {_config_value(config, "vocab_size"), _config_value(config, "vocab_size_per_layer_input")}
+    grown = []
+    for name, module in text.named_modules():
+        if not isinstance(module, (nn.Embedding, nn.QuantizedEmbedding, nn.Linear, nn.QuantizedLinear)):
+            continue
+        rows, leaf = module.weight.shape[0], name.rsplit(".", 1)[-1]
+        # The output head sits on the text model itself: lm_head, InternLM2's output, GPT-NeoX's embed_out.
+        is_head = isinstance(module, (nn.Linear, nn.QuantizedLinear)) and "." not in name
+        if rows >= size or rows not in indexed or leaf in ("wpe", "embed_positions", "position_embeddings") or not (
+            is_head or isinstance(module, (nn.Embedding, nn.QuantizedEmbedding))
+        ):
+            continue
+        weight = module.weight
+        if isinstance(module, (nn.QuantizedEmbedding, nn.QuantizedLinear)):
+            weight = mx.dequantize(weight, module.scales, module.get("biases"), module.group_size, module.bits,
+                                   mode=getattr(module, "mode", "affine"))
+        fill = mx.broadcast_to(weight.astype(mx.float32).mean(axis=0, keepdims=True), (size - rows, weight.shape[1]))
+        weight = mx.concatenate([weight, fill.astype(weight.dtype)])
+        if is_head:
+            bias = module.get("bias")
+            replacement = nn.Linear(weight.shape[1], size, bias=bias is not None)
+            if bias is not None:  # Phi's head has one
+                replacement.bias = mx.concatenate([bias, mx.broadcast_to(bias.mean(keepdims=True), (size - rows,)).astype(bias.dtype)])
+        else:
+            replacement = nn.Embedding(size, weight.shape[1])
+        replacement.weight = weight
+        if getattr(module, "_unsloth_full_module_dtype", None):
+            _cast_embedding_output(replacement, module._unsloth_full_module_dtype)
+        if "weight" not in module.trainable_parameters():
+            replacement.freeze()  # a grown table trains only if the one it replaces did
+        grown.append((name, replacement))
+    if grown:
+        text.update_modules(tree_unflatten(grown))
+    return grown
+
+
+def _set_vocab_size(model, size):
+    from .utils import _get_text_model
+
+    for owner in (_get_text_model(model), model):
+        for config in (getattr(owner, name, None) for name in ("args", "config", "_config")):
+            for holder in (config, config.get("text_config") if isinstance(config, dict) else None):
+                # Gemma's per-layer input table grows with the token embeddings (every table smaller than `size` does).
+                for key in ("vocab_size", "vocab_size_per_layer_input"):
+                    value = holder.get(key) if isinstance(holder, dict) else getattr(holder, key, None)
+                    if value is None or (key != "vocab_size" and value >= size):
+                        continue
+                    holder.__setitem__(key, size) if isinstance(holder, dict) else setattr(holder, key, size)
+
+
+def _apply_chat_template_path(model, tokenizer, path):
+    """TRL's chat_template_path: a .jinja/.j2 file sets the template; a tokenizer name or folder clones its template,
+    adds its added tokens and EOS, and grows the embeddings to a multiple of 64. Returns the added token ids."""
+    hf = _hf_tokenizer(tokenizer)
+    if os.path.isfile(path) and str(path).endswith((".jinja", ".j2")):
+        hf.chat_template = Path(path).read_text(encoding="utf-8")
+        return []
+    from transformers import AddedToken, AutoTokenizer
+
+    source = AutoTokenizer.from_pretrained(path)
+    hf.chat_template = source.get_chat_template()
+    added = [token for token in source.added_tokens_decoder.values() if token.content not in hf.get_vocab()]
+    hf.add_tokens(added)
+    hf.eos_token = source.eos_token
+    size = -(-len(hf.get_vocab()) // 64) * 64
+    if size > _config_value(_model_config(model), "vocab_size", 0):
+        _resize_token_embeddings(model, size)
+        index = 0
+        while len(hf.get_vocab()) < size:
+            hf.add_tokens(AddedToken(f"<extra_id_{index}>"))
+            index += 1
+    return [hf.convert_tokens_to_ids(token.content) for token in added]
+
+
 @dataclass(init=False)
 class MLXRewardConfig(MLXTrainingConfig):
     """TRL RewardConfig's fields; ``max_length`` drops pairs either side of which is longer, as TRL filters them."""
@@ -242,6 +403,13 @@ class MLXRewardConfig(MLXTrainingConfig):
     pad_token: str | None = field(default=None, kw_only=True)
     center_rewards_coefficient: float | None = field(default=None, kw_only=True)
     dataset_num_proc: int | None = field(default=None, kw_only=True)
+    model_init_kwargs: dict | None = field(default=None, kw_only=True)
+    remove_unused_columns: bool = field(default=True, kw_only=True)
+    trust_remote_code: bool = field(default=False, kw_only=True)
+    chat_template_path: str | None = field(default=None, kw_only=True)
+    pad_to_multiple_of: int | str | None = field(default=None, kw_only=True)
+    # Unified memory has no separate host memory to offload activations to; accepted for TRL's configs.
+    activation_offloading: bool = field(default=False, kw_only=True)
 
 
 # Pre-tokenized columns across TRL releases: >=0.29, 0.24-0.28, <=0.23.
@@ -267,8 +435,9 @@ def _encode(tokenizer, value, row, eos_token=None):
     return list(hf(text=value)["input_ids"])
 
 
-def prepare_reward_dataset(dataset, tokenizer, *, max_length=1024, eos_token=None):
-    """TRL RewardTrainer's preprocessing: rows of ``chosen_ids``, ``rejected_ids`` and ``margin`` when given."""
+def prepare_reward_dataset(dataset, tokenizer, *, max_length=1024, eos_token=None, keep_columns=False):
+    """TRL RewardTrainer's preprocessing: rows of ``chosen_ids``, ``rejected_ids`` and ``margin`` when given, and the
+    dataset's other columns under ``columns`` when `keep_columns`."""
     eos = eos_token or _hf_tokenizer(tokenizer).eos_token
     rows = []
     for row in dataset:
@@ -294,6 +463,8 @@ def prepare_reward_dataset(dataset, tokenizer, *, max_length=1024, eos_token=Non
         item = {"chosen_ids": chosen, "rejected_ids": rejected}
         if row.get("margin") is not None:
             item["margin"] = float(row["margin"])
+        if keep_columns:
+            item["columns"] = {name: value for name, value in row.items() if name not in item}
         rows.append(item)
     if not rows:
         raise ValueError(
@@ -318,19 +489,73 @@ def reward_loss(chosen, rejected, margin=None, center_rewards_coefficient=None):
     return loss
 
 
+def _host(value):
+    if not hasattr(value, "detach"):
+        return value
+    value = value.detach().cpu()
+    return value.float() if value.is_floating_point() else value  # NumPy has no bfloat16
+
+
+_COLLATED_FIELDS = {"input_ids_chosen", "input_ids_rejected", "attention_mask_chosen", "attention_mask_rejected",
+                    "input_ids", "attention_mask", "margin"}
+
+
+def _collated_pairs(collator, items):
+    """Run a custom collator on TRL's tokenized rows (every release's column names) and read back each pair's tokens
+    and margin; its attention mask marks the tokens, so either padding side works."""
+    features = []
+    for item in items:
+        chosen, rejected = item["chosen_ids"], item["rejected_ids"]
+        feature = {**item.get("columns", {}), "chosen_ids": chosen, "rejected_ids": rejected, "chosen_input_ids": chosen,
+                   "rejected_input_ids": rejected, "input_ids_chosen": chosen, "input_ids_rejected": rejected,
+                   "attention_mask_chosen": [1] * len(chosen), "attention_mask_rejected": [1] * len(rejected)}
+        if item.get("margin") is not None:
+            feature["margin"] = item["margin"]
+        features.append(feature)
+    batch = {key: np.asarray(_host(value)) for key, value in collator(features).items() if key in _COLLATED_FIELDS
+             and value is not None and not isinstance(value, bool)}
+    if "input_ids_chosen" in batch:
+        ids = [batch["input_ids_chosen"], batch["input_ids_rejected"]]
+        masks = [batch.get("attention_mask_chosen"), batch.get("attention_mask_rejected")]
+    else:
+        half = batch["input_ids"].shape[0] // 2
+        mask = batch.get("attention_mask")
+        ids = [batch["input_ids"][:half], batch["input_ids"][half:]]
+        masks = [None, None] if mask is None else [mask[:half], mask[half:]]
+    rows = []
+    for index in range(len(items)):
+        pair = [
+            [int(token) for token, keep in zip(side[index], np.ones_like(side[index]) if mask is None else mask[index]) if keep]
+            for side, mask in zip(ids, masks)
+        ]
+        row = {"chosen_ids": pair[0], "rejected_ids": pair[1]}
+        if "margin" in batch:
+            margin = batch["margin"].reshape(-1)
+            row["margin"] = float(margin[index if margin.size > 1 else 0])
+        rows.append(row)
+    return rows
+
+
 class _RewardStep:
 
-    def __init__(self, model, pad_token_id, center_rewards_coefficient, metrics=None, rewards=None):
+    def __init__(self, model, pad_token_id, center_rewards_coefficient, metrics=None, rewards=None, collator=None,
+                 pad_to_multiple_of=None):
         self.model = model
         self.pad_token_id = pad_token_id
         self.center = center_rewards_coefficient
         self.metrics = metrics
         self.rewards = rewards
+        self.collator = collator
+        self.multiple = None if pad_to_multiple_of == "auto" else pad_to_multiple_of  # TRL's "auto" pads on CUDA and Neuron only
         self._value_and_grad = nn.value_and_grad(model, self._loss)
 
     def collate(self, items):
+        if self.collator is not None:
+            items = _collated_pairs(self.collator, items)
         sequences = [item["chosen_ids"] for item in items] + [item["rejected_ids"] for item in items]
         width = max(map(len, sequences))
+        if self.multiple:
+            width = -(-width // self.multiple) * self.multiple
         pad = 0 if self.pad_token_id is None else self.pad_token_id
         ids = mx.array([sequence + [pad] * (width - len(sequence)) for sequence in sequences], dtype=mx.int32)
         margins = [item.get("margin") for item in items]
@@ -374,7 +599,8 @@ class MLXRewardTrainer(MLXDecisionTrainer):
     """TRL's RewardTrainer on MLX: pairs of chosen and rejected completions train a scalar head, and the model's
     LoRA adapters or weights, on ``-logsigmoid(r_chosen - r_rejected - margin)``.
 
-    `model` is a language model, which gets a fresh head, or an `MLXRewardModel`. Logs and evaluation report TRL's
+    `model` is a language model, which gets a fresh head, an `MLXRewardModel`, or a name or path loaded as TRL loads
+    it (`model_init` builds one, as in TRL 0.23); `peft_config` adds LoRA. Logs and evaluation report TRL's
     accuracy, margin and min/mean/max reward; `compute_metrics` receives each pair's (chosen, rejected) rewards with
     label 0. `save_model` writes the adapters (or merged weights) and the head, which `load_reward_model` reads back.
     """
@@ -389,8 +615,20 @@ class MLXRewardTrainer(MLXDecisionTrainer):
         callbacks=None,
         compute_metrics=None,
         preprocess_logits_for_metrics=None,
+        data_collator=None,
+        model_init=None,
+        peft_config=None,
+        quantization_config=None,
     ):
         args = args if args is not None else MLXRewardConfig()
+        if model_init is not None:
+            # As transformers: model_init builds the model even when one is passed.
+            model = model_init(*[None][: len(inspect.signature(model_init).parameters)])
+        if model is None:
+            raise ValueError("Unsloth MLX RewardTrainer: pass a model (or model_init).")
+        if isinstance(model, (str, os.PathLike)):
+            model, tokenizer = _load_named_model(model, args, quantization_config, peft_config)
+            processing_class = processing_class if processing_class is not None else tokenizer
         for owner in (model, getattr(model, "model", None)):
             if processing_class is None:
                 processing_class = getattr(owner, "_tokenizer", None)
@@ -400,11 +638,22 @@ class MLXRewardTrainer(MLXDecisionTrainer):
         eos_token = getattr(args, "eos_token", None)
         if eos_token is not None and eos_token not in hf.get_vocab():
             raise ValueError(f"Unsloth MLX RewardTrainer: eos_token {eos_token!r} is not in the tokenizer's vocabulary.")
+        if eos_token is not None:
+            hf.eos_token = eos_token
+        backbone = model.model if isinstance(model, MLXRewardModel) else model
+        added = []
+        if getattr(args, "chat_template_path", None) is not None:
+            added = _apply_chat_template_path(backbone, processing_class, args.chat_template_path)
+            eos_token, backbone._tokenizer = hf.eos_token, processing_class
+        if peft_config is not None:
+            backbone = _apply_peft_config(backbone, peft_config, train_embeddings=bool(added))
+            if isinstance(model, MLXRewardModel):
+                model.model = backbone
+            else:
+                model = backbone
         pad_token = getattr(args, "pad_token", None) or hf.pad_token or eos_token or hf.eos_token
         if pad_token not in hf.get_vocab():
             raise ValueError(f"Unsloth MLX RewardTrainer: pad token {pad_token!r} is not in the tokenizer's vocabulary.")
-        if eos_token is not None:
-            hf.eos_token = eos_token
         hf.pad_token = pad_token
         pad_token_id = hf.convert_tokens_to_ids(pad_token)
         if not isinstance(model, MLXRewardModel):
@@ -418,6 +667,8 @@ class MLXRewardTrainer(MLXDecisionTrainer):
         self.args = args
         prepare = lambda rows: rows if rows is None else prepare_reward_dataset(
             rows, processing_class, max_length=self.args.max_length, eos_token=eos_token,
+            # As TRL: with remove_unused_columns=False the collator also sees the dataset's own columns.
+            keep_columns=data_collator is not None and not args.remove_unused_columns,
         )
         self._prepare = lambda rows: (
             {name: prepare(split) for name, split in rows.items()} if isinstance(rows, dict) else prepare(rows)
@@ -435,13 +686,15 @@ class MLXRewardTrainer(MLXDecisionTrainer):
             preprocess_logits_for_metrics=preprocess_logits_for_metrics,
         )
         self.processing_class = processing_class
+        self.data_collator = data_collator
         self._train_metrics = defaultdict(list)
         self._eval_rewards = None
 
     def _step(self, compiled=False):
         return _RewardStep(
             self.model, self.pad_token_id, getattr(self.args, "center_rewards_coefficient", None),
-            metrics=self._train_metrics, rewards=self._eval_rewards,
+            metrics=self._train_metrics, rewards=self._eval_rewards, collator=self.data_collator,
+            pad_to_multiple_of=getattr(self.args, "pad_to_multiple_of", None),
         )
 
     def _epoch_batches(self, epoch):
