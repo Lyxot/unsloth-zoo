@@ -2015,7 +2015,12 @@ class MLXGRPOConfig(MLXTrainingConfig):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        if self.generation_batch_size is None and self.steps_per_generation is None:
+            self.generation_batch_size = self._default_generation_batch_size()
         resolve_grpo_config(self)
+
+    def _default_generation_batch_size(self):
+        return None
 
 
 @dataclass(init=False)
@@ -2753,7 +2758,9 @@ def _empty_preference_stats(loss_fn, leading=()):
 
 
 def _pool_stats(loss_fn, left, right):
-    """left + right, but the maximum in the fields the loss pools by max (GRPO's, which never trains distributed)."""
+    """The loss's own reduction, else left + right with the fields it pools by max (GRPO's, never distributed) maxed."""
+    if left is not None and hasattr(loss_fn, "_unsloth_preference_combine"):
+        return loss_fn._unsloth_preference_combine(left, right)
     count = getattr(loss_fn, "_unsloth_preference_stats_max", 0)
     if left is None or not count:
         return right if left is None else left + right
@@ -6945,16 +6952,21 @@ class MLXTrainer:
             toks_f = mx.stop_gradient(toks_f)
             return lvalue, toks, stats, (grad, toks_f), None
 
+        _skipped_weight = getattr(loss_fn, "_unsloth_skipped_weight", 1)
+
         def _skipped_grpo_step(stats, prev_state, do_update):
-            """step_fn for a GRPO micro-step whose gradient is exactly zero: it still counts its one micro-step."""
-            toks = mx.array(1, dtype=mx.int32)
+            """step_fn for a GRPO micro-step whose gradient is exactly zero: it counts its loss's skipped weight, and a
+            window that weighs nothing makes no update."""
+            toks = mx.array(_skipped_weight, dtype=mx.int32)
             if prev_state is None:
                 grad, toks_f = tree_map(mx.zeros_like, model.trainable_parameters()), toks.astype(mx.float32)
             else:
-                grad, toks_f = prev_state[0], prev_state[1] + 1
+                grad, toks_f = prev_state[0], prev_state[1] + _skipped_weight
             loss, stats = mx.array(0.0, dtype=mx.float32), _empty_preference_stats(loss_fn, stats)
             if not do_update:
                 return loss, toks, stats, (grad, toks_f), None
+            if _skipped_weight == 0 and toks_f.item() == 0:
+                return loss, toks, stats, None, None
             update = _apply_update_direct if _direct_single_step_update else _apply_update
             return loss, toks, stats, None, update(grad, toks_f)
 
@@ -8964,7 +8976,7 @@ class MLXTrainer:
                 batches.keep_old_logps(scheduled_index, _step_logps)
             global_toks = self._distributed_all_sum(supervised_toks, stream=mx.cpu)
             mx.eval(global_toks)
-            if int(global_toks.item()) == 0:
+            if int(global_toks.item()) == 0 and not (_grpo_skip is not None and _skipped_weight == 0):
                 raise ValueError(
                     "Unsloth MLX: a training batch produced zero supervised "
                     "tokens after masking/truncation. Increase max_seq_length, "
@@ -10449,7 +10461,8 @@ class MLXGRPOTrainer(MLXTrainer):
             dataset, self.tokenizer, num_batches=num_batches, num_epochs=num_epochs,
             **self._grpo_plan_options(args),
         )
-        grpo_warn_full_vocabulary_scoring(args, plan)
+        if not plan.replays_candidates:
+            grpo_warn_full_vocabulary_scoring(args, plan)
         # A resumed run generates at once, so its widths are planned from there.
         resume = getattr(self, "_resume_from_checkpoint", None)
         if resume:
@@ -11568,6 +11581,7 @@ class MLXDecisionTrainer:
 _SUBCLASSED_TRAINERS = {
     "MLXRLOOConfig": "rloo", "MLXRLOOTrainer": "rloo",
     "MLXOnlineDPOConfig": "online_dpo", "MLXOnlineDPOTrainer": "online_dpo",
+    "MLXAsyncGRPOConfig": "async_grpo", "MLXAsyncGRPOTrainer": "async_grpo",
 }
 
 

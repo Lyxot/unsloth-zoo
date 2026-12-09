@@ -2164,7 +2164,7 @@ def _generation_common(tmp_path, **overrides):
 
 
 def _run_generation_trainer(
-    trainer, monkeypatch, calls, generate_batch=None, probe=None,
+    trainer, monkeypatch, calls, generate_batch=None, probe=None, updates=None,
 ):
     """Drive one training step whose evaluation samples, recording engine calls."""
     import mlx.core as mx
@@ -2203,7 +2203,7 @@ def _run_generation_trainer(
 
     monkeypatch.setattr(nn, "value_and_grad", value_and_grad_with_aux)
     trainer._build_optimizer = lambda _steps: types.SimpleNamespace(
-        learning_rate=mx.array(1e-5), state={}, update=lambda _model, _grad: None,
+        learning_rate=mx.array(1e-5), state={}, update=lambda _model, _grad: updates is not None and updates.append(_grad),
     )
     trainer.save_model = lambda *_args, **_kwargs: None
     return trainer.train()
@@ -5128,6 +5128,9 @@ def test_grpo_prompts_render_as_trl_and_unsloth_pass_them(monkeypatch):
     plan = create_grpo_batch_plan([{"prompt": "a" * 32}, {"prompt": "a" * 40}], tokenizer, **{
         **options, "batch_size": 4, "max_seq_length": 200, "sampling": GRPOSampling(max_tokens=30)})
     assert plan.pad_id == 2 and plan.width_rungs(0) == (65, 97)
+    streamed = {**options, "batch_size": 4, "shuffle": False, "stream": True}  # TRL AsyncGRPO's epoch-driven stop
+    schedules = [create_grpo_batch_plan([{"prompt": "a"}] * n, Tokenizer(), **streamed, num_epochs=e).schedule for n, e in ((3, 1), (3, 3), (1, 1))]  # noqa: E501
+    assert schedules == [((0, 1), (2, 0)), ((0, 1), (2, 0), (1, 2), (0, 1), (2, 0)), ((0, 0),)]
     monkeypatch.setitem(sys.modules, "torch", None)
     with pytest.warns(UserWarning, match="numpy instead of TRL's torch.randperm"):
         orders = [create_grpo_batch_plan([{"prompt": "a"}] * 4, Tokenizer(), **{**options, "seed": 5}).schedule for _ in "ab"]
@@ -5765,6 +5768,7 @@ def test_grpo_config_resolves_as_cuda_unsloth(overrides, expected, warns):
     config = MLXGRPOConfig(temperature=0.7, generation_kwargs={"max_new_tokens": 5, "top_k": 3})
     assert (grpo_sampling(config).max_tokens, grpo_sampling(config).top_k,
             grpo_sampling(config).temperature) == (5, 3, 0.7)
+    assert grpo_sampling(MLXGRPOConfig(top_k=-1)).top_k is None and not grpo_sampling(MLXGRPOConfig(top_k=-1)).warps
 
 
 @pytest.mark.parametrize("overrides,match", [
@@ -6394,3 +6398,242 @@ def test_the_online_dpo_trainer_samples_each_prompt_twice_into_one_micro_batch(t
         entry = next(entry for entry in trainer.state.log_history if f"{prefix}objective/scores" in entry)
         assert entry[f"{prefix}objective/rlhf_reward"] == pytest.approx(entry[f"{prefix}objective/scores"] + entry[f"{prefix}objective/non_score_reward"])  # noqa: E501
     assert trainer._derived_metrics({"objective/scores": 2.0, "objective/non_score_reward": -0.5}) == {"objective/rlhf_reward": 1.5}  # noqa: E501
+
+
+@pytest.mark.parametrize("centering, replays", [(True, False), (False, False), (True, True), (False, True)])
+def test_async_grpo_loss_and_gradient_match_trl(centering, replays):
+    import numpy as np
+    import mlx.core as mx
+    torch = pytest.importorskip("torch")
+    from unsloth_zoo.mlx.async_grpo import async_grpo_stats, async_grpo_terms, replay_candidates
+
+    g, (rows, steps, k, vocab) = torch.Generator().manual_seed(5), (4, 6, 4 if replays else 3, 9)
+    sampler_logits, train_logits = torch.randn(rows, steps, vocab, generator=g), torch.randn(rows, steps, vocab, generator=g)
+    sampler_logits[1, 2, 0] += 30  # a peaked sampler: its head holds ~all the mass
+    sampler_all = sampler_logits.log_softmax(-1)
+    ids = sampler_all.topk(k, -1).indices
+    sampler_head = sampler_all.gather(-1, ids)
+    sampler_head[2, :, 1:] = -torch.inf  # the sampler returned fewer than k candidates
+    old = sampler_all.gather(-1, ids[..., :1])[..., 0]
+    raw_old, raw_head, support, top = old, sampler_head, torch.ones(rows, steps, vocab, dtype=torch.bool), 2 if replays else k
+    if replays:  # TRL's log-probs cover the candidates filtered sampling left, and its head is the best num_sampler_logprobs
+        support = torch.zeros(rows, steps, vocab).scatter(-1, ids, (~sampler_head.isinf()).float()) > 0
+        sampler_head, old = sampler_head.log_softmax(-1), old - sampler_head.logsumexp(-1)
+    train_logits.requires_grad_()
+    train_all = train_logits.masked_fill(~support, -torch.inf).log_softmax(-1)
+    new_leaf, score_leaf = train_all.gather(-1, ids[..., :1])[..., 0], train_all.gather(-1, ids).nan_to_num(neginf=0.0)
+    mask, advantages = torch.ones(rows, steps), torch.tensor([1.5, -0.7, 0.4, -1.2])
+    mask[3, 4:] = 0
+    low, high, eps_low, eps_high, selected = 0.5, 5.0, 0.2, 0.28, mask.bool()  # TRL 1.19's compute_loss over these
+    log_ratio = new_leaf[selected] - old[selected]
+    coef_1 = torch.exp(log_ratio)
+    is_masked = (coef_1 < low) | (coef_1 > high)
+    adv = advantages[:, None].expand(rows, steps)[selected]
+    if centering:
+        score_log_probs, sampler_log_probs = score_leaf[..., :top][selected], sampler_head[..., :top][selected]
+        with torch.no_grad():
+            q = sampler_log_probs.exp()
+            p = score_log_probs.exp() * (q > 0)
+            head = torch.where((p >= low * q) & (p <= high * q), p, 0.0)
+            tail_ratio = (1 - p.sum(-1)).clamp(min=0.0) / (1 - q.sum(-1)).clamp(min=torch.finfo(q.dtype).tiny)
+            tail = ((tail_ratio >= low) & (tail_ratio <= high)).float()
+            residual = head - tail.unsqueeze(-1) * p
+            weight = torch.where(is_masked, 0.0, coef_1)
+        assert is_masked.any() and not is_masked.all() and (tail == 0).any() and (tail == 1).any()
+        per_token = -adv * (weight * new_leaf[selected] - (residual * score_log_probs).sum(-1))
+    else:
+        per_token = -torch.min(coef_1 * adv, torch.clamp(coef_1, 1 - eps_low, 1 + eps_high) * adv) * ~is_masked
+    (loss := per_token.sum() / selected.sum()).backward()
+    as_mx = lambda t: mx.array(t.detach().numpy())  # noqa: E731
+    pad = lambda t, value: as_mx(torch.nn.functional.pad(t, (0, 1), value=value))  # noqa: E731 (the slot of a token outside the head)
+    O, A, M, I, S = as_mx(raw_old), as_mx(advantages), as_mx(mask), pad(ids, -1), pad(raw_head, 0.0)
+    bounds = dict(low=low, high=high, epsilon_low=eps_low, epsilon_high=eps_high)
+
+    def terms(logits):
+        train_head = mx.take_along_axis(logits - mx.logsumexp(logits, axis=-1, keepdims=True), mx.maximum(I, 0), axis=-1)
+        rollout = train_head[..., 0], train_head, O, (I, S)
+        new, train_head, old, head = replay_candidates(*rollout) if replays else rollout
+        head = (head[0][..., :top], head[1][..., :top]) if centering else None
+        return async_grpo_terms(new, old, A, M, head=head, train_head=train_head[..., :top], **bounds)
+    got, grad = mx.value_and_grad(lambda logits: (terms(logits)[0] * M).sum() / M.sum())(as_mx(train_logits))
+    assert got.item() == pytest.approx(loss.item(), rel=1e-5)
+    assert np.allclose(np.array(grad), train_logits.grad.numpy(), rtol=1e-4, atol=1e-6)
+    _, mlx_log_ratio, mass = terms(as_mx(train_logits))  # TRL's per-micro-batch metrics
+    stats = np.array(async_grpo_stats(mlx_log_ratio, A, M, eps_low, eps_high, low, high, mass))
+    low_clip = ((coef_1 < 1 - eps_low) & (adv < 0)).float()
+    per_row = [low_clip[torch.arange(rows)[:, None].expand(rows, steps)[selected] == row].mean() for row in range(rows)]
+    want = [coef_1.min(), coef_1.mean(), coef_1.max(), log_ratio.abs().mean(), log_ratio.abs().max(), low_clip.mean()]
+    assert np.allclose(stats[:6], [float(v) for v in want], rtol=1e-4) and stats[8] == pytest.approx(float(min(per_row)))
+    assert stats[10] == pytest.approx(float(is_masked.float().mean())) and stats[-1] == 1.0
+    assert not centering or stats[11] == pytest.approx(float(q.sum() / selected.sum()), rel=1e-4)
+
+
+def test_async_grpo_advantages_and_dropped_groups_follow_trl(monkeypatch):
+    import asyncio
+    import numpy as np
+    from unsloth_zoo.mlx.async_grpo import AsyncGRPOBatchPlan, async_grpo_advantages
+    from unsloth_zoo.mlx.online_dpo import OnlineDPOBatchPlan
+    from unsloth_zoo.mlx.rloo import RLOOBatchPlan
+    from unsloth_zoo.mlx.grpo import calculate_rewards
+    import threading
+
+    assert not any(plan._warn_truncation(None, 1.0) for plan in (RLOOBatchPlan, OnlineDPOBatchPlan, AsyncGRPOBatchPlan))
+    nan = np.nan  # groups of 4 rows of two reward functions: scored with an unscorable row, constant, unscored, one scored
+    per_func = np.array([
+        [1.0, nan], [2.0, 0.0], [nan, nan], [1.0, 5.0], [5.0, nan], [5.0, nan], [5.0, nan], [nan, 5.0],
+        [nan, nan], [nan, nan], [nan, nan], [nan, nan], [nan, nan], [7.0, nan], [nan, nan], [nan, nan],
+    ], np.float32)
+    advantages, dropped, stats = async_grpo_advantages(per_func, 4)
+    want = (np.array([1.0, 2.0, 6.0]) - 3.0) / (np.std([1.0, 2.0, 6.0]) + 1e-8)  # TRL: ddof 0, + 1e-8, scored rows only
+    assert np.allclose(advantages[:4], [want[0], want[1], 0.0, want[2]], rtol=1e-6) and not advantages[4:].any()
+    assert dropped.tolist() == [False] * 4 + [True] * 12  # equal scored rewards, none scored, or one scored
+    assert stats == {"reward": (36.0, 8), "frac_zero_std_groups": (3.0, 4), "reward_zero_std_groups": (12.0, 2)}  # TRL's rates
+    plan = AsyncGRPOBatchPlan.__new__(AsyncGRPOBatchPlan)
+    plan.num_generations, plan.max_dropped_groups, plan._dropped_in_a_row, plan._trained_groups = 4, 4, 0, slice(4)
+    for _ in range(2):  # the kept group between the two runs of 3 drops resets the count
+        plan._advantages(per_func, np.zeros(16, bool))
+    assert plan._kept(np.ones(16, bool)).tolist() == [True] * 4 + [False] * 12  # truncated rows are trained, as in TRL
+    with pytest.raises(RuntimeError, match="last 4 generated groups were all dropped"):
+        plan._advantages(per_func[4:], np.zeros(12, bool))  # 3 in a row, then 3 more
+    plan._dropped_in_a_row, plan._schedule, plan._repeats, plan.batch_size = 0, [()] * 7, 4, 5
+    plan.start_at(5)
+    monkeypatch.setattr(AsyncGRPOBatchPlan.__mro__[1], "_finish_generation", lambda *_: None)
+    plan._finish_generation(4)  # resumed at slot 1 of the 3 this run trains: groups 0 and 4 hold none of its rows
+    plan._advantages(np.concatenate([per_func[4:8], per_func[4:], per_func[:4]]), np.zeros(20, bool))
+    assert plan._dropped_in_a_row == 3  # groups 1-3; counting group 0 reaches 4 and aborts, group 4 resets
+    plan._metrics, plan._reward_funcs = {}, [lambda: 0, lambda: 0]  # TRL's one rate for functions of one name
+    plan._record_generation(np.array([1, 2]), np.zeros(2, bool), np.array([[1.0, nan], [3.0, 5.0]]), {})
+    plan._record_generation(np.array([1]), np.zeros(1, bool), np.array([[2.0, 2.0]]), {})
+    assert plan.pop_metrics()["rewards/<lambda>/mean"] == 2.6  # (1 + 3 + 5 + 2 + 2) / 5 over the window
+    plan._reward_funcs = []  # TRL's length rates, and terminated extrema only of terminated replies
+    for lengths, clipped in (([2, 5], [False, True]), ([10, 10, 4], [False, False, True]), ([7], [True])):
+        plan._record_generation(np.array(lengths), np.array(clipped), np.zeros((len(lengths), 0)), {})
+    assert plan.pop_metrics().items() >= {"completions/mean_length": 38 / 6, "completions/mean_terminated_length": 22 / 3, "completions/min_terminated_length": 2.0, "completions/max_terminated_length": 10.0}.items()  # noqa: E501
+    plan.reward_excluded_columns, plan._reward_funcs = (), [lambda completions, **_: [0.0] * len(completions)]
+    plan._rewards([{"prompt": "a"}] * 8, ["a"] * 8, ["x"] * 8, [[1], [1], [2], [3], [1], [1], [1], [2]], {}, {})
+    assert plan.pop_metrics() == {"completions/duplicate_frac": 0.375}  # TRL's: repeats of an earlier one of its group
+    calls, shared = [], []
+
+    async def judge(prompts, completions, completion_ids, **columns):  # one session, so groups must not overlap
+        calls.append(columns)
+        await asyncio.sleep(0)
+        return calls.append("done") or [0.1] * len(completions)
+    rows = [{"prompt": "a", "answer": 1}] * 2 + [{"prompt": "b", "rubric": "r"}] * 2
+    on_main = lambda completions, **_: [float(asyncio.run(asyncio.sleep(0, threading.current_thread() is threading.main_thread())))] * len(completions)  # noqa: E501
+    grouped = lambda funcs: calculate_rewards(funcs, rows, prompts=["a", "a", "b", "b"], completions=["x"] * 4, completion_ids=[[1]] * 4, trainer_state=None, group_size=2)  # noqa: E501, E731
+    assert grouped([on_main]).all()  # with no event loop, on this thread, where MLX evaluates its lazy arrays
+
+    async def in_loop():  # a notebook's: synchronous rewards run in threads, as TRL's AsyncGRPO runs them
+        return grouped([judge, on_main])
+    scored = asyncio.run(in_loop())
+    assert calls == [{"answer": [1, 1]}, "done", {"rubric": ["r", "r"]}, "done"] and scored.dtype == np.float64
+    assert not scored[:, 1].any()
+    calculate_rewards([lambda completions, **_: shared.append(completions) or [0.0] * 4] * 2, rows[:2] * 2, prompts=["a"] * 4, completions=(texts := ["x"] * 4), completion_ids=[[1]] * 4, trainer_state=None)  # noqa: E501
+    assert shared[0] is shared[1] is texts  # plain GRPO passes every function TRL's same lists
+    order, logged = [], lambda *_: None
+
+    def lazy(completions, **_):  # TRL lists each function's rewards before calling the next
+        order.append("lazy")
+        yield from [0.0] * len(completions)
+    both = calculate_rewards([lazy, lambda completions, log_metric, **_: order.append("next") or [float(log_metric is logged)] * 2], [{"prompt": "a", "log_metric": "column"}] * 2, prompts=["a"] * 2, completions=["x"] * 2, completion_ids=[[1]] * 2, trainer_state=None, log_metric=logged)  # noqa: E501
+    assert order == ["lazy", "next"] and both[:, 1].tolist() == [1.0, 1.0]  # TRL's callback replaces the column
+    with pytest.raises(TypeError, match="multiple values for keyword argument 'completions'"):  # as TRL's call raises
+        calculate_rewards([lambda **_: [0.0]], [{"prompt": "a", "completions": "answer"}], prompts=["a"], completions=["x"], completion_ids=[[1]], trainer_state=None)  # noqa: E501
+    plan._repeats = 2
+    plan.start_at(3)  # a resume inside a generation keeps the stream's generations
+    assert (plan._generation_start(3), plan._generation_start(5)) == (2, 4)
+
+
+def test_async_grpo_stops_as_trls_epochs_do_and_trains_a_group_over_the_steps_it_fills(tmp_path, monkeypatch):
+    import numpy as np
+    import mlx.core as mx
+    from unsloth_zoo.mlx.async_grpo import AsyncGRPOBatchPlan
+    from unsloth_zoo.mlx.trainer import MLXAsyncGRPOConfig, MLXAsyncGRPOTrainer
+
+    batches = []
+    monkeypatch.setattr(AsyncGRPOBatchPlan, "materialize", lambda self, index, f=AsyncGRPOBatchPlan.materialize, **kw: batches.append(f(self, index, **kw)) or batches[-1])  # noqa: E501
+    sampler = lambda model, tokenizer, requests, *, defaults=None: [types.SimpleNamespace(token_ids=[1, 2], finish_reason="length", stop_match=None, logprob_array=mx.array([-1.5, -2.0])) for _ in requests]  # noqa: E501,E731
+
+    def run(prompts, **overrides):
+        common = {key: value for key, value in _generation_common(tmp_path, **{"max_steps": -1, "num_train_epochs": 1, "num_generations": 2, "max_completion_length": 4, "score_centering": False, **overrides}).items() if not key.startswith(("generat", "num_generation_", "eval_steps"))}  # noqa: E501
+        rewards, updates = itertools.count(), []
+        batches.clear()
+        trainer = MLXAsyncGRPOTrainer(_tiny_model(lora=True), DecodingTokenizer(), _grpo_rows(prompts), reward_funcs=lambda completions, **_: [float(next(rewards)) for _ in completions], args=MLXAsyncGRPOConfig(**common))  # noqa: E501
+        _run_generation_trainer(trainer, monkeypatch, [], generate_batch=sampler, updates=updates)
+        return len(updates)
+
+    assert [run(3), run(1)] == [2, 1]  # TRL stops once a step ends with every prompt's group begun
+    assert run(2, gradient_accumulation_steps=1, num_generations=4) == 3  # groups of 4 over steps of 2: 2 + 1
+    assert [np.sign(np.array(batch[3])).tolist() for batch in batches[:2]] == [[-1, -1], [1, 1]]  # one group's advantages
+
+
+def test_the_async_grpo_trainer_trains_on_the_samplers_logprobs(tmp_path, monkeypatch):
+    import numpy as np
+    import mlx.core as mx
+    from unsloth_zoo.mlx.async_grpo import AsyncGRPOBatchPlan, async_grpo_empty_stats
+    from unsloth_zoo.mlx.grpo import _rollout_sampling
+    from unsloth_zoo.mlx.trainer import MLXAsyncGRPOConfig, MLXAsyncGRPOTrainer
+
+    [monkeypatch.setenv(f"UNSLOTH_GRPO_{name}", value) for name, value in (("KL_CAP", "x"), ("ROLLOUT_LOGPROBS_AS_OLD", "1"), ("LOSS_AGGREGATION", "prompt"), ("PREFIX_GROUPER", "1"))]  # GRPO's loss settings never reach this trainer  # noqa: E501
+    common = {key: value for key, value in _generation_common(tmp_path, max_steps=2, num_generations=2, max_completion_length=4).items() if not key.startswith(("generat", "num_generation_", "eval_steps"))}  # noqa: E501
+    with pytest.raises(ValueError, match="does not support beta=0.1, scale_rewards='none', vllm_importance_sampling_cap=1.5"):  # noqa: E501
+        MLXAsyncGRPOConfig(**common, beta=0.1, epsilon=0.3, vllm_importance_sampling_cap=1.5, scale_rewards="none")
+    for bad, message in (({"vllm_importance_sampling_clip_min": None}, "must be numbers"), ({"top_p": 0.9}, "needs top_k > 0"), ({"min_p": 0.1}, "needs top_k > 0")):  # noqa: E501
+        with pytest.raises(ValueError, match=message):
+            MLXAsyncGRPOConfig(**common, **bad)
+    for sizes, steps in (((6, 4), 2), ((1, 5), 5)):  # a generation of whole groups and whole steps; max_staleness=4 exactly
+        assert MLXAsyncGRPOConfig(**{**common, "gradient_accumulation_steps": 1, "per_device_train_batch_size": sizes[0], "num_generations": sizes[1]}).steps_per_generation == steps  # noqa: E501
+    for sizes in ({"per_device_train_batch_size": 1, "gradient_accumulation_steps": 1, "generation_batch_size": 8}, {"per_device_train_batch_size": 2, "gradient_accumulation_steps": 5, "steps_per_generation": 4}):  # noqa: E501
+        with pytest.raises(ValueError, match="whole optimizer steps, at most max_staleness"):  # TRL drops stale rows
+            MLXAsyncGRPOConfig(**{**common, "num_generations": 8, **sizes})
+    args = MLXAsyncGRPOConfig(**common, num_sampler_logprobs=3, top_k=-1, router_aux_loss_coef=0.0)  # TRL's "off" values
+    assert (args.epsilon_high, args.rollout_logprobs_as_old, args.shuffle_dataset, args.beta, args.prefix_grouper) == (0.2, True, False, 0.0, False) and dataclasses.replace(args, generation_batch_size=None, steps_per_generation=None) == args  # noqa: E501
+    rows, rewards = _grpo_rows(), iter([3.0, 1.0, 5.0, 5.0, 1.0, 1.0, 2.0, 2.0])  # a mixed window, then an all-dropped one
+    chosen, batches, calls = [], [], []
+    model = _tiny_model(lora=True)
+    model.vllm_engine, model._unsloth_vllm_shared = object(), True  # an in-process engine still leaves sampling on MLX
+    monkeypatch.setattr("unsloth_zoo.mlx.vllm_utils.plain_lora", lambda _model: True)
+    monkeypatch.setattr(AsyncGRPOBatchPlan, "_generation_prompts", lambda self, visit, f=AsyncGRPOBatchPlan._generation_prompts: chosen.append(list(f(self, visit))) or chosen[-1])  # noqa: E501
+    monkeypatch.setattr(AsyncGRPOBatchPlan, "materialize", lambda self, index, f=AsyncGRPOBatchPlan.materialize, **kw: batches.append(f(self, index, **kw)) or chosen.append(self) or batches[-1])  # noqa: E501
+
+    def sampler(model, tokenizer, requests, *, defaults=None):
+        calls.append(defaults)
+        head = (mx.array([[0, 1, 2], [0, 1, 3]], mx.int32), mx.array([[-3.0, -1.2, -1.4]] * 2))  # the second sampled id, 2, outside
+        return [types.SimpleNamespace(token_ids=[1, 2], finish_reason="length", stop_match=None, logprob_array=mx.array([-1.5 - row / 10, -2.0]), logprob_head=head) for row in range(len(requests))]  # noqa: E501
+    reward = lambda prompts, completions, completion_ids, answer: [next(rewards) for _ in completions]  # noqa: E731 (TRL's AsyncGRPO passes no trainer_state)
+    trainer = MLXAsyncGRPOTrainer(model, DecodingTokenizer(), rows, reward_funcs=reward, args=args, unsloth_sampler_kl_estimator="k3")  # no KL term, as on CUDA  # noqa: E501
+    assert _run_generation_trainer(trainer, monkeypatch, [], generate_batch=sampler, updates=(updates := []))["train_steps"] == 2  # noqa: E501
+    plan, chosen = chosen[-1], [entry for entry in chosen if isinstance(entry, list)]
+    assert chosen == [[0, 0, 1, 1], [2, 2, 3, 3]]  # dataset order, each prompt's completions together
+    assert calls[0].logprob_arrays and calls[0].logprob_top_k == 3 and np.allclose(np.array(batches[0][5])[:, 1:3], [[-1.5, -2.0], [-1.6, -2.0]])  # noqa: E501
+    assert [np.array(batch[4]).tolist() for batch in batches[:2]] == [[1, 1], [0, 0]]  # the dropped group trains nothing
+    ids, logps = map(np.array, batches[0][-1])  # TRL's vLLM head: the top k, and the sampled token outside them
+    assert ids.shape[-1] == 4 and np.array_equal(ids[..., 3] == 2, logps[..., 3] == -2.0) and (ids[..., 3] >= 0).sum(1).tolist() == [1, 1] == (ids[..., 3] == 2).sum(1).tolist() and np.array_equal(ids[..., 3] == 2, np.array(batches[0][5]) == -2.0)  # at its own position  # noqa: E501
+    assert len(updates) == 1  # the all-dropped window makes no optimizer update
+    loss_fn = trainer._grpo_loss_fns(trainer.model, args, plan)[0]
+    _, weight, stats = loss_fn(trainer.model, *batches[0])
+    both = loss_fn._unsloth_preference_report(loss_fn._unsloth_preference_combine(stats, mx.array(async_grpo_empty_stats(loss_fn._unsloth_preference_metrics))).tolist())  # noqa: E501
+    assert [loss_fn._unsloth_supervised_tokens(batch).item() for batch in batches[:2]] == [4, 0]  # trained tokens: kept rows'
+    assert weight.item() == 4 and both == loss_fn._unsloth_preference_report(stats.tolist())  # its 4 tokens; an empty micro-batch changes no metric  # noqa: E501
+    assert loss_fn._unsloth_preference_report(async_grpo_empty_stats(loss_fn._unsloth_preference_metrics).tolist()) == {}  # an all-dropped window logs none  # noqa: E501
+    plan._metrics = {"completions/max_length": [6.0, 10.0], "completions/min_length": [3.0, 1.0], "completions/mean_length": [2.0, 4.0], "reward": [(1.0, 1), (0.0, 4)]}  # noqa: E501
+    assert plan.pop_metrics() == {"completions/max_length": 10.0, "completions/min_length": 1.0, "completions/mean_length": 3.0, "reward": 0.2}  # TRL's word rule and rates  # noqa: E501
+    for order, media in ((1, {"prompt": "q", "image": None}), *((order, {"prompt": [{"role": "user", "content": [{"type": kind}]}]}) for order, kind in ((1, "image"), (-1, "video"), (1, "input_audio")))):  # noqa: E501
+        with pytest.raises(ValueError, match="text only"):
+            MLXAsyncGRPOTrainer(model, DecodingTokenizer(), [{"prompt": "q"}, media][::order], reward_funcs=reward, args=args)
+    trainer.args = filtered = MLXAsyncGRPOConfig(**common, num_sampler_logprobs=1, top_k=3, top_p=0.9)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # the loss scores the sampler's candidates, not the full vocabulary
+        plan = trainer._create_grpo_plan(trainer.train_dataset, 2, None)
+    assert (kept := np.isfinite(np.array(_rollout_sampling(plan.sampling, ())[1](mx.array([[0.0] * 22, [0.0] * 20 + [1.0] * 2]))))).sum(-1).tolist() == [3, 3] and kept[1, 20:].all()  # top_k of tied logits  # noqa: E501
+    recorded, best = plan._rollout_heads([0], [types.SimpleNamespace(**{**vars(sampler(None, None, [0])[0]), "token_ids": [0, 1]})])[0]  # noqa: E501
+    assert plan.sampler_head == 4 and recorded[-2:].tolist() == [[1, 2, -1, 0], [1, 3, 0, -1]] and np.allclose(best[-1], [-1.2, -1.4, -3.0, 0])  # noqa: E501
+    logps = (logits := trainer.model((batch := list(batches[0]))[0])[:, :-1].astype(mx.float32)) - mx.logsumexp(logits, axis=-1, keepdims=True)
+    kept = mx.where(mx.array(ids) >= 0, mx.take_along_axis(logps, mx.maximum(mx.array(ids), 0), axis=-1), -mx.inf)
+    mass = mx.where((mx.array(ids) >= 0).any(-1), mx.logsumexp(kept, axis=-1), 0.0)
+    batch[5], batch[-1] = mx.take_along_axis(logps, batch[0][:, 1:, None], axis=-1)[..., 0] - mass, (mx.array(ids), kept - mass[..., None])  # a sampler that is the policy
+    report = loss_fn._unsloth_preference_report(trainer._grpo_loss_fns(trainer.model, filtered, plan)[0](trainer.model, *batch)[2].tolist())  # noqa: E501
+    assert [report[f"sampling/importance_sampling_ratio/{name}"] for name in ("min", "max")] == pytest.approx([1.0, 1.0], abs=1e-5) and report["sampling/sampler_mass"] == pytest.approx((mx.exp(batch[-1][1][..., ::3]) * (mx.array(ids)[..., ::3] >= 0)).sum().item() / 4, abs=1e-5)  # the best and the sampled token  # noqa: E501
+    monkeypatch.setattr(type(model), "_is_vlm_model", True, raising=False)
+    MLXAsyncGRPOTrainer(model, DecodingTokenizer(), type("Sized", (), {"__len__": lambda _: 2, "__getitem__": lambda _, index: {"prompt": "q"} if index < 2 else 1 / 0})(), reward_funcs=reward, args=args)  # a vision model on text prompts, read up to len()  # noqa: E501
+    assert {"sampling/importance_sampling_ratio/mean", "sampling/sampler_mass", "sampling/masked_mean", "clip_ratio/high_max", "frac_zero_std_groups", "entropy"} <= {key for entry in trainer.state.log_history for key, value in entry.items() if np.isfinite(value)}  # over a dropped group too  # noqa: E501

@@ -331,6 +331,14 @@ def _run_reward_coroutines(coroutines):
     return asyncio.run_coroutine_threadsafe(gather(), _REWARD_LOOP).result()
 
 
+def _in_event_loop():
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
 def _is_async_callable(func):
     while isinstance(func, functools.partial):
         func = func.func
@@ -348,36 +356,49 @@ def _accepts(func, name):
 
 def calculate_rewards(
     reward_funcs, rows, *, prompts, completions, completion_ids, trainer_state,
-    excluded=("prompt", "completion", "completion_ids"), log_extra=None, log_metric=None,
+    excluded=("prompt", "completion", "completion_ids"), log_extra=None, log_metric=None, group_size=None,
 ):
-    """(len(rows), len(reward_funcs)) float32 rewards, NaN where a function returned None, called as TRL 1.19 does."""
-    columns = [key for key in rows[0] if key not in excluded]
-    kwargs = {key: [row[key] for row in rows] for key in columns}
-    kwargs["trainer_state"] = trainer_state
+    """(len(rows), len(reward_funcs)) float32 rewards, NaN where a function returned None, called as TRL 1.19 does;
+    group_size scores one group at a time, each with its own row's columns and no trainer_state, into float64, as TRL's
+    AsyncGRPO does."""
     logging = {name: value for name, value in (("log_extra", log_extra), ("log_metric", log_metric)) if value}
-    rewards = np.full((len(rows), len(reward_funcs)), np.nan, dtype=np.float32)
-    call = dict(prompts=prompts, completions=completions, completion_ids=completion_ids, **kwargs)
-    calls = [
-        {**call, **{name: value for name, value in logging.items() if _accepts(func, name)}} for func in reward_funcs
-    ]
-    outputs = {
-        index: list(func(**calls[index])) for index, func in enumerate(reward_funcs) if not _is_async_callable(func)
-    }
-    pending = [index for index, func in enumerate(reward_funcs) if _is_async_callable(func)]
-    if pending:
-        awaited = _run_reward_coroutines([reward_funcs[index](**calls[index]) for index in pending])
-        outputs.update(zip(pending, awaited))
-    for index, reward_func in enumerate(reward_funcs):
-        output = list(outputs[index])
-        if len(output) != len(rows):
-            raise ValueError(
-                f"Unsloth MLX GRPO: reward function "
-                f"{reward_function_name(reward_func)!r} returned {len(output)} "
-                f"rewards for {len(rows)} completions."
-            )
-        rewards[:, index] = [np.nan if value is None else value for value in output]
+    size = group_size or len(rows)
+    rewards = np.full((len(rows), len(reward_funcs)), np.nan, dtype=np.float32 if group_size is None else np.float64)
+    for span in (range(start, min(start + size, len(rows))) for start in range(0, len(rows), size)):
+        rollout = {"prompts": prompts, "completions": completions, "completion_ids": completion_ids}
+        if len(span) < len(rows):  # TRL's GRPO hands every function the same lists
+            rollout = {name: [values[row] for row in span] for name, values in rollout.items()}
+        columns = {key: [rows[row][key] for row in span] for key in rows[span.start] if key not in excluded}
+        if group_size is None:
+            columns["trainer_state"] = trainer_state
+
+        def call(func):  # TRL's callbacks replace dataset columns of their names
+            return func(**rollout, **{**columns, **{name: hook for name, hook in logging.items() if _accepts(func, name)}})
+
+        # TRL's AsyncGRPO runs synchronous rewards in threads, off the caller's event loop; without one they run here,
+        # where MLX can evaluate arrays built on this thread (another thread cannot).
+        threaded = group_size is not None and _in_event_loop()
+        outputs = {
+            index: list(call(func)) for index, func in enumerate(reward_funcs)
+            if not threaded and not _is_async_callable(func)
+        }
+        pending = [index for index in range(len(reward_funcs)) if index not in outputs]
+        if pending:
+            outputs.update(zip(pending, _run_reward_coroutines([
+                call(reward_funcs[index]) if _is_async_callable(reward_funcs[index])
+                else asyncio.to_thread(lambda func=reward_funcs[index]: list(call(func))) for index in pending
+            ])))
+        for index, output in outputs.items():
+            output = list(output)
+            if len(output) != len(span):
+                raise ValueError(
+                    f"Unsloth MLX GRPO: reward function "
+                    f"{reward_function_name(reward_funcs[index])!r} returned {len(output)} "
+                    f"rewards for {len(span)} completions."
+                )
+            rewards[span.start:span.stop, index] = [np.nan if value is None else value for value in output]
     for row in np.flatnonzero(np.isnan(rewards).all(axis=1)):
-        details = {key: values[row] for key, values in kwargs.items() if key != "trainer_state"}
+        details = {key: value for key, value in rows[row].items() if key not in excluded}
         warnings.warn(
             "Unsloth MLX GRPO: every reward function returned None for the "
             f"completion with {details}; it scores 0.",
@@ -1005,8 +1026,11 @@ class GRPOSampling:
     repetition_penalty: float = 1.0
     min_p_first: bool = False  # vLLM's order: min-p before top-k and top-p
     suppressed: tuple = ()  # token ids the sampler never draws
+    strict_top_k: bool = False  # exactly top_k tokens, where HF and vLLM also keep those tied with the last
 
     def __post_init__(self):
+        if self.top_k == -1:  # vLLM's "off", which CUDA Unsloth's rollouts accept
+            object.__setattr__(self, "top_k", None)
         valid = {
             "max_tokens": self.max_tokens >= 1,
             "temperature": self.temperature > 0,
@@ -1070,8 +1094,11 @@ def hf_logits_filter(sampling, logits):
         logits = min_p(logits)
     if sampling.top_k:
         kept = vocab - min(int(sampling.top_k), vocab)
-        cutoff = mx.sort(logits, axis=-1)[..., kept:kept + 1]
-        logits = mx.where(logits < cutoff, removed, logits)
+        if sampling.strict_top_k:
+            below = mx.argsort(mx.argsort(logits, axis=-1), axis=-1) < kept
+        else:
+            below = logits < mx.sort(logits, axis=-1)[..., kept:kept + 1]
+        logits = mx.where(below, removed, logits)
     if sampling.top_p < 1.0:
         # Drops by sorted position as HF does, since a value cutoff keeps every tie; the most likely token always survives, as HF's min_tokens_to_keep=1.
         order = mx.argsort(logits, axis=-1)
@@ -1278,6 +1305,7 @@ class GRPOBatchPlan:
     reward_excluded_columns = ("prompt", "completion", "completion_ids")  # dataset columns reward functions don't get
     chat_template_kwargs = None
     vllm_appends_eos = False
+    replays_candidates = False  # whether the loss renormalizes over the set filtered sampling drew each token from
 
     def __init__(
         self, dataset, tokenizer, prompt_ids, max_tokens, schedule, *, cycle_length,
@@ -1719,7 +1747,7 @@ class GRPOBatchPlan:
         defaults = GenerationDefaults(
             max_tokens=self.sampling.max_tokens, stop_token_ids=self.eos_ids,
             logits_warp=None if processed else _rollout_sampling(recorded, (), self.captures)[1], batched_draws=True,
-            logprob_arrays=self.captures, logprob_top_k=self.sampler_head, draw_filter=draw,
+            logprob_arrays=self.captures, logprob_top_k=self._engine_head, draw_filter=draw,
             token_ids_only=True,  # completions are decoded once, after the cut
             completion_batch_size=rows, share_prompt_prefill=share,
             # Rows prefilled already start decoding at once; full prompts keep the ordinary prefill width.
@@ -1832,17 +1860,12 @@ class GRPOBatchPlan:
             [*ids, self.eos_ids[0]] if ids and ids[-1] not in self.eos_ids and not getattr(result, "capped", True) else ids
             for ids, result in zip(completion_ids, results)
         ] if self.vllm_appends_eos else completion_ids
-        rewards = calculate_rewards(
-            self._reward_funcs, rows, prompts=reward_prompts, completions=completions,
-            completion_ids=reward_ids, trainer_state=self._trainer_state, excluded=self.reward_excluded_columns,
-            log_extra=lambda column, values: extra.setdefault(column, []).extend(values),
-            log_metric=lambda name, value: logged.setdefault(name, []).append(float(value)),
-        )
+        rewards = self._rewards(rows, reward_prompts, completions, reward_ids, extra, logged)
         for name, values in logged.items():
             self._record(name, sum(values) / len(values))
         advantages, reward_stats = self._advantages(rewards, truncated)
         self._record_generation(lengths, truncated, rewards, reward_stats)
-        kept = ~truncated if self.mask_truncated_completions else np.ones_like(truncated)
+        kept = self._kept(truncated)
         weights = None
         if self.sample_weighting is not None:
             combined = np.nansum(rewards * np.asarray(self._reward_weights, dtype=np.float32)[None, :], axis=1)
@@ -1864,8 +1887,7 @@ class GRPOBatchPlan:
             }
         # Shuffled before scoring so each old/reference chunk is one micro-batch at its own width, and a first iteration's ratio is exactly 1 when eager.
         order = self._shuffled(visit, len(prompts))
-        # Exactly zero, not TRL's zero std: a rounded group mean leaves a tiny advantage that still has gradient.
-        dead = (advantages == 0) & self.skip_zero_advantage
+        dead = self._dead(advantages, kept)
         eager = False
         if self._prefix:
             # Whole groups in each micro-batch; grpo_prefix_grouping admits only layouts whose block is a whole generation.
@@ -1954,6 +1976,19 @@ class GRPOBatchPlan:
         mask = table([(np.arange(len(row)) >= prompt - 1) * np.float32(keep) for row, prompt, keep in zip(old, prompt_lengths, kept)])
         return int((rollout_rs_keep(table(old) - table(sampling), mask, self.retained_rs) & (mask > 0)).sum().item())
 
+    def _rewards(self, rows, prompts, completions, completion_ids, extra, logged):
+        return calculate_rewards(
+            self._reward_funcs, rows, prompts=prompts, completions=completions,
+            completion_ids=completion_ids, trainer_state=self._trainer_state, excluded=self.reward_excluded_columns,
+            log_extra=lambda column, values: extra.setdefault(column, []).extend(values),
+            log_metric=lambda name, value: logged.setdefault(name, []).append(float(value)),
+        )
+
+    def _dead(self, advantages, kept):
+        """Rows whose micro-steps the trainer counts unrun; exactly zero, not TRL's zero std, since a rounded group mean
+        leaves a tiny advantage that still has gradient."""
+        return (advantages == 0) & self.skip_zero_advantage
+
     def _skipped_stats(self, completion_length):
         stats = np.zeros(len(self._loss_metrics) + 1, dtype=np.float32)
         stats[self._loss_metrics.index("completion_length")], stats[-1] = completion_length, 1.0
@@ -1974,6 +2009,10 @@ class GRPOBatchPlan:
     def captures(self):
         return self.rollout_old or self.sampler_logps or bool(self.sampler_head)
 
+    @property
+    def _engine_head(self):
+        return self.sampler_head
+
     def _rollout_heads(self, prompts, results):
         """Each row's sampler head as _rollout_logps lays out its log-probs: id -1 over the prompt."""
         mx.eval([result.logprob_head for result in results])
@@ -1984,6 +2023,10 @@ class GRPOBatchPlan:
             rows.append((np.concatenate([np.full((pad, ids.shape[1]), -1, np.int32), ids.astype(np.int32)]),
                          np.concatenate([np.zeros((pad, ids.shape[1]), np.float32), logps.astype(np.float32)])))
         return rows
+
+    def _kept(self, truncated):
+        """Rows the loss trains on (its mask), after _advantages."""
+        return ~truncated if self.mask_truncated_completions else np.ones_like(truncated)
 
     def _scored_sequences(self, sequences, prompt_lengths, media):
         return sequences, prompt_lengths
@@ -2254,9 +2297,10 @@ def create_grpo_batch_plan(
     first_pass_old_logps=False,
     rollout_logprobs_as_old=False, sampler_logprobs=False, score_old_logps=False, sampler_head=0,
     untruncated_logprobs=False, truncated_support=None, retained_rs=None, vllm_placeholders=None,
-    plan_class=None, chat_template_kwargs=None,
+    plan_class=None, chat_template_kwargs=None, stream=False,
 ):
-    """Encode prompts once; TRL RepeatSampler schedule; batch_size counts completions;
+    """Encode prompts once; TRL RepeatSampler schedule (stream: TRL's AsyncGRPO prompt stream, epochs following one
+    another unbroken until num_epochs x prompts groups have been trained on); batch_size counts completions;
     group_by_length sorts rows by length within each optimizer step; skip_zero_advantage puts
     zero-advantage rows last; VLM processor replaces tokenizer."""
     if processor is not None:
@@ -2294,10 +2338,21 @@ def create_grpo_batch_plan(
             for _ in range(repeats)
         )
 
-    schedule, cycle_length = _finite_batch_schedule(
-        batches_for_epoch, num_batches=num_batches, num_epochs=num_epochs,
-        grad_accum=grad_accum,
-    )
+    if stream and prompt_ids:
+        if num_batches is None:  # TRL stops once a step ends with its target of groups (all of a step's rows) begun
+            groups = math.ceil(len(prompt_ids) * (1 if num_epochs is None else num_epochs))
+            num_batches = ((groups - 1) * num_generations // (batch_size * grad_accum) + 1) * grad_accum
+        generations = -(-num_batches // repeats)
+        flow = [prompt for epoch in range(-(-generations * chunk // len(prompt_ids))) for prompt in order(epoch)]
+        schedule = tuple(
+            tuple(flow[start:start + chunk]) for start in range(0, generations * chunk, chunk) for _ in range(repeats)
+        )[:num_batches]
+        cycle_length = len(schedule)
+    else:
+        schedule, cycle_length = _finite_batch_schedule(
+            batches_for_epoch, num_batches=num_batches, num_epochs=num_epochs,
+            grad_accum=grad_accum,
+        )
     if not cycle_length:
         raise ValueError(
             f"Unsloth MLX GRPO: the dataset has {len(prompt_ids)} prompt(s), fewer "
