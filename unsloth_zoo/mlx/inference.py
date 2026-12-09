@@ -6333,10 +6333,10 @@ class _PlainMoE:
     def __call__(self, block, x, native):
         if (x.shape != self.shape or x.dtype != self.dtype or self.verdict is False
                 or block is not self.block or tuple(map(id, map(type, self.objects))) != self.class_ids
-                or not self.shared.matches() or not _bindings_intact(self.bindings)):
+                or not self.shared.matches() or not _verify_bindings_intact(self.bindings)):
             return None
         for disjoint, spaces, bindings in self.absent:
-            if not all(map(disjoint, spaces)) and not _bindings_intact(bindings):
+            if not all(map(disjoint, spaces)) and not _verify_bindings_intact(bindings):
                 return None
         key = None
         if self.verdict is None:
@@ -8958,12 +8958,26 @@ def _verify_admitted(key, native, fused):
     return reference
 
 
+def _has_trainable_parameters(module):
+    if type(module).trainable_parameters is not nn.Module.trainable_parameters:
+        return bool(module.trainable_parameters())
+    no_grad = module._no_grad
+    for key, value in dict.items(module):
+        if key.startswith("_") or key in no_grad:
+            continue
+        if isinstance(value, mx.array):
+            return True
+        if isinstance(value, (dict, list)):
+            return bool(module.trainable_parameters())
+    return False
+
+
 def _verify_gathers(linear, x, eligible):
     """Whether verification would gather a frozen projection with different rounding from one-row decode."""
     return (getattr(_VERIFY_STATE, "serving", False) and not getattr(_VERIFY_STATE, "plain_decode", False)
             and isinstance(linear, nn.QuantizedLinear)
             and (not repack._live or not isinstance(linear, repack.RepackedRecordLinear))
-            and x.ndim == 3 and x.shape[0] * x.shape[1] > 1 and not eligible(linear, x) and not linear.trainable_parameters())
+            and x.ndim == 3 and x.shape[0] * x.shape[1] > 1 and not eligible(linear, x) and not _has_trainable_parameters(linear))
 
 
 def _stock_source(p):
@@ -10388,7 +10402,7 @@ def _verify_qmv_rows(native, linears, x):
     if operands is None:
         return native()
     kernels = [_qmv_rows_kernel(p, weight) for p, (weight, _) in zip(linears, operands)]
-    if not all(kernel is not None and kernel[0] == x.dtype and not p.trainable_parameters()
+    if not all(kernel is not None and kernel[0] == x.dtype and not _has_trainable_parameters(p)
                for p, kernel in zip(linears, kernels)):
         return native()
     rows, launches, outs = x.reshape(-1, x.shape[-1]), {}, []
@@ -11392,12 +11406,15 @@ def _exact_verify_class(base, name, *cache_key):
     def sliced_linears(self, linears, x):
         if x.size == x.shape[-1]:
             return base._linears(self, linears, x)
-        if (all(isinstance(p, (nn.Linear, nn.QuantizedLinear)) and not isinstance(p, repack.RepackedRecordLinear)
-                for p in linears) and any(_verify_gathers(p, x, eligible) for p in linears)):
-            project = lambda rows: tuple(projected(self, p, rows) for p in linears)
-        else:
-            project = lambda rows: base._linears(self, linears, rows)
-        return _verify_projection_rows(lambda: _verify_sliced(project, linears, x, eligible), linears, x)
+        def fallback():
+            if (all(isinstance(p, (nn.Linear, nn.QuantizedLinear)) and not isinstance(p, repack.RepackedRecordLinear)
+                    for p in linears) and any(_verify_gathers(p, x, eligible) for p in linears)):
+                project = lambda rows: tuple(projected(self, p, rows) for p in linears)
+            else:
+                project = lambda rows: base._linears(self, linears, rows)
+            return _verify_sliced(project, linears, x, eligible)
+
+        return _verify_projection_rows(fallback, linears, x)
 
     def submitted_layer(self, layer, hidden, mask, cache, *args):
         hidden = _tree_head_rows(hidden, cache)
@@ -11417,7 +11434,7 @@ def _exact_verify_class(base, name, *cache_key):
                       _tensor_ffn_residual(self, layer.mlp, layer.post_attention_layernorm, hidden, residual, layout = post))
         elif (dense_simd_bindings and norm_bindings and base._layer is native_layer
               and (dense := _dense_simd_fits(layer, hidden)) is not None
-              and _bindings_intact(norm_bindings) and _bindings_intact(dense_simd_bindings)):
+              and _verify_bindings_intact(norm_bindings) and _verify_bindings_intact(dense_simd_bindings)):
             mlp = layer.mlp
             down = mlp.down_proj
             with _dense_simd_normalized(layer.input_layernorm, hidden, layout = dense.input_norm) as (_, normed):

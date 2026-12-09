@@ -857,7 +857,7 @@ def test_committed_cache_submission_defers_only_a_pending_fold_replay():
     assert _committed_eval_state(Cache(first, replay)) is first
 
 
-def test_only_the_verify_forward_is_built_as_a_verify_block():
+def test_only_the_verify_forward_is_built_as_a_verify_block(monkeypatch):
     import importlib
     from unsloth_zoo.mlx.speculative import SpeculativeEngine
 
@@ -870,6 +870,15 @@ def test_only_the_verify_forward_is_built_as_a_verify_block():
     engine._verify_forward = lambda lm, inputs, cache: seen.append(marked()) or (type("Out", (), {"logits": None}), None)
     engine._verify(None)
     assert seen == [True] and not marked()
+    import contextlib, sys, types, mlx.core as mx, mlx.nn as nn
+    lin, q, q2, x, gathers, seen_b, real_intact = nn.Linear(4, 4, bias = True), nn.Linear(64, 64, bias = False).to_quantized(64, 4), nn.Linear(64, 64, bias = False).to_quantized(64, 4), mx.zeros((1, 5, 64), dtype = mx.float16), [], [], inference._bindings_intact
+    assert lin.freeze() and q.freeze() and not inference._has_trainable_parameters(lin) and lin.unfreeze(keys = ["bias"]) and inference._has_trainable_parameters(lin)
+    qv, sv, Base = types.ModuleType("mlx_vlm.models.quantized_verifier"), types.ModuleType("mlx_vlm.models.qwen3_5.speculative_verifier"), type("B", (), {"verify": lambda *a: None, "_linear": lambda s, l, r: ("base", l), "_linears": lambda *a: (x, x), "_layer": lambda *a: a[2], "_gated_delta": lambda *a: a[2]})
+    [monkeypatch.setitem(sys.modules, m.__name__, m) for m in (qv, sv)] + [monkeypatch.setattr(*p, raising = False) for p in ((qv, "_can_optimized_affine_linear", lambda *a: False), (sv, "Qwen3_5BatchInvariantForward", Base), (nn.Module, "trainable_parameters", lambda self: (_ for _ in ()).throw(AssertionError())), (inference._VERIFY_STATE, "serving", True), (inference._VERIFY_STATE, "plain_decode", False), (inference._VERIFY_STATE, "verify_checks", {}), (inference, "_qmv_rows_kernel", lambda p, w: (mx.float16, 64, 4)), (inference.matmul, "qmv_rows", lambda part, *a: mx.zeros((part.shape[0], 64), dtype = mx.float16)), (inference, "_resolved_bindings", lambda c: [({"k": 1}, "k", 1)]), (inference, "_bindings_intact", lambda b: (seen_b.append(b), real_intact(b))[1]), (inference, "_dense_simd_fits", lambda *a: SimpleNamespace(input_norm = None, post_norm = None, swiglu_down = lambda *b: b[3])), (inference, "_dense_simd_normalized", lambda *a, **kw: contextlib.nullcontext((x, x))), (inference, "_lane_norm_fits", lambda *a: False))]
+    assert inference._verify_gathers(q, x, lambda *_: False) and len(inference._verify_qmv_rows(lambda: None, (q, q), x)) == 2
+    [monkeypatch.setattr(*p) for p in ((inference, "_verify_gathers", lambda *a: (gathers.append(a), False)[1]), (inference, "_verify_projection_rows", lambda fb, ls, inp: ("fast", "fast")))]
+    plan, b1, b2, inst, lyr = object.__new__(inference._PlainMoE), [({"a": 1}, "a", 1)], [({"b": 2}, "b", 2)], inference._exact_verify_class(Base, "qwen3_5", "sl")(), SimpleNamespace(is_linear = True, linear_attn = None, input_layernorm = None, post_attention_layernorm = None, mlp = SimpleNamespace(gate_proj = q, up_proj = q, down_proj = q))
+    assert (plan.__dict__.update(shape = x.shape, dtype = x.dtype, verdict = True, block = q, objects = (), class_ids = (), shared = SimpleNamespace(matches = lambda: True), bindings = b1, absent = [(lambda _: False, ((),), b2)], run = lambda inp: inp) or inst._linears((q, q), x) == ("fast", "fast")) and not gathers and plan(q, x, None) is x and plan(q, x, None) is x and inst._layer(lyr, x, None, None) is x and inst._layer(lyr, x, None, None) is x and len(seen_b) == len({id(b) for b in seen_b}) == 4 and [monkeypatch.setattr(inference, *p) for p in (("_verify_projection_rows", lambda fb, ls, inp: fb()), ("_verify_sliced", lambda project, ls, inp, el: project(inp)), ("_verify_rows_alone", lambda l, r: ("alone", l)), ("_verify_gathers", lambda l, *a: l is q))] and inst._linears((q2, q), x) == (("base", q2), ("alone", q)) and (monkeypatch.setattr(inference, "_verify_gathers", lambda *a: False) or inst._linears((q2, q), x)) == (x, x)
 
 
 @pytest.mark.parametrize("family, marked", [("inkling2", True), ("qwen3_5", False)])
