@@ -34,6 +34,7 @@ if mlx_is_simulated():
     pytest.skip("needs real MLX", allow_module_level = True)
 
 import mlx.nn as nn  # noqa: E402
+import mlx.optimizers as optim  # noqa: E402
 from mlx.utils import tree_flatten  # noqa: E402
 from mlx_lm.models import gpt2, gpt_neox, qwen3  # noqa: E402
 
@@ -43,6 +44,7 @@ from unsloth_zoo.mlx.utils import mlx_training_patches_active  # noqa: E402
 from unsloth_zoo.mlx.reward import (  # noqa: E402
     MLXRewardConfig, MLXRewardModel, MLXRewardTrainer, _sequence_ends, load_reward_model, prepare_reward_dataset, report_scalars, reward_loss,
 )
+from unsloth_zoo.mlx.trainer import SUPPORTED_MLX_OPTIMIZERS  # noqa: E402
 
 PAD, EOS, VOCAB = 0, 1, 64
 
@@ -447,6 +449,40 @@ def test_sequence_classifiers_round_trip_with_transformers_and_peft(tmp_path, mo
         assert np.allclose(mlx_scores(load_reward_model(str(tmp_path / "hf"), dtype = "float32")[0]), mlx_scores(tuned.model), atol = 1e-4), f"{save.__name__} over the classifier"
 
 
+@pytest.mark.parametrize("name", SUPPORTED_MLX_OPTIMIZERS)
+def test_every_mlx_optimizer_decays_as_torch_and_updates_float16(name):
+    from unsloth_zoo.mlx.reward import build_optimizer
+
+    weight, grad = np.array([[0.5, -1.0], [2.0, 0.25]], np.float32), np.array([[0.1, 0.0], [-0.3, 0.2]], np.float32)
+    optimizer = build_optimizer(MLXRewardConfig(output_dir = "o", optim = name), 0.5)
+    optimizer.learning_rate, params = 0.1, {"w": mx.array(weight)}
+    assert ("8bit" in name) == hasattr(optimizer, "is_quantizable"), "8-bit options keep packed moments"
+    for _ in range(2):
+        params = optimizer.apply_gradients({"w": mx.array(grad)}, params)
+    reference = {"adamw": torch.optim.AdamW, "adam": torch.optim.Adam, "sgd": torch.optim.SGD, "rmsprop": torch.optim.RMSprop, "adamax": torch.optim.Adamax, "adadelta": torch.optim.Adadelta, "adagrad": lambda *a, **k: torch.optim.Adagrad(*a, eps = 1e-10, **k)}
+    if name in reference:
+        expected = reference[name]([tensor := torch.tensor(weight, requires_grad = True)], lr = 0.1, weight_decay = 0.5)
+        for _ in range(2):
+            tensor.grad = torch.tensor(grad)
+            expected.step()
+        assert np.allclose(np.array(params["w"]), tensor.detach().numpy(), atol = 1e-5), name
+    if name == "muon":
+        plain, expected = optim.Muon(0.1, weight_decay = 0.0), mx.array(weight)
+        for _ in range(2): expected = plain.apply_gradients({"w": mx.array(grad)}, {"w": expected * 0.95})["w"]  # noqa: E701
+        assert np.allclose(np.array(params["w"]), np.array(expected), atol = 1e-5), "Muon decays decoupled, as MLX SFT"
+    half = build_optimizer(MLXRewardConfig(output_dir = "o", optim = name), 0.5)
+    half.learning_rate = 0.1
+    updated = half.apply_gradients({"w": mx.zeros((2, 2), mx.float16)}, {"w": mx.array(weight).astype(mx.float16)})["w"]
+    assert updated.dtype == mx.float16 and np.isfinite(np.array(updated)).all(), "a zero float16 gradient stays finite"
+
+
+def test_reward_trainer_builds_the_configured_optimizer_without_decaying_norms(tmp_path):
+    trainer = _trainer(tmp_path, optim = "lion", weight_decay = 0.5, max_steps = 1, save_steps = 0, eval_steps = 0)
+    trainer.train()
+    trainer.model.model.model.norm.unfreeze()
+    assert {decay: (type(optimizer), optimizer.weight_decay) for (_, decay), (_, optimizer) in trainer._optimizers().items()} == {True: (optim.Lion, 0.5), False: (optim.Lion, 0.0)}
+
+
 # ---- PPO -------------------------------------------------------------------------------------------------------------
 
 
@@ -699,11 +735,8 @@ def test_rollouts_stop_only_at_the_stop_token_and_keep_it(tmp_path, monkeypatch)
     assert no_pad._prompt_ids({"prompt": [{"role": "user", "content": "t3"}]}) == [3, EOS]
 
 
-def test_value_model_cannot_share_the_reward_model_and_only_adamw_trains(tmp_path):
+def test_value_model_cannot_share_the_reward_model(tmp_path):
     reward_model = MLXRewardModel(_decoder(lora = False), pad_token_id = PAD)
     with pytest.raises(ValueError, match = "share a model"):
         ppo.MLXPPOTrainer(ppo.MLXPPOConfig(output_dir = str(tmp_path)), _Tokenizer(), _decoder(), None, reward_model,
                           [{"input_ids": [2, 3]}] * 16, value_model = reward_model)
-    with pytest.raises(NotImplementedError, match = "optim='sgd'"):
-        ppo.MLXPPOTrainer(ppo.MLXPPOConfig(output_dir = str(tmp_path), optim = "sgd"), _Tokenizer(), _decoder(), None,
-                          reward_model, [{"input_ids": [2, 3]}] * 16, value_model = MLXRewardModel(_decoder()))

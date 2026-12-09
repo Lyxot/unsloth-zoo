@@ -221,6 +221,19 @@ def _sequence_ends(input_ids, pad_token_id):
     return mx.where(input_ids != pad_token_id, positions, 0).max(axis=1)
 
 
+def _text_hidden_states(model, input_ids):
+    from .utils import _forward_text_hidden_states, _get_text_model
+
+    try:
+        return _forward_text_hidden_states(model, input_ids)
+    except ValueError:
+        # GPTBigCode and NanoChat keep their stack, final norm included, under `transformer`.
+        stack = getattr(_get_text_model(model), "transformer", None)
+        if stack is None or "mask" in inspect.signature(stack.__call__).parameters:
+            raise
+        return stack(input_ids)
+
+
 class MLXRewardModel(nn.Module):
     """A language model with a linear score head on a token's final hidden state, as ...ForSequenceClassification."""
 
@@ -228,7 +241,7 @@ class MLXRewardModel(nn.Module):
         super().__init__()
         from .generate import _restore_training_flags, _snapshot_training_flags
         from .loader import _text_hidden_size
-        from .utils import _forward_text_hidden_states, _is_vlm_model
+        from .utils import _is_vlm_model
 
         if _is_vlm_model(model) and not getattr(model, "_unsloth_text_only_vlm", False):
             raise NotImplementedError(
@@ -240,7 +253,7 @@ class MLXRewardModel(nn.Module):
             probe, modes = mx.array([[0]]), _snapshot_training_flags([module for _, module in model.named_modules()])
             model.eval()
             try:
-                hidden, logits = _forward_text_hidden_states(model, probe), model(probe)
+                hidden, logits = _text_hidden_states(model, probe), model(probe)
             finally:
                 _restore_training_flags(modes)
             hidden_size = hidden.shape[-1]
@@ -258,9 +271,7 @@ class MLXRewardModel(nn.Module):
         return self.score.weight.shape[1]
 
     def hidden_states(self, input_ids):
-        from .utils import _forward_text_hidden_states
-
-        return _forward_text_hidden_states(self.model, input_ids)
+        return _text_hidden_states(self.model, input_ids)
 
     def __call__(self, input_ids, indices=None):
         """Scores [rows, num_labels] in float32 at `indices`, by default each row's last non-padding token."""
@@ -906,6 +917,47 @@ def _collated_pairs(collator, items):
     return rows
 
 
+def build_optimizer(args, weight_decay):
+    """The MLX optimizer for `args.optim`, as MLX SFT builds it: decoupled decay for AdamW, Adafactor, Muon and Lion,
+    torch's coupled L2 for the rest; float16 leaves update in float32."""
+    import mlx.optimizers as optim
+
+    from .optimizers_quantized import QuantizedMomentAdam, QuantizedMomentAdamW
+    from .trainer import _BiasCorrectedAdamax, _hf_optim_args, _normalize_mlx_optimizer_name, _resolve_adam_epsilon
+
+    name, decay = _normalize_mlx_optimizer_name(args.optim), float(weight_decay or 0.0)
+    beta1, beta2 = getattr(args, "adam_beta1", None), getattr(args, "adam_beta2", None)
+    betas = {} if beta1 is None and beta2 is None else {"betas": (
+        float(0.9 if beta1 is None else beta1), float((0.99 if name == "lion" else 0.999) if beta2 is None else beta2))}
+    eps = {} if getattr(args, "adam_epsilon", None) is None else {"eps": _resolve_adam_epsilon(args.adam_epsilon)}
+    native_decay = {
+        "adamw": lambda: optim.AdamW(0.0, weight_decay=decay, bias_correction=True, **betas, **eps),
+        "adamw_8bit": lambda: QuantizedMomentAdamW(0.0, weight_decay=decay, bias_correction=True, **betas, **eps),
+        "adafactor": lambda: optim.Adafactor(0.0, relative_step=False, scale_parameter=False, weight_decay=decay),
+        "muon": lambda: optim.Muon(0.0, weight_decay=0.0),
+        "lion": lambda: optim.Lion(0.0, weight_decay=decay, **betas),
+        "sgd": lambda: optim.SGD(0.0, weight_decay=decay),
+    }
+    l2_decay = {
+        "adam": lambda: optim.Adam(0.0, bias_correction=True, **betas, **eps),
+        "adam_8bit": lambda: QuantizedMomentAdam(0.0, bias_correction=True, **betas, **eps),
+        "adamax": lambda: _BiasCorrectedAdamax(0.0, **betas, **eps),
+        "rmsprop": lambda: optim.RMSprop(0.0, **_hf_optim_args(args, ("alpha", "eps"), {"momentum": 0.0, "centered": False})),
+        "adagrad": lambda: optim.Adagrad(0.0, eps=_hf_optim_args(args, ("eps",), {"lr_decay": 0.0}).get("eps", 1e-10)),
+        "adadelta": lambda: optim.AdaDelta(0.0),
+    }
+    optimizer = (native_decay.get(name) or l2_decay[name])()
+    apply = optimizer.apply_single
+    # MLX's Muon would couple its decay into the momentum; it decays the parameter itself instead.
+    l2, shrink = (decay if name in l2_decay else 0.0), (decay if name == "muon" else 0.0)
+    # eps (1e-8) underflows to zero in float16, so a zero gradient would divide zero by zero.
+    wide = lambda value: value.astype(mx.float32) if value.dtype == mx.float16 else value
+    decayed = lambda value: (value.astype(mx.float32) * (1 - optimizer.learning_rate.astype(mx.float32) * shrink)).astype(value.dtype)
+    optimizer.apply_single = lambda gradient, parameter, state: apply(
+        wide(gradient) + l2 * wide(parameter), decayed(wide(parameter)) if shrink else wide(parameter), state).astype(parameter.dtype)
+    return optimizer
+
+
 def report_scalars(handles, logs, step):
     """Every numeric log to W&B and TensorBoard under transformers' names (train/, eval/, test/)."""
     wandb_run, tb_writer = handles or (None, None)
@@ -1096,6 +1148,9 @@ class MLXRewardTrainer(MLXDecisionTrainer):
         self.data_collator = data_collator
         self._train_metrics = defaultdict(list)
         self._eval_rewards = None
+
+    def _new_optimizer(self, weight_decay):
+        return build_optimizer(self.args, weight_decay)
 
     def _step(self, compiled=False):
         return _RewardStep(

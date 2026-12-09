@@ -26,11 +26,10 @@ from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
-import mlx.optimizers as optim
 import numpy as np
-from mlx.utils import tree_map
+from mlx.utils import tree_flatten, tree_map, tree_unflatten
 
-from .reward import MLXRewardModel, _hf_tokenizer, _save_language_model, report_scalars
+from .reward import MLXRewardModel, _hf_tokenizer, _save_language_model, build_optimizer, report_scalars
 from .trainer import (
     MLXDecisionTrainer,
     MLXTrainer,
@@ -38,7 +37,7 @@ from .trainer import (
     _MLXCallbackHandler,
     _MLXTrainerControl,
     _MLXTrainerState,
-    _normalize_mlx_optimizer_name,
+    _no_decay_names,
     _prune_stale_checkpoints,
     _resolve_interval_steps,
     _training_patches_paused,
@@ -217,14 +216,12 @@ class MLXPPOTrainer:
                 "Unsloth MLX PPO: peft_config is not applied on MLX; add LoRA with FastLanguageModel.get_peft_model."
             )
         if tuple(optimizers or (None, None)) != (None, None):
-            raise NotImplementedError("Unsloth MLX PPO: custom optimizers are not supported; AdamW is built from args.")
+            raise NotImplementedError("Unsloth MLX PPO: torch optimizers cannot step MLX parameters; choose one with args.optim.")
         if data_collator is not None and type(data_collator).__name__ != "DataCollatorWithPadding":
             raise NotImplementedError("Unsloth MLX PPO: a custom data_collator is not supported; prompts pad natively.")
         args = args if args is not None else MLXPPOConfig()
         if args.kl_estimator not in ("k1", "k3"):
             raise ValueError("Unsloth MLX PPO: kl_estimator must be 'k1' or 'k3'.")
-        if _normalize_mlx_optimizer_name(args.optim) != "adamw":
-            raise NotImplementedError(f"Unsloth MLX PPO: trains with AdamW, not optim={args.optim!r}.")
         self.args = args
         self.processing_class = processing_class
         tokenizer = _hf_tokenizer(processing_class)
@@ -436,17 +433,12 @@ class MLXPPOTrainer:
         schedule = MLXTrainer._build_schedule(host, self.args.num_total_batches)
         return lambda update: float(MLXTrainer._schedule_value(schedule, update))
 
-    def _optimizer(self):
-        args = self.args
-        kwargs = {"bias_correction": True, "weight_decay": float(args.weight_decay or 0.0)}
-        if args.adam_beta1 is not None or args.adam_beta2 is not None:
-            kwargs["betas"] = (
-                float(0.9 if args.adam_beta1 is None else args.adam_beta1),
-                float(0.999 if args.adam_beta2 is None else args.adam_beta2),
-            )
-        if args.adam_epsilon is not None:
-            kwargs["eps"] = float(args.adam_epsilon)
-        return optim.AdamW(learning_rate=0.0, **kwargs)
+    def _optimizers(self):
+        """[(names, optimizer)]: biases and norms train without weight decay, as transformers groups them."""
+        no_decay = _no_decay_names(self.model)
+        names = [name for name, _ in tree_flatten(self.model.trainable_parameters())]
+        groups = [({n for n in names if n not in no_decay}, self.args.weight_decay), ({n for n in names if n in no_decay}, 0.0)]
+        return [(group, build_optimizer(self.args, decay)) for group, decay in groups if group]
 
     def train(self):
         from .decision import _decoder_training
@@ -486,7 +478,7 @@ class MLXPPOTrainer:
         args, state = self.args, _MLXTrainerState()
         self.state, self.control = state, _MLXTrainerControl()
         self._ensure_callback_args_compat()
-        schedule, optimizer = self._schedule(), self._optimizer()
+        schedule, optimizers = self._schedule(), self._optimizers()
         step = nn.value_and_grad(self.model, self._loss)
         state.max_steps, state.num_train_epochs = args.num_total_batches, args.total_episodes / len(self.train_dataset)
         save_steps = _resolve_interval_steps(args.save_steps, args.num_total_batches)
@@ -506,7 +498,7 @@ class MLXPPOTrainer:
             self.model.eval()
             rollout = self._rollout(next(batches), update)
             self.model.train()
-            optimizer.learning_rate = schedule(update)
+            learning_rate = schedule(update)
             stats = []
             for _ in range(args.num_ppo_epochs):
                 order = rng.permutation(args.local_batch_size)
@@ -525,8 +517,11 @@ class MLXPPOTrainer:
                         mx.eval(accumulated, stat)
                         stats.append({name: value.item() for name, value in stat.items()})
                         count += 1
-                    optimizer.update(self.model, tree_map(lambda g: g / count, accumulated))
-                    mx.eval(self.model.parameters(), optimizer.state)
+                    flat = tree_flatten(tree_map(lambda g: g / count, accumulated))
+                    for names, optimizer in optimizers:
+                        optimizer.learning_rate = learning_rate
+                        optimizer.update(self.model, tree_unflatten([(n, g) for n, g in flat if n in names]))
+                    mx.eval(self.model.parameters(), [optimizer.state for _, optimizer in optimizers])
             state.global_step += 1
             state.epoch = episode / len(self.train_dataset)
             mean = lambda name: float(np.mean([entry[name] for entry in stats]))
@@ -551,7 +546,7 @@ class MLXPPOTrainer:
                 "val/ratio": mean("ratio"),
                 "val/ratio_var": float(np.var([entry["ratio"] for entry in stats], ddof=1)) if len(stats) > 1 else 0.0,
                 "val/num_eos_tokens": int((rollout.responses == self.eos_token_id).sum().item()),
-                "lr": optimizer.learning_rate.item() if hasattr(optimizer.learning_rate, "item") else float(optimizer.learning_rate),
+                "lr": float(learning_rate),
                 "episode": episode,
                 "epoch": state.epoch,
             })

@@ -11051,6 +11051,14 @@ class MLXDecisionTrainer:
         return lambda step: float(MLXTrainer._schedule_value(schedule, step)) / base
 
     def _optimizers(self):
+        no_decay = _no_decay_names(self.model)
+        groups = {}
+        for name, _ in tree_flatten(self.model.trainable_parameters()):
+            groups.setdefault((name.startswith("encoder."), name not in no_decay), []).append(name)
+        decay = float(self.args.weight_decay or 0.0)
+        return {key: (set(names), self._new_optimizer(decay if key[1] else 0.0)) for key, names in groups.items()}
+
+    def _new_optimizer(self, weight_decay):
         args = self.args
         name = _normalize_mlx_optimizer_name(self.args.optim)
         if name == "adamw":
@@ -11070,14 +11078,7 @@ class MLXDecisionTrainer:
             )
         if args.adam_epsilon is not None:
             kwargs["eps"] = _resolve_adam_epsilon(args.adam_epsilon)
-        no_decay = _no_decay_names(self.model)
-        groups = {}
-        for name, _ in tree_flatten(self.model.trainable_parameters()):
-            groups.setdefault((name.startswith("encoder."), name not in no_decay), []).append(name)
-        return {
-            key: (set(names), cls(learning_rate = 0.0, weight_decay = float(args.weight_decay or 0.0) if key[1] else 0.0, **kwargs))
-            for key, names in groups.items()
-        }
+        return cls(learning_rate = 0.0, weight_decay = weight_decay, **kwargs)
 
     def _event(self, name, **kwargs):
         self.control = self.callback_handler.call_event(name, self.args, self.state, self.control, **kwargs)
