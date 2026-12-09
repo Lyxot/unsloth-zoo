@@ -651,6 +651,7 @@ from .preference import (
 )
 from .grpo import (
     GRPOBatchPlan,
+    _RewardModel,
     create_grpo_batch_plan,
     create_grpo_eval_plan,
     format_completions,
@@ -1806,6 +1807,10 @@ class MLXTrainingConfig:
             "reward_model_path",
             "max_new_tokens",
             "missing_eos_penalty",
+            "chat_template_kwargs",
+            "num_generations_eval",
+            "model_init_kwargs",
+            "trust_remote_code",
         }
         _field_names = {field.name for field in config_fields}
         copied_all_fields = (_field_names - _appended_fields) <= set(provided)
@@ -2003,6 +2008,10 @@ class MLXGRPOConfig(MLXTrainingConfig):
     entropy_coef_max: float = field(default=1.0, kw_only=True)
     entropy_coef_delta: float = field(default=0.005, kw_only=True)
     entropy_target: float = field(default=0.2, kw_only=True)
+    chat_template_kwargs: dict | str | None = field(default=None, kw_only=True)
+    num_generations_eval: int | None = field(default=None, kw_only=True)
+    model_init_kwargs: dict | str | None = field(default=None, kw_only=True)
+    trust_remote_code: bool = field(default=False, kw_only=True)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -4865,6 +4874,10 @@ class MLXTrainer:
             distributed_pad_mode="empty",
         )
 
+    def _derived_metrics(self, logs):
+        """Metrics a trainer forms from others in one log (generation-side and loss-side together)."""
+        return {}
+
     def _evaluate(self, eval_batches, loss_fn, is_vlm=False):
         """Returns (avg_loss, perplexity), perplexity None for a preference objective; each batch is weighted by the
         second value its loss_fn returns (supervised tokens, or scored pairs for preference)."""
@@ -4898,6 +4911,8 @@ class MLXTrainer:
                         loss_fn, stats.tolist(),
                     ).items():
                         metrics[f"{prefix}{name}"] = metric
+                scope = {name[len(prefix):]: metric for name, metric in metrics.items() if name.startswith(prefix)}
+                metrics.update((f"{prefix}{name}", metric) for name, metric in self._derived_metrics(scope).items())
                 return value
 
             if isinstance(eval_batches, dict):
@@ -7790,6 +7805,7 @@ class MLXTrainer:
             if isinstance(batches, GRPOBatchPlan):
                 batches.warn_rollout_mismatch(logs)
                 logs.update(batches.pop_metrics())
+                logs.update(self._derived_metrics(logs))
                 if args.log_completions and batches.completions is not None:
                     _main_print(format_completions(
                         batches.completions, current_step, args.num_completions_to_print,
@@ -10232,9 +10248,15 @@ class MLXGRPOTrainer(MLXTrainer):
     checkpoint_objective = "grpo"  # trainers built on the GRPO machinery do not share checkpoints
 
     def __init__(self, *args, reward_funcs, reward_processing_classes=None, **kwargs):
-        self.reward_funcs = grpo_reward_funcs(reward_funcs, reward_processing_classes)
         super().__init__(*args, **kwargs)
         args = self.args
+        self.reward_funcs = grpo_reward_funcs(
+            reward_funcs, reward_processing_classes, model_init_kwargs=getattr(args, "model_init_kwargs", None),
+            trust_remote_code=getattr(args, "trust_remote_code", False),
+        )
+        for func in self.reward_funcs:
+            if isinstance(func, _RewardModel):
+                func.chat_template_kwargs = dict(getattr(args, "chat_template_kwargs", None) or {})
         if self.eval_dataset is not None:
             self._check_grpo_eval_batch(args)
         weights = self._grpo_reward_weights(args)
@@ -10294,11 +10316,12 @@ class MLXGRPOTrainer(MLXTrainer):
 
     def _check_grpo_eval_batch(self, args):
         eval_batch_size = args.per_device_eval_batch_size or args.per_device_train_batch_size
-        if eval_batch_size % args.num_generations:
+        generations = args.num_generations_eval or args.num_generations
+        if eval_batch_size % generations:
             raise ValueError(
                 f"Unsloth MLX GRPO: per_device_eval_batch_size={eval_batch_size} must be "
-                f"divisible by num_generations={args.num_generations}, so each "
-                "evaluation batch holds whole groups."
+                f"divisible by the {generations} generations evaluation samples per prompt "
+                "(num_generations_eval, else num_generations), so each evaluation batch holds whole groups."
             )
 
     def _grpo_loss_fns(self, model, args, plan):
@@ -10320,11 +10343,11 @@ class MLXGRPOTrainer(MLXTrainer):
         args = self.args
         return create_grpo_eval_plan(
             dataset, self.tokenizer,
-            num_generations=args.num_generations, batch_size=batch_size,
+            num_generations=args.num_generations_eval or args.num_generations, batch_size=batch_size,
             max_seq_length=args.max_seq_length, scale_rewards=args.scale_rewards,
             mask_truncated_completions=args.mask_truncated_completions,
             with_reference=self._uses_reference(args),
-            max_prompt_length=args.max_prompt_length, seed=args.seed,
+            max_prompt_length=args.max_prompt_length, seed=args.seed, chat_template_kwargs=args.chat_template_kwargs,
             **self._grpo_vision_options(),
             # Training's own rollout settings, as TRL fixes its generation settings when it starts.
             **(getattr(self, "_grpo_rollout_settings", None)
@@ -10378,7 +10401,7 @@ class MLXGRPOTrainer(MLXTrainer):
             mask_truncated_completions=args.mask_truncated_completions,
             with_reference=self._uses_reference(args),
             max_prompt_length=args.max_prompt_length, shuffle=args.shuffle_dataset,
-            seed=args.seed,
+            chat_template_kwargs=args.chat_template_kwargs, seed=args.seed,
             # =1 scores every old log-prob in a forward of its own, whose dropout or NEFTune noise moves a first ratio off 1.
             first_pass_old_logps=not grpo_scores_old_apart(),
             **self._grpo_vision_options(), **self._grpo_loss_plan_options(args),

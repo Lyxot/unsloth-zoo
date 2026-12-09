@@ -3,6 +3,7 @@ completions sit next to each other in one micro-batch, and their signs mark whic
 
 from dataclasses import dataclass, field
 from functools import partial
+import json
 import warnings
 
 import mlx.core as mx
@@ -30,8 +31,7 @@ SIMPLE_CHAT_TEMPLATE = (
 
 @dataclass(init=False)
 class MLXOnlineDPOConfig(MLXTrainingConfig):
-    """TRL's OnlineDPOConfig; per_device_train_batch_size counts prompts, each sampled twice. Unlike TRL, a prompt and
-    completion longer than max_length are scored whole rather than left-truncated, and prompts are sampled one
+    """TRL's OnlineDPOConfig; per_device_train_batch_size counts prompts, each sampled twice. Prompts are sampled one
     optimizer step at a time, so an epoch's last partial step is dropped, as for GRPO."""
 
     trains_grpo_loss = False
@@ -50,9 +50,14 @@ class MLXOnlineDPOConfig(MLXTrainingConfig):
     disable_dropout: bool = field(default=True, kw_only=True)
     use_vllm: bool = field(default=False, kw_only=True)
     reward_weights: list[float] | None = field(default=None, kw_only=True)
+    model_init_kwargs: dict | str | None = field(default=None, kw_only=True)
+    trust_remote_code: bool = field(default=False, kw_only=True)
+    vllm_sampling_params: object = field(default=None, kw_only=True)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        if isinstance(self.model_init_kwargs, str) and self.model_init_kwargs.startswith("{"):
+            self.model_init_kwargs = json.loads(self.model_init_kwargs)
         if isinstance(self.beta, (list, tuple)):
             if len(self.beta) != 1:
                 raise ValueError(
@@ -71,7 +76,6 @@ class MLXOnlineDPOConfig(MLXTrainingConfig):
         self.sync_ref_model = False
         self.log_completions = False
         self.num_completions_to_print = None
-        self.vllm_sampling_params = None
         grpo_sampling(self)
 
     @property
@@ -83,14 +87,33 @@ class OnlineDPOBatchPlan(GRPOBatchPlan):
     """Rows stay in generation order, so a prompt's two completions share a micro-batch; +1 marks the chosen one."""
 
     reward_excluded_columns = ("prompt", "completion_ids")  # TRL hands Online DPO rewards a reference completion
+    vllm_appends_eos = True  # TRL's Online DPO gives every vLLM reply shorter than max_tokens an unscored EOS
 
-    def __init__(self, *args, missing_eos_penalty=None, judged=False, **kwargs):
+    def __init__(self, *args, missing_eos_penalty=None, judged=False, max_length=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.missing_eos_penalty = missing_eos_penalty
         self.judged = judged
+        self.max_length = max_length
 
     def _shuffled(self, visit, rows):
         return np.arange(rows)
+
+    def _scored_sequences(self, sequences, prompt_lengths, media):
+        """TRL's cut: each row keeps its last max_length - (micro-batch's longest completion) prompt tokens; images whole."""
+        if self.max_length is None or media is not None:
+            return sequences, prompt_lengths
+        sequences, prompt_lengths = list(sequences), np.array(prompt_lengths)
+        for start in range(0, len(sequences), self.batch_size):
+            rows = range(start, min(start + self.batch_size, len(sequences)))
+            room = max(self.max_length - max(len(sequences[row]) - prompt_lengths[row] for row in rows), 1)
+            for row in rows:
+                cut = max(int(prompt_lengths[row]) - room, 0)
+                sequences[row], prompt_lengths[row] = sequences[row][cut:], prompt_lengths[row] - cut
+        return sequences, prompt_lengths
+
+    def _scored_prompt_length(self, prompt):
+        length = len(self._prompt_ids[prompt])
+        return length if self.max_length is None else min(length, max(self.max_length - self._max_tokens[prompt], 1))
 
     def _warn_truncation(self, rate):
         pass  # GRPO's only, as in CUDA Unsloth
@@ -219,6 +242,12 @@ class MLXOnlineDPOTrainer(MLXGRPOTrainer):
     def _uses_reference(self, args):
         return True
 
+    def _derived_metrics(self, logs):
+        # TRL's rlhf_reward is the per-row mean of score plus non-score reward, so the sum of their means.
+        if "objective/scores" in logs and "objective/non_score_reward" in logs:
+            return {"objective/rlhf_reward": logs["objective/scores"] + logs["objective/non_score_reward"]}
+        return {}
+
     def _grpo_reward_weights(self, args):
         return None if self.judge is not None else args.reward_weights  # a judge ignores them, as in TRL
 
@@ -234,7 +263,7 @@ class MLXOnlineDPOTrainer(MLXGRPOTrainer):
     def _plan_class(self, args):
         return partial(
             OnlineDPOBatchPlan, missing_eos_penalty=None if self.judge is not None else args.missing_eos_penalty,
-            judged=self.judge is not None,
+            judged=self.judge is not None, max_length=args.max_length,
         )
 
     def _grpo_plan_options(self, args):

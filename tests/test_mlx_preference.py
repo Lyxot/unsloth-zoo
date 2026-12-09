@@ -4899,21 +4899,22 @@ def test_grpo_reward_models_are_scored_as_trl_scores_them(monkeypatch):
     from unsloth_zoo.mlx.grpo import calculate_rewards, grpo_reward_funcs, reward_function_name, reward_prompts_and_completions
 
     class Judge(torch.nn.Module):
-        def __init__(self):
+        def __init__(self, nested=True):
             super().__init__()
             self.embed = torch.nn.Embedding(128, 2, _weight=torch.linspace(-1, 1, 256).reshape(128, 2))
-            self.config = types.SimpleNamespace(_name_or_path="org/judge", pad_token_id=None)
+            text = types.SimpleNamespace(pad_token_id=None)  # a nested text config (Gemma 3's classifiers pool by it)
+            self.config = types.SimpleNamespace(_name_or_path="org/judge", pad_token_id=None, **({"get_text_config": lambda: text} if nested else {}))  # noqa: E501
 
         def forward(self, input_ids, attention_mask):
             assert torch.is_inference_mode_enabled()
             return types.SimpleNamespace(logits=(self.embed(input_ids) * attention_mask[..., None]).sum(1))
 
     class JudgeTokenizer:
-        pad_token_id, eos_token, calls = None, "~", []
+        pad_token_id, eos_token, calls, template_kwargs = None, "~", [], {}
         pad_token = property(lambda self: None, lambda self, token: setattr(self, "pad_token_id", ord(token)))
 
-        def apply_chat_template(self, messages, tools, tokenize):
-            assert tools is None and tokenize is False
+        def apply_chat_template(self, messages, tools, tokenize, **kwargs):
+            assert tools is None and tokenize is False and kwargs == self.template_kwargs
             return "|".join(f"{message['role']}:{message['content']}" for message in messages)
 
         def __call__(self, text, **kwargs):
@@ -4923,13 +4924,16 @@ def test_grpo_reward_models_are_scored_as_trl_scores_them(monkeypatch):
             return {"input_ids": ids, "attention_mask": torch.tensor([[1] * len(row) + [0] * (width - len(row)) for row in text])}
 
     loaded = []
-    monkeypatch.setattr(transformers.AutoModelForSequenceClassification, "from_pretrained", lambda name, **kw: loaded.append((name, kw)) or Judge())
-    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda name: loaded.append(name) or JudgeTokenizer())
-    judge, tokenizer = Judge(), JudgeTokenizer()
+    monkeypatch.setattr(transformers.AutoModelForSequenceClassification, "from_pretrained", lambda name, **kw: loaded.append((name, kw)) or Judge(nested=False))
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda name, **kw: loaded.append((name, kw)) or JudgeTokenizer())
+    placed = []  # eval mode; one loaded by id goes on the accelerator (MPS on a Mac, as TRL's), one passed in stays put
+    monkeypatch.setattr("unsloth_zoo.mlx.grpo._torch_accelerator", lambda: torch.device("cpu"))
+    monkeypatch.setattr(Judge, "to", lambda self, device: placed.append((self, device)) or self, raising=False)
+    judge, tokenizer = Judge().train(), JudgeTokenizer()
     funcs = grpo_reward_funcs([lambda completions, **_: [1.0] * len(completions), judge], [None, tokenizer])
-    assert reward_function_name(funcs[1]) == "judge" and judge.config.pad_token_id == tokenizer.pad_token_id == ord("~")
-    by_id = grpo_reward_funcs("org/judge")[0]
-    assert loaded == [("org/judge", {"num_labels": 1}), "org/judge"] and by_id.model.config.pad_token_id == ord("~")
+    assert reward_function_name(funcs[1]) == "judge" and judge.config.get_text_config().pad_token_id == tokenizer.pad_token_id == ord("~") and not judge.training and placed == []  # noqa: E501
+    by_id = grpo_reward_funcs("org/judge", model_init_kwargs={"revision": "policy-ref", "dtype": "bfloat16"}, trust_remote_code=True)[0]  # noqa: E501
+    assert loaded == [("org/judge", {"num_labels": 1, "dtype": "bfloat16", "trust_remote_code": True}), ("org/judge", {"trust_remote_code": True})] and by_id.model.config.pad_token_id == ord("~") and placed == [(by_id.model, torch.device("cpu"))]  # noqa: E501
 
     chat = [{"role": "user", "content": "2+2?"}, {"role": "assistant", "content": "It is "}]
     for raw, texts in (
@@ -4945,6 +4949,8 @@ def test_grpo_reward_models_are_scored_as_trl_scores_them(monkeypatch):
             expected = judge(**tokenizer(texts)).logits[:, 0]
         assert np.allclose(rewards, np.stack([np.ones(2), expected.numpy()], axis=1)) and expected[0] != expected[1]
     assert set(map(repr, tokenizer.calls[:-1:2])) == {repr(dict(return_tensors="pt", padding=True, padding_side="right", add_special_tokens=False))}
+    funcs[1].chat_template_kwargs = tokenizer.template_kwargs = {"enable_thinking": False}  # rendered with them too
+    funcs[1](prompts=[chat[:1]], completions=[chat[1:]])
 
 
 def test_grpo_rewards_advantages_and_reward_inputs_follow_trl():
@@ -4970,6 +4976,18 @@ def test_grpo_rewards_advantages_and_reward_inputs_follow_trl():
             completion_ids=[[1]] * 4, trainer_state="state",
         )
     assert seen["answer"] == ["4"] * 4 and seen["state"] == "state" and seen["extra"] == {"level": [0, 1, 2, 3]}
+    logged, extra = [], {}
+
+    async def graded(completions, log_metric, log_extra, **_):
+        log_metric("graded/calls", 1.0)
+        log_extra("why", ["ok"] * len(completions))
+        return [2.0] * len(completions)
+    both = calculate_rewards([graded, correct], rows, prompts=prompts, completions=completions, completion_ids=[[1]] * 4, trainer_state=None, log_extra=extra.__setitem__, log_metric=lambda *a: logged.append(a))  # noqa: E501
+    assert both[:, 0].tolist() == [2.0] * 4 and np.array_equal(both[:, 1], rewards[:, 0], equal_nan=True)
+    assert logged == [("graded/calls", 1.0)] and extra == {"why": ["ok"] * 4}
+    def legacy(prompts, completions, completion_ids, trainer_state, answer, level):  # written before the callbacks
+        return [1.0] * len(completions)
+    assert calculate_rewards([legacy], rows, prompts=prompts, completions=completions, completion_ids=[[1]] * 4, trainer_state=None, log_extra=extra.__setitem__, log_metric=print).tolist() == [[1.0]] * 4  # noqa: E501
     advantages, stats = group_advantages(rewards, [1.0, 2.0], 2, "group")
     assert np.allclose(advantages, np.array([0.5, -0.5, 0.5, -0.5]) / (np.sqrt(0.5) + 1e-4), rtol=1e-6)
     assert stats == pytest.approx({"reward": 1.0, "reward_std": 0.7071, "frac_reward_zero_std": 0.0}, rel=1e-3)
@@ -5112,6 +5130,33 @@ def test_grpo_prompts_render_as_trl_and_unsloth_pass_them(monkeypatch):
     assert orders[0] == orders[1] == ((3,), (1,), (2,), (0,))
 
 
+def test_grpo_chat_template_kwargs_reach_prompts_and_reward_models(tmp_path):
+    from unsloth_zoo.mlx.grpo import _RewardModel
+    from unsloth_zoo.mlx.trainer import MLXGRPOTrainer
+
+    tokenizer = CapturingTokenizer()
+    reward_model, own = _RewardModel.__new__(_RewardModel), type("Own", (), {"chat_template_kwargs": {"x": 1}, "__call__": len})()  # noqa: E501
+    args = _grpo_config(tmp_path, chat_template_kwargs='{"enable_thinking": false}')  # a CLI's JSON string
+    trainer = MLXGRPOTrainer(_tiny_model(), tokenizer, [{"prompt": [{"role": "user", "content": "q"}]}] * 4, args=args, reward_funcs=[own, reward_model])  # noqa: E501
+    assert own.chat_template_kwargs == {"x": 1}  # a user's callable keeps its own attribute
+    tokenizer.calls.clear()
+    plan = trainer._create_grpo_plan(trainer.train_dataset, num_batches=2, num_epochs=None)
+    assert args.chat_template_kwargs == reward_model.chat_template_kwargs == plan.chat_template_kwargs == {"enable_thinking": False}  # noqa: E501
+    assert tokenizer.calls and all(kwargs["enable_thinking"] is False for _, kwargs in tokenizer.calls)
+
+
+def test_grpo_evaluates_with_num_generations_eval(tmp_path):
+    import numpy as np
+    from unsloth_zoo.mlx.grpo import group_advantages
+    from unsloth_zoo.mlx.trainer import MLXGRPOTrainer
+
+    rewards = np.array([[1.0], [3.0]], np.float32)  # one completion per prompt: no spread, so TRL's advantages are 0
+    advantages, stats = group_advantages(rewards, [1.0], 1, "group")
+    assert not advantages.any() and stats["frac_reward_zero_std"] == 1.0
+    trainer = MLXGRPOTrainer(_tiny_model(), Tokenizer(), rows := [{"prompt": "q"}] * 4, eval_dataset=rows, args=_grpo_config(tmp_path, per_device_eval_batch_size=1, num_generations_eval=1), reward_funcs=[len])  # noqa: E501
+    assert trainer._create_grpo_eval_plan(rows, 1, types.SimpleNamespace(sampler_head=0, truncated_support=None)).num_generations == 1
+
+
 def test_grpo_prompts_are_tokenized_without_special_tokens_as_trl():
     from unsloth_zoo.mlx.grpo import GRPOSampling, create_grpo_batch_plan
 
@@ -5156,8 +5201,9 @@ def test_grpo_plan_generates_scores_and_replays_each_generation(monkeypatch):
         return [types.SimpleNamespace(token_ids=[1] * r.max_tokens if row % 2 else [1], finish_reason="length" if row % 2 else "stop")  # noqa: E501
                 for row, r in enumerate(requests)]
 
-    def stopped(completions, completion_ids, answer, **kwargs):
+    def stopped(completions, completion_ids, answer, log_metric, **kwargs):
         seen.update(completions=completions, ids=completion_ids, answer=answer)
+        [log_metric("stopped/length", len(ids)) for ids in completion_ids]
         return [float(ids[-1] == 2) for ids in completion_ids]
 
     monkeypatch.setattr(generate_module, "generate_batch", fake_generate_batch)
@@ -5195,6 +5241,7 @@ def test_grpo_plan_generates_scores_and_replays_each_generation(monkeypatch):
     assert metrics["completions/clipped_ratio"] == 0.5 and metrics["completions/mean_terminated_length"] == 2.0
     assert metrics["completions/mean_length"] == 2.5 and metrics["rewards/stopped/std"] == pytest.approx(3 ** -0.5)
     assert metrics["rewards/stopped/mean"] == 0.5 and metrics["num_tokens"] == 16 and plan.pop_metrics() == {}
+    assert metrics["stopped/length"] == 2.5  # a reward function's log_metric, averaged over the generation
     plan.materialize(4)
     assert len(calls) == 2 and calls[1][0][0].prompt_token_ids == (14, 14, 14)
     assert [r.max_tokens for r in calls[1][0]] == [3, 3, 2, 2]
@@ -5768,6 +5815,7 @@ def test_grpo_plan_samples_through_the_vllm_engine_with_the_live_adapter(monkeyp
     from unsloth_zoo.mlx import generate as generate_module
     from unsloth_zoo.mlx import vllm_utils
     from unsloth_zoo.mlx.grpo import GRPOSampling, create_grpo_batch_plan, vllm_rollout_params
+    from unsloth_zoo.mlx.online_dpo import OnlineDPOBatchPlan
 
     class SamplingParams:
         def __init__(self, **kwargs):
@@ -5813,6 +5861,12 @@ def test_grpo_plan_samples_through_the_vllm_engine_with_the_live_adapter(monkeyp
     assert all(param.kwargs.items() >= params.items() for param in model.vllm_engine.params)
     assert seen["ids"] == [[1, 2], [1, 1, 1], [1, 1], [1, 77]] and "logprobs" not in model.vllm_engine.params[0].kwargs
     assert plan.pop_metrics()["completions/clipped_ratio"] == 0.75
+    for prompts, clipped, ids in ((["a", "a"], 0.25, [[1, 1, 2], [1, 77, 2]]), (["a", "aaaa"], 0.75, [[1, 1], [1, 77]])):  # TRL's Online DPO: a reply vLLM stopped before its cap ends  # noqa: E501
+        online = create_grpo_batch_plan([{"prompt": prompt} for prompt in prompts], DecodingTokenizer(), num_generations=2, batch_size=2, steps_per_generation=2, num_iterations=1, grad_accum=2, sampling=GRPOSampling(max_tokens=3), max_seq_length=6, shuffle=False, num_batches=2, plan_class=OnlineDPOBatchPlan)  # noqa: E501
+        online.bind(model, [reward], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0), vllm_params=params)
+        online.materialize(0)
+        assert seen["ids"] == [[1, 2], [1, 1, 1], *ids] and online.pop_metrics()["completions/clipped_ratio"] == clipped  # noqa: E501
+        assert [list(sequence[-2:]) for sequence in online._current.sequences[2:]] == [[1, 1], [1, 77]]  # its EOS unscored
     # With its log-probs: the untruncated rows only under a filter; a stop string below the limits ends a row (as CUDA), and nothing after an EOS counts.
     # A row vLLM ends below the limit without a stop (its own context, or a failed request) counts as truncated.
     finishes[1:], rows = [("error", None, [1, 1]), ("stop", "\n", [1]), ("length", None, [2, 9])], []
@@ -5835,7 +5889,7 @@ def test_grpo_plan_samples_through_the_vllm_engine_with_the_live_adapter(monkeyp
         first = 9 - int(scored[start - 1])  # 10 + sum(ids), the row's own
         assert ids[start - 1:end - 1] == [[first + step, first + step + 1] for step in range(end - start)]
         assert logps[start - 1:end - 1] == [[9.5 - first - step, 8.5 - first - step] for step in range(end - start)]
-    assert model.vllm_engine.llm_engine.model_config.max_logprobs == 2 and [2] in seen["ids"]
+    assert model.vllm_engine.llm_engine.model_config.max_logprobs == 2 and seen["ids"] == [[1, 2], [1, 1], [1], [2]]
 
 
 @pytest.mark.parametrize("engine, adapted, use_vllm, outcome", [
@@ -5878,28 +5932,33 @@ def test_grpo_samples_through_a_vllm_engine_only_with_lora(tmp_path, monkeypatch
     assert (params is not None) is outcome and (not params or params["stop_token_ids"] == [2])
 
 
-def test_grpo_trains_and_evaluates_through_the_vllm_engine(tmp_path, monkeypatch):
-    from unsloth_zoo.mlx import grpo as grpo_module, vllm_utils
-    from unsloth_zoo.mlx.trainer import MLXGRPOTrainer
+@pytest.mark.parametrize("stem", ["GRPO", "RLOO", "OnlineDPO"])
+def test_grpo_trains_and_evaluates_through_the_vllm_engine(tmp_path, monkeypatch, stem):
+    from unsloth_zoo.mlx import grpo as grpo_module, trainer as mlx_trainer, vllm_utils
 
     plans = []
 
     def fake_vllm(self, visit, prompts, encoded):
-        plans.append(id(self))
+        plans.append((id(self), self._vllm_placeholders, self.sampling.top_p))
         return [grpo_module._VLLMRollout(types.SimpleNamespace(token_ids=[1, 2], logprobs=types.SimpleNamespace(
             token_ids=[1, 2], logprobs=[-1.0, -2.0])), head=0) for _ in prompts]
     monkeypatch.setattr(grpo_module.GRPOBatchPlan, "_generate_vllm", fake_vllm)
     monkeypatch.setattr(vllm_utils, "plain_lora", lambda model: True)  # the stand-in LoRA module is not mlx-lm's LoRALinear
+    monkeypatch.setattr(vllm_utils, "image_placeholders", lambda model: (9,))
     model, calls = _tiny_model(lora=True), []
     model.vllm_engine, model._unsloth_vllm_shared = object(), True
-    trainer = MLXGRPOTrainer(model, DecodingTokenizer(), _grpo_rows(), eval_dataset=_grpo_rows(2),
-                             reward_funcs=lambda completions, **_: [0.0] * len(completions),
-                             args=_grpo_config(tmp_path, max_steps=2, eval_steps=2, per_device_eval_batch_size=4))
+    common = {key: value for key, value in _generation_common(tmp_path, max_steps=2).items() if not key.startswith(("generat", "num_generation_"))}  # noqa: E501
+    SamplingParams = type("SamplingParams", (), {"__init__": lambda self, top_p=1.0: setattr(self, "_set_kwargs", {"top_p": top_p})})  # noqa: E501
+    args = {"GRPO": lambda: _grpo_config(tmp_path, vllm_sampling_params=SamplingParams(top_p=0.5), max_steps=2, eval_steps=2, per_device_eval_batch_size=4),
+            "RLOO": lambda: mlx_trainer.MLXRLOOConfig(**common, num_generations=2, max_completion_length=4, per_device_eval_batch_size=4, vllm_sampling_params=SamplingParams(top_p=0.5)),  # noqa: E501
+            "OnlineDPO": lambda: mlx_trainer.MLXOnlineDPOConfig(**common, max_new_tokens=4, per_device_eval_batch_size=4, vllm_sampling_params=SamplingParams(top_p=0.5))}[stem]()  # noqa: E501
+    trainer = getattr(mlx_trainer, f"MLX{stem}Trainer")(model, DecodingTokenizer(), _grpo_rows(), eval_dataset=_grpo_rows(2),
+                                                        **{"reward_model" if stem == "OnlineDPO" else "reward_funcs": lambda completions, **_: [0.0] * len(completions)}, args=args)  # noqa: E501
     _run_generation_trainer(trainer, monkeypatch, calls)
     # Training and evaluation both sample through vLLM; nothing reaches MLX generation.
-    assert calls == [] and len(set(plans)) == 2
+    assert calls == [] and len(set(plans)) == 2 and {plan[1:] for plan in plans} == {((9,), 0.5)}  # each plan lets image prompts in and merges vllm_sampling_params  # noqa: E501
     logged = {name for entry in trainer.state.log_history for name in entry}  # the rollouts correct the loss by default
-    assert {"sampling/importance_sampling_ratio/mean", "eval_sampling/importance_sampling_ratio/mean"} <= logged
+    assert ({"sampling/importance_sampling_ratio/mean", "eval_sampling/importance_sampling_ratio/mean"} <= logged) is (stem == "GRPO") is bool(getattr(trainer.args, "vllm_importance_sampling_correction", None))  # GRPO's alone  # noqa: E501
 
 
 def _grpo_config(tmp_path, **overrides):
@@ -6105,7 +6164,7 @@ def test_rloo_advantages_loss_and_gradient_match_trl(normalize, clip, beta):
     import torch
     import mlx.core as mx
     from unsloth_zoo.mlx.grpo import GRPOBatchPlan, GRPOObjective
-    from unsloth_zoo.mlx.rloo import rloo_advantages, rloo_terms
+    from unsloth_zoo.mlx.rloo import rloo_advantages, rloo_stats, rloo_terms
 
     g = torch.Generator().manual_seed(0)
     per_func, kl, weights = torch.randn(9, 2, generator=g) * 2, torch.randn(9, generator=g) * 3, torch.tensor([1.0, 0.5])
@@ -6149,8 +6208,15 @@ def test_rloo_advantages_loss_and_gradient_match_trl(normalize, clip, beta):
     mean = lambda values: rloo_terms(objective, values, A, M, old=O)[0].mean()  # noqa: E731
     assert mean(as_mx(new)).item() == pytest.approx(loss.item(), rel=1e-5) and math.isfinite(loss.item())
     assert np.allclose(np.array(mx.grad(mean)(as_mx(new))), leaf.grad.numpy(), rtol=1e-4, atol=1e-6)
-    ratio = np.array(rloo_terms(objective, as_mx(new), A, M, old=O)[1])[1:, 0]  # uncapped, for the clip metrics
+    ratio = np.array(rloo_terms(objective, as_mx(new), A, M, old=O)[1])[1:]  # uncapped, for the clip metrics
     assert np.allclose(ratio, log_ratio[1:].exp().detach().numpy(), rtol=1e-4) and ratio[0] > 1.28
+    # TRL's metrics: clipping per sequence, low_min / high_max over the micro-batch's sequences; entropy per token.
+    full = torch.exp(log_ratio.detach())
+    low, high = ((full < 0.8) & (advantages < 0)).float(), ((full > 1.28) & (advantages > 0)).float()
+    entropies = torch.rand(9, 5, generator=g)
+    want_stats = [mask.sum(1).mean(), low.mean(), low.min(), high.mean(), high.max(), torch.maximum(low, high).mean(), (entropies * mask).sum() / mask.sum(), 1.0]  # noqa: E501
+    got = rloo_stats(objective, rloo_terms(objective, as_mx(new), A, M, old=O)[1], A, M, as_mx(entropies))
+    assert np.allclose(np.array(got), [float(v) for v in want_stats], rtol=1e-5) and float(high.max()) == 1.0
     # Old log-probs a first pass has not kept yet are the step's own: a ratio of exactly 1.
     unknown, known = (rloo_terms(objective, as_mx(new), A, M, old=(O, mx.array(flag)))[1] for flag in (False, True))
     assert np.allclose(np.array(unknown), 1.0) and np.allclose(np.array(known), np.array(rloo_terms(objective, as_mx(new), A, M, old=O)[1]))  # noqa: E501
@@ -6192,6 +6258,8 @@ def test_the_rloo_trainer_trains_with_its_own_loss_and_plan(tmp_path, monkeypatc
 
     [monkeypatch.setenv(f"UNSLOTH_GRPO_{name}", value) for name, value in (("KL_CAP", "x"), ("ROLLOUT_LOGPROBS_AS_OLD", "1"), ("LOSS_AGGREGATION", "prompt"), ("PREFIX_GROUPER", "1"))]  # GRPO's loss settings never reach this trainer  # noqa: E501
     common = {key: value for key, value in _generation_common(tmp_path, max_steps=2, num_generations=2, max_completion_length=4).items() if not key.startswith(("generat", "num_generation_", "eval_steps"))}  # noqa: E501
+    with pytest.raises(ValueError, match=r"RLOO does not support entropy_coef=0.1, scale_rewards='batch'\.$"):  # k3 of no KL
+        MLXRLOOConfig(**common, scale_rewards="batch", entropy_coef=0.1, delta=None, loss_aggregation="token", unsloth_sampler_kl_estimator="k3")  # noqa: E501
     scores = itertools.count()  # distinct rewards, so no micro-batch is skipped for zero advantages
     trainer = MLXRLOOTrainer(_tiny_model(lora=True), DecodingTokenizer(), _grpo_rows(), eval_dataset=_grpo_rows()[:2], reward_funcs=lambda completions, **_: [float(next(scores)) for _ in completions], args=MLXRLOOConfig(**common, beta=beta, per_device_eval_batch_size=2, eval_steps=2))  # noqa: E501
     assert dataclasses.replace(trainer.args, steps_per_generation=None).beta == beta  # nor its refusals the resolved values
@@ -6211,6 +6279,8 @@ def test_the_rloo_trainer_trains_with_its_own_loss_and_plan(tmp_path, monkeypatc
     assert any("eval_loss" in entry for entry in trainer.state.log_history)
     assert trainer._preference_reference_provenance["objective"] == "rloo"  # a GRPO run refuses to resume it
     assert any("kl" in entry for entry in trainer.state.log_history) == (beta != 0)
+    logged = next(entry for entry in trainer.state.log_history if "clip_ratio/high_max" in entry)
+    assert "entropy" in logged and "clip_ratio/low_min" in logged  # TRL's RLOO metrics, on the logits path
 
 
 @pytest.mark.parametrize("loss_type", ["sigmoid", "ipo"])
@@ -6232,6 +6302,15 @@ def test_online_dpo_pairs_rewards_and_loss_match_trl(loss_type):
     assert stats["val/contain_eos_token"] == pytest.approx(5 / 6)
     match = lambda completions, completion, **_: [float(c == r) for c, r in zip(completions, completion)]  # noqa: E731
     assert calculate_rewards([match], [{"prompt": "p", "completion": "a"}] * 2, prompts=["p"] * 2, completions=["a", "b"], completion_ids=[[1], [2]], trainer_state=None, excluded=OnlineDPOBatchPlan.reward_excluded_columns)[:, 0].tolist() == [1, 0]  # noqa: E501
+    # TRL's scoring forward cuts left-padded prompts from the left so each micro-batch fits max_length.
+    plan.batch_size, plan.max_length = 2, 4  # TRL cuts prompt width + completion width - max_length: 2, then 0
+    sequences = [(1, 2, 3, 4, 8), (1, 2, 3, 4, 9, 9), (5, 6, 7), (5, 6, 7, 7)]  # prompt lengths 4, 4, 2, 2
+    cut, lengths = plan._scored_sequences(sequences, np.array([4, 4, 2, 2]), None)
+    assert cut == [(3, 4, 8), (3, 4, 9, 9), (5, 6, 7), (5, 6, 7, 7)] and lengths.tolist() == [2, 2, 2, 2]
+    assert plan._scored_sequences(sequences, np.array([4, 4, 2, 2]), [("text", ())] * 4)[0] == sequences  # images stay whole
+    plan._prompt_ids, plan._max_tokens, plan.max_length = [[1] * 31, [1] * 20], [4, 4], 12
+    plan.configure_cce_compaction()  # CCE capacity counts completion positions after prompts cut to 12 - 4 tokens
+    assert plan._cce_bounds == (8, 4)
     g = torch.Generator().manual_seed(0)
     new, ref = torch.randn(6, 5, generator=g) - 2, torch.randn(6, 5, generator=g) - 2
     lengths = np.array([[2, 6], [3, 5], [1, 4], [2, 6], [4, 6], [2, 3]], np.int32)
@@ -6273,14 +6352,13 @@ def test_the_online_dpo_trainer_samples_each_prompt_twice_into_one_micro_batch(t
     judge = type("Judge", (), {"judge": lambda self, prompts, pairs: [0] * len(pairs)})()
     with pytest.warns(UserWarning, match="using the judge"):
         judged = MLXOnlineDPOTrainer(_tiny_model(), DecodingTokenizer(), _grpo_rows(), judge=judge, reward_funcs=len, args=MLXOnlineDPOConfig(**common, max_new_tokens=4, missing_eos_penalty=1.0, reward_weights=[-1.0, 2.0]))  # noqa: E501
-    assert [f.__name__ for f in judged.reward_funcs] == ["Judge"] and judged._plan_class(judged.args).keywords["missing_eos_penalty"] is None and judged._plan_class(judged.args).keywords["judged"] and judged._grpo_reward_weights(judged.args) is None  # noqa: E501
+    assert [f.__name__ for f in judged.reward_funcs] == ["Judge"] and judged._plan_class(judged.args).keywords["missing_eos_penalty"] is None and judged._plan_class(judged.args).keywords["judged"] and judged._plan_class(judged.args).keywords["max_length"] == judged.args.max_length and judged._grpo_reward_weights(judged.args) is None  # noqa: E501
     with monkeypatch.context() as patched:  # the base trainer's positional args slot still finds reward_model_path
-        patched.setattr("unsloth_zoo.mlx.trainer.grpo_reward_funcs", lambda funcs, classes: [funcs])
-        args = MLXOnlineDPOConfig(**common, max_new_tokens=4, reward_model_path="org/reward")
+        loads = []  # and loads it with model_init_kwargs (a CLI's JSON) and trust_remote_code, as TRL does
+        patched.setattr("unsloth_zoo.mlx.trainer.grpo_reward_funcs", lambda funcs, classes, **kw: loads.append(kw) or [funcs])  # noqa: E501
+        args = MLXOnlineDPOConfig(**common, max_new_tokens=4, reward_model_path="org/reward", model_init_kwargs='{"dtype": "float32"}', trust_remote_code=True)  # noqa: E501
         assert MLXOnlineDPOTrainer(_tiny_model(), DecodingTokenizer(), _grpo_rows(), *[None] * 5, args).reward_funcs == ["org/reward"]  # noqa: E501
-    edited = MLXOnlineDPOConfig(**common)
-    edited.max_new_tokens = 4  # read live: the default 64 leaves no room in max_seq_length=64
-    assert MLXOnlineDPOTrainer(_tiny_model(), DecodingTokenizer(), _grpo_rows(), reward_model=len, args=edited).reward_funcs[0] is len  # noqa: E501
+        assert loads == [{"model_init_kwargs": {"dtype": "float32"}, "trust_remote_code": True}]
 
     def materialize(self, index, f=OnlineDPOBatchPlan.materialize, **kwargs):
         assert self.score_temperature == 1.0  # TRL scores raw logits
@@ -6296,3 +6374,7 @@ def test_the_online_dpo_trainer_samples_each_prompt_twice_into_one_micro_batch(t
     assert all(batch[0].shape[0] == 4 and np.array_equal(np.array(batch[0])[0::2], np.array(batch[0])[1::2]) and not np.array_equal(np.array(batch[0])[0], np.array(batch[0])[2]) and (np.array(batch[3]).reshape(-1, 2).sum(1) == 0).all() for batch in batches[:4])  # noqa: E501
     logged = {key for entry in trainer.state.log_history for key in entry}
     assert {"rewards/margins", "objective/kl", "objective/scores", "beta", "eval_loss"} <= logged and "kl" not in logged
+    for prefix in ("", "eval_"):  # TRL's rlhf_reward: score plus non-score reward
+        entry = next(entry for entry in trainer.state.log_history if f"{prefix}objective/scores" in entry)
+        assert entry[f"{prefix}objective/rlhf_reward"] == pytest.approx(entry[f"{prefix}objective/scores"] + entry[f"{prefix}objective/non_score_reward"])  # noqa: E501
+    assert trainer._derived_metrics({"objective/scores": 2.0, "objective/non_score_reward": -0.5}) == {"objective/rlhf_reward": 1.5}  # noqa: E501

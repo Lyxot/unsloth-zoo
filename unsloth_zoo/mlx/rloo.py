@@ -8,8 +8,8 @@ import mlx.core as mx
 import numpy as np
 
 from .grpo import (
-    GRPO_LOSS_METRICS, GRPOBatchPlan, GRPOObjective, create_grpo_eval_plan, grpo_layout_options,
-    grpo_logps, grpo_metric_values, grpo_stats,
+    GRPO_LOSS_OPTIONS, GRPOBatchPlan, GRPOObjective, create_grpo_eval_plan, grpo_layout_options, grpo_logps,
+    refuse_grpo_options,
 )
 from .preference import _make_preference_cce_scorer, _preference_ids, _response_mask, _supervised_tokens
 from .trainer import MLXGRPOConfig, MLXGRPOTrainer
@@ -21,8 +21,8 @@ _LOG_RATIO_CAP = 44.361419677734375
 @dataclass(init=False)
 class MLXRLOOConfig(MLXGRPOConfig):
     """TRL's RLOOConfig: GRPO's rollout fields with RLOO's defaults; beta penalizes each reward by its summed
-    first-order KL. The loss ignores scale_rewards, delta and importance_sampling_level, and reads loss_type only
-    through the epsilon_high it resolves (dapo raises it, as for GRPO)."""
+    first-order KL. loss_type is read only through the epsilon_high it resolves (dapo raises it, as for GRPO); GRPO's
+    other loss options are refused, as TRL's RLOOConfig refuses them."""
 
     trains_grpo_loss = False
     num_generations: int = field(default=2, kw_only=True)
@@ -33,6 +33,7 @@ class MLXRLOOConfig(MLXGRPOConfig):
     reward_clip_range: tuple[float, float] | None = field(default=None, kw_only=True)
 
     def __init__(self, *args, **kwargs):
+        refuse_grpo_options("RLOO", kwargs, GRPO_LOSS_OPTIONS)
         super().__init__(*args, **kwargs)
         GRPOObjective(loss_type=self.loss_type)  # checks the name
 
@@ -54,7 +55,7 @@ def rloo_advantages(rewards_per_func, reward_weights, num_generations, *, kl=Non
         advantages = (groups - baselines).reshape(-1)
         if normalize:
             advantages = (advantages - np.nanmean(advantages)) / (np.nanstd(advantages, ddof=1) + 1e-4)
-        group_std = np.nanstd(groups, axis=1, ddof=1)
+        group_std = np.nanstd(groups, axis=1, ddof=1) if num_generations > 1 else np.zeros(len(groups))
         stats = {
             "reward": float(np.nanmean(raw)),
             "reward_std": float(np.nanstd(raw, ddof=1)),
@@ -132,34 +133,50 @@ def rloo_terms(objective, new, advantages, mask, old=None):
     coef_1 = mx.exp(mx.minimum(log_ratio, cap))
     coef_2 = mx.clip(coef_1, 1 - objective.epsilon, 1 + objective.epsilon_high)
     per_sequence = -mx.minimum(coef_1 * advantages, coef_2 * advantages)
-    return per_sequence, mx.exp(mx.stop_gradient(log_ratio))[:, None]
+    return per_sequence, mx.exp(mx.stop_gradient(log_ratio))
 
 
-def rloo_metric_values(summed):
-    values = grpo_metric_values(summed)
-    values.pop("kl")  # the plan logs it from generation, as TRL does
-    return values
+RLOO_CLIP_METRICS = (
+    "clip_ratio/low_mean", "clip_ratio/low_min", "clip_ratio/high_mean", "clip_ratio/high_max",
+    "clip_ratio/region_mean",
+)
+
+
+def rloo_stats(objective, coef_1, advantages, mask, entropies=None):
+    """TRL's RLOO micro-batch metrics: clipping per sequence (min / max over sequences), entropy per token."""
+    low = ((coef_1 < 1 - objective.epsilon) & (advantages < 0)).astype(mx.float32)
+    high = ((coef_1 > 1 + objective.epsilon_high) & (advantages > 0)).astype(mx.float32)
+    values = [mask.sum(-1).mean(), low.mean(), low.min(), high.mean(), high.max(), mx.maximum(low, high).mean()]
+    if entropies is not None:
+        values.append((entropies * mask).sum() / mx.maximum(mask.sum(), mx.array(1.0)))
+    return mx.stop_gradient(mx.stack([*values, mx.array(1.0)]).astype(mx.float32))
 
 
 def make_rloo_loss_fn(objective, *, scorer=None, report_logps=False, differentiated=True):
-    """RLOO loss over a GRPO micro-batch: the mean per-sequence loss, so the trainer's micro-step average is TRL's."""
-    logps = grpo_logps(objective.temperature, scorer, differentiated=differentiated)
+    """RLOO's mean per-sequence loss over a GRPO micro-batch; entropy is logged on the logits path only (not CCE)."""
+    entropy = False if scorer is None else None
+    logps = grpo_logps(objective.temperature, scorer, differentiated=differentiated, entropy=entropy)
+    names = ("completion_length", *RLOO_CLIP_METRICS, *(("entropy",) if entropy is not None else ()))
 
     def loss_fn(
         model, batch, lengths, normalizers, advantages, kept, old=None, ref=None, cce_indices=None, weights=None,
         prefix=None,
     ):
-        new = logps(model, batch, lengths, cce_indices, prefix)
+        new, entropies = logps(model, batch, lengths, cce_indices, prefix), None
+        if entropy is not None:
+            new, entropies = new
         mask = _response_mask(_preference_ids(batch)[:, 1:], lengths) * kept[:, None].astype(mx.float32)
         per_sequence, coef_1 = rloo_terms(objective, new, advantages, mask, old=old)
-        stats = grpo_stats(objective, mx.zeros((new.shape[0], 1), mx.float32), coef_1, advantages, mask)
+        stats = rloo_stats(objective, coef_1, advantages, mask, entropies)
         stats = (stats, mx.stop_gradient(new)) if report_logps else stats
         return per_sequence.mean(), mx.array(1, dtype=mx.int32), stats
 
     loss_fn._unsloth_supervised_tokens = _supervised_tokens
-    loss_fn._unsloth_preference_metrics = GRPO_LOSS_METRICS
-    loss_fn._unsloth_preference_stats_width = len(GRPO_LOSS_METRICS) + 1
-    loss_fn._unsloth_preference_report = rloo_metric_values
+    loss_fn._unsloth_preference_metrics = names
+    loss_fn._unsloth_preference_stats_width = len(names) + 1
+    loss_fn._unsloth_preference_report = lambda summed: {
+        name: summed[index] / summed[len(names)] for index, name in enumerate(names)
+    }
     loss_fn._unsloth_cce_compaction = bool(getattr(scorer, "compaction", False))
     loss_fn._unsloth_grpo_scorer = scorer
     if scorer is not None:
@@ -194,6 +211,8 @@ class MLXRLOOTrainer(MLXGRPOTrainer):
         objective = self._objective(args)
         scorer = _make_preference_cce_scorer(model, temperature=objective.temperature) if args.use_cce else None
         loss_fn = make_rloo_loss_fn(objective, scorer=scorer, report_logps=plan.needs_step_logps)
+        if scorer is None:  # entropy is logged over every completion, so no zero-advantage micro-step skips its forward
+            plan.forward_zero_advantage = True
         return (
             loss_fn, make_rloo_eval_fn(objective, scorer=scorer),
             f"RLOO loss (beta={args.beta}, num_generations={args.num_generations})",
@@ -221,8 +240,10 @@ class MLXRLOOTrainer(MLXGRPOTrainer):
     def _create_grpo_eval_plan(self, dataset, batch_size, train_plan):
         args = self.args
         return create_grpo_eval_plan(
-            dataset, self.tokenizer, num_generations=args.num_generations, batch_size=batch_size,
+            dataset, self.tokenizer, num_generations=args.num_generations_eval or args.num_generations,
+            batch_size=batch_size,
             **self._grpo_sampling_options(args), score_temperature=args.temperature, max_seq_length=args.max_seq_length,
             mask_truncated_completions=args.mask_truncated_completions, max_prompt_length=args.max_prompt_length,
+            chat_template_kwargs=args.chat_template_kwargs,
             seed=args.seed, plan_class=self._rloo_plan_class(args), **self._grpo_vision_options(),
         )
