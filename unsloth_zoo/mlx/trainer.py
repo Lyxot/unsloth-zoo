@@ -10358,7 +10358,7 @@ class MLXGRPOTrainer(MLXTrainer):
         """Rollout SamplingParams kwargs when this GRPO run samples through the model's vLLM engine, else None."""
         if not getattr(self, "_grpo_vllm", False):
             return None
-        return vllm_rollout_params(plan.sampling, plan.eos_id, self.args.vllm_sampling_params, captures=plan.captures)
+        return vllm_rollout_params(plan.sampling, plan.eos_ids, self.args.vllm_sampling_params, captures=plan.captures)
 
     def _syncs_reference(self, args):
         adapted = next(iter_mlx_lora_modules(self.model), None) is not None
@@ -10367,6 +10367,9 @@ class MLXGRPOTrainer(MLXTrainer):
     def _grpo_vision_options(self):
         options = self._preference_vision_options()
         options.pop("image_size", None)  # TRL's GRPO hands the processor its images as given
+        config = getattr(self.model, "_config", None)
+        loaded = getattr(getattr(self.model, "config", None), "eos_token_id", None)
+        options["model_config"] = config if loaded is None else {**(config or {}), "eos_token_id": loaded}
         return options
 
     def _grpo_reads_sampler(self, args, centering=0):

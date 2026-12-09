@@ -368,6 +368,7 @@ class GenerationResult:
     logprob_array: Any = None
     # (ids, log-probs), [len(logprob_array), k], in no order; id -1 / -inf where the vocabulary is narrower than k.
     logprob_head: Any = None
+    stop_token: int | None = None  # the stop id that ended a "stop" reply; token_ids leaves it out
 
 
 def _validate_positive_int(value: Any, name: str):
@@ -1922,6 +1923,7 @@ class _PendingResult:
     accepted_draft_tokens: int = 0
     sampled: list[int] = field(default_factory=list)
     logprob_values: list = field(default_factory=list)
+    stop_token: int | None = None
 
     def release(self) -> str:
         delta = self.text[self.released :]
@@ -1978,6 +1980,7 @@ class _PendingResult:
         # On "length" the caller already added the last token as text.
         if reason == "stop" and token is not None:
             self.sampled.append(token)
+            self.stop_token = int(token)
         self.detokenizer.finalize()
         self.text += self.detokenizer.last_segment
         match = self.scanner.feed(self.text)
@@ -1995,6 +1998,7 @@ class _PendingResult:
             logprobs=list(self.logprobs),
             finish_reason=self.finish_reason,
             stop_match=self.stop_match,
+            stop_token=self.stop_token if self.finish_reason == "stop" else None,
             prompt_token_count=self.prompt_token_count,
             cached_token_count=self.cached_token_count,
             draft_tokens=self.draft_tokens,

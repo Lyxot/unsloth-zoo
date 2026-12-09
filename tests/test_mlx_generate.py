@@ -378,7 +378,7 @@ def test_adapter_removes_stop_matches_and_closes_on_failure():
     assert Generator.instances[-1].closed is True
     Generator.eos = True
     eos = _results(adapter.stream([GenerationRequest(prompt_token_ids=[9])]))[0]
-    assert eos.token_ids == [1] and eos.finish_reason == "stop"
+    assert eos.token_ids == [1] and eos.finish_reason == "stop" and eos.stop_token == 3 and result.stop_token is None
     tokenizer.eos_token_ids = (2, 3)
     for chosen, stops in ((None, [[2], [3]]), ([5, 6, 5], [[5], [6]])):
         adapter.defaults = GenerationDefaults(stop_token_ids=chosen)
