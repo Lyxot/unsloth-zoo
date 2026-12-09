@@ -19,6 +19,7 @@ training continues, into a hidden sibling folder renamed to checkpoint-N once co
 
 import json
 import os
+import re
 import secrets
 import shutil
 import threading
@@ -30,6 +31,7 @@ import mlx.core as mx
 __all__ = [
     "async_checkpoint_enabled",
     "pending_checkpoint",
+    "remove_stale_staging",
     "start_async_checkpoint",
     "wait_for_async_checkpoint",
     "ASYNC_CHECKPOINT_STATS",
@@ -118,6 +120,13 @@ class _Pending:
 def pending_checkpoint(trainer):
     pending = trainer.__dict__.get(_PENDING)
     return None if pending is None else pending.folder
+
+
+def remove_stale_staging(output_dir):
+    """Removes the staging folders a run that crashed mid-write left behind; called before a run's first save."""
+    for child in Path(output_dir).glob(".checkpoint-*-*"):
+        if re.fullmatch(r"\.checkpoint-\d+-[0-9a-f]{8}", child.name) and child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child, ignore_errors = True)
 
 
 def wait_for_async_checkpoint(trainer):

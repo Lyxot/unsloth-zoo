@@ -510,7 +510,7 @@ def _mlx_declared_iterable_length(dataset):
 
 
 from unsloth_zoo.datasets_video_reader import patch_datasets_missing_video_reader
-from .async_checkpoint import pending_checkpoint, start_async_checkpoint, wait_for_async_checkpoint
+from .async_checkpoint import pending_checkpoint, remove_stale_staging, start_async_checkpoint, wait_for_async_checkpoint
 from .utils import (
     compile_step,
     live_state,
@@ -1367,13 +1367,29 @@ def _resolve_sft_loss_type(args, *, fused):
     return loss_type
 
 
+_RESUME_FILES = ("adapters.safetensors", "optimizer_state.safetensors", "trainer_state.json")
+
+
+def _latest_resumable_checkpoint(output_dir):
+    """resume_from_checkpoint=True: HF's get_last_checkpoint, over the checkpoints that hold the resume state."""
+    from pathlib import Path
+
+    found = [
+        child for child in Path(output_dir).glob("checkpoint-*")
+        if child.name.removeprefix("checkpoint-").isdigit()
+        and all((child / name).is_file() for name in _RESUME_FILES)
+    ]
+    if not found:
+        raise ValueError(f"No valid checkpoint found in output directory ({output_dir})")
+    return str(max(found, key=lambda child: int(child.name.removeprefix("checkpoint-"))))
+
+
 def _require_complete_resume_checkpoint(resume_from):
     """Reject an incomplete resume dir, such as a saved adapter dir, which has only adapters.safetensors."""
     if not resume_from:
         return
     _missing_resume = [
-        _f for _f in ("adapters.safetensors",
-                      "optimizer_state.safetensors", "trainer_state.json")
+        _f for _f in _RESUME_FILES
         if not os.path.isfile(os.path.join(resume_from, _f))
     ]
     if _missing_resume:
@@ -1388,8 +1404,26 @@ def _require_complete_resume_checkpoint(resume_from):
         )
 
 
-def _prune_stale_checkpoints(output_dir, save_total_limit, keep_step=None):
-    """Keep the newest save_total_limit dirs, never pruning keep_step."""
+def _write_best_weights_id(output_dir, step, metric):
+    os.makedirs(f"{output_dir}/best", exist_ok=True)
+    with open(f"{output_dir}/best/best_metric.json", "w") as f:
+        json.dump([step, float(metric)], f)
+
+
+def _best_weights_id(output_dir):
+    """The [step, metric] output_dir/best was saved for, or None for one an older version wrote."""
+    try:
+        with open(f"{output_dir}/best/best_metric.json") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+    except ValueError:  # cut short: whatever weights are there are not known to be the best
+        return []
+
+
+def _prune_stale_checkpoints(output_dir, save_total_limit, best_checkpoint=None, keep_newest=True):
+    """HF's rotate_checkpoints: delete the oldest checkpoints beyond save_total_limit, never the newest (by mtime, or
+    by step when the mtimes are within a second) nor best_checkpoint; -1, 0 or None: no limit."""
     if not save_total_limit or save_total_limit < 1:
         return
     import shutil
@@ -1404,24 +1438,29 @@ def _prune_stale_checkpoints(output_dir, save_total_limit, keep_step=None):
             step = int(child.name.removeprefix("checkpoint-"))
         except ValueError:
             continue
-        checkpoints.append((step, child))
+        checkpoints.append((child.stat().st_mtime, step, child))
     if len(checkpoints) <= save_total_limit:
         return
     checkpoints.sort()
-    # The protected entry goes last before slicing, or save_total_limit + 1 dirs survive.
-    protected = None if keep_step is None else int(keep_step)
-    limit = save_total_limit
-    if limit == 1 and protected is not None and protected != checkpoints[-1][0]:
-        # HF raises the limit to 2 here so the best and the latest both survive.
-        limit = 2
-    ordered = [child for step, child in checkpoints if step != protected]
-    ordered += [child for step, child in checkpoints if step == protected]
-    for stale in ordered[:max(0, len(ordered) - limit)]:
+    if checkpoints[-1][0] - checkpoints[0][0] < 1.0:
+        checkpoints.sort(key=lambda entry: entry[1])
+    ordered = [child for _mtime, _step, child in checkpoints]
+    protected = {ordered[-1].resolve()} if keep_newest else set()
+    if best_checkpoint is not None:
+        # Resolved: a resumed run may name the same folder relative or absolute.
+        protected.add(Path(best_checkpoint).resolve())
+    remaining = len(ordered)
+    for stale in ordered:
+        if remaining <= save_total_limit:
+            break
+        if stale.resolve() in protected:
+            continue
         try:
             shutil.rmtree(stale)
         except Exception as exc:
             print(f"  Unsloth: failed to prune old checkpoint {stale}: {exc}")
             continue
+        remaining -= 1
         print(f"  Unsloth: pruned old checkpoint {stale} "
               f"(save_total_limit={save_total_limit})")
 
@@ -3018,6 +3057,7 @@ class MLXTrainer:
         # stop_requested is cleared at train() entry, not in _reset_run_state, so a cancel during setup survives.
         self._run_generation = 0
         self.stop_requested = False
+        self.save_on_stop = False  # set next to stop_requested to end the stopped run on a checkpoint
         self._reset_run_state()
         self._shared_prompt_notices = set()
         self._batches = None
@@ -3098,6 +3138,8 @@ class MLXTrainer:
         self._resume_log_history = []
         self._resume_callback_best_metric = None
         self._resume_callback_best_step = None
+        self._best_checkpoint_dir = None
+        self._resumed_best_weights = None
         self._distributed_world = None
         self._distributed_initialized = False
         self._distributed_rank = 0
@@ -3870,6 +3912,15 @@ class MLXTrainer:
         )
         if self._best_step is not None:
             self.state.best_model_checkpoint = f"{args.output_dir}/best"
+        # HF restores it with TrainerState, also from another output_dir, unless this one's best/ holds the weights;
+        # rotation keeps that folder while the best step has none.
+        _restored_best = getattr(self, "_best_checkpoint_dir", None) or ""
+        self._best_checkpoint_dir = None
+        _restored_dir, _restored_name = os.path.split(os.path.normpath(_restored_best))
+        if (_restored_name.startswith("checkpoint-") and os.path.isdir(_restored_best)
+                and (self._best_step is None or self._resumed_best_weights
+                     or os.path.realpath(_restored_dir) == os.path.realpath(args.output_dir))):
+            self.state.best_model_checkpoint = self._best_checkpoint_dir = _restored_best
         self.control = _MLXTrainerControl()
 
     def _sync_callback_stop(self):
@@ -5171,16 +5222,20 @@ class MLXTrainer:
         control["prefetcher"] = None
         return None
 
-    def train(self, resume_from_checkpoint: str | None = None):
+    def train(self, resume_from_checkpoint: str | bool | None = None):
         """Run the MLX training loop and return a dict of training metrics."""
         # Clear only an earlier run's stop, before any setup, so a cancel during this run's setup survives.
         if self._stop_request_generation() < getattr(self, "_run_generation", 0):
-            self.stop_requested = False
+            self.stop_requested = self.save_on_stop = False
         self._cache_limit = 0
-        # Runs after the stop clear: this can block or raise, and running it first could leave a stale stop latched.
         self._close_active_batch_iterator()
+        if resume_from_checkpoint is True:
+            resume_from_checkpoint = _latest_resumable_checkpoint(self.args.output_dir)
         self._resume_from_checkpoint = resume_from_checkpoint
+        self._resumed_best_weights = None
         self._ensure_distributed()
+        if self.is_main_process:
+            remove_stale_staging(self.args.output_dir)
         args = self.args
         model = self.model
         self._text_shape_guard_preflight = None
@@ -6147,14 +6202,21 @@ class MLXTrainer:
                 self._resume_log_history = list(ts.get("log_history", None) or [])
                 # best/ lives in output_dir, not the checkpoint; without its weights the best state is unusable.
                 _best_path = f"{args.output_dir}/best/adapters.safetensors"
-                _best_weights_missing = (
-                    self._best_step is not None and not os.path.exists(_best_path)
+                # best/ also moves on without the checkpoint: a later best of the run resumed from its middle replaces it.
+                # Then the numbered best the checkpoint records holds the weights, as in HF.
+                _best_weights_missing = self._best_step is not None and not (
+                    os.path.exists(_best_path)
+                    and _best_weights_id(args.output_dir) in (None, [self._best_step, self._best_metric])
                 )
+                if _best_weights_missing:
+                    _numbered = f"{ts.get('best_model_checkpoint') or ''}/adapters.safetensors"
+                    if os.path.basename(os.path.dirname(_numbered)).startswith("checkpoint-") and os.path.exists(_numbered):
+                        self._resumed_best_weights, _best_weights_missing = _numbered, False
                 if _best_weights_missing:
                     _main_print(
                         f"Unsloth: checkpoint carries best-model state (step "
-                        f"{self._best_step}) but {args.output_dir}/best has no "
-                        f"saved weights; restarting best-model tracking."
+                        f"{self._best_step}) but {args.output_dir}/best does not hold "
+                        f"its weights; restarting best-model tracking."
                     )
                     self._best_metric = None
                     self._best_step = None
@@ -6166,6 +6228,8 @@ class MLXTrainer:
                 self._resume_callback_best_step = None if _best_weights_missing else ts.get(
                     "callback_best_step", self._best_step,
                 )
+                self._best_checkpoint_dir = None if _best_weights_missing else ts.get(
+                    "best_model_checkpoint")
                 _main_print(
                     f"Unsloth: Resuming from {_resume_from} "
                     f"(step={_resume_step}, loss_history={len(self._train_loss_history)} entries)."
@@ -7724,6 +7788,7 @@ class MLXTrainer:
             if _improved:
                 self._best_metric = _cur
                 self._best_step = current_step
+                self._resumed_best_weights = None
                 self.state.best_metric = _cur
                 self.state.best_global_step = current_step
                 self.state.best_model_checkpoint = f"{args.output_dir}/best"
@@ -7732,6 +7797,8 @@ class MLXTrainer:
                 best_save_error = None
                 if is_main_process:
                     try:
+                        # First, so that a save cut short never passes off the old weights as this best.
+                        _write_best_weights_id(args.output_dir, current_step, _cur)
                         save_trainable_adapters(model, f"{args.output_dir}/best")
                     except ValueError as e:
                         _main_print(f"  Unsloth: skipped best-model save ({e})")
@@ -7753,6 +7820,7 @@ class MLXTrainer:
                     self._early_stopped = True
 
         def _run_checkpoint(current_step):
+            nonlocal last_checkpoint_step
             # Fold the unlogged window into the written totals only, so _run_training_log does not double count.
             ckpt_loss_sum = float(self._train_loss_token_sum)
             ckpt_loss_total = int(self._train_loss_token_total)
@@ -7807,6 +7875,8 @@ class MLXTrainer:
                         None if self.state.best_global_step is None
                         else int(self.state.best_global_step)
                     ),
+                    # As HF writes it: already this save when it is the best.
+                    "best_model_checkpoint": best_checkpoint,
                     # HF writes this into every checkpoint;
                     # without it the field stays permanently
                     # empty and no later release can recover it.
@@ -7832,16 +7902,21 @@ class MLXTrainer:
                 ckpt_dir = f"{args.output_dir}/checkpoint-{current_step}"
                 try:
                     wait_for_async_checkpoint(self)
-                    keep_step = self.state.best_global_step
+                    # As HF: the best checkpoint moves to a folder that exists (or is this save), else the last one stays,
+                    # although best_model_checkpoint names output_dir/best since an improvement without a save.
+                    best_checkpoint = self.state.best_global_step
+                    best_checkpoint = f"{args.output_dir}/checkpoint-{int(best_checkpoint)}" if best_checkpoint else None
+                    if best_checkpoint is None or not (os.path.isdir(best_checkpoint) or best_checkpoint == ckpt_dir):
+                        best_checkpoint = self._best_checkpoint_dir or self.state.best_model_checkpoint
+                    else:
+                        self._best_checkpoint_dir = best_checkpoint
                     if start_async_checkpoint(
                         self, ckpt_dir, model, optimizer, _checkpoint_trainer_state,
                         # Peers cannot see a background write's failure, so distributed runs save synchronously.
                         force_sync=(current_step >= total_steps or self.control.should_training_stop
                                     or self.stop_requested or self._early_stopped or _sync_reference
                                     or self.distributed_world_size > 1),
-                        after=lambda: _prune_stale_checkpoints(
-                            args.output_dir, args.save_total_limit, keep_step=keep_step,
-                        ),
+                        after=lambda: _prune_stale_checkpoints(args.output_dir, args.save_total_limit, best_checkpoint),
                     ):
                         checkpoint_written = checkpoint_complete = True
                         _main_print(f"  Saving checkpoint to {ckpt_dir} in the background")
@@ -7870,11 +7945,7 @@ class MLXTrainer:
                                 )
                             _main_print(f"  Saved checkpoint to {ckpt_dir}")
                             if checkpoint_complete:
-                                _prune_stale_checkpoints(
-                                    args.output_dir,
-                                    args.save_total_limit,
-                                    keep_step=self.state.best_global_step,
-                                )
+                                _prune_stale_checkpoints(args.output_dir, args.save_total_limit, best_checkpoint)
                 except BaseException as e:
                     checkpoint_error = e
             self._raise_distributed_failure(
@@ -7889,14 +7960,12 @@ class MLXTrainer:
                 else 0
             ) > 0
             if checkpoint_written_any:
-                # HF records the best checkpoint's path on every save, so on_save and on_train_end callbacks can find it.
+                last_checkpoint_step = current_step
                 _best_step = self.state.best_global_step
                 if _best_step:
                     _best_dir = f"{args.output_dir}/checkpoint-{int(_best_step)}"
-                    self.state.best_model_checkpoint = (
-                        _best_dir if os.path.isdir(_best_dir)
-                        or pending_checkpoint(self) == os.path.normpath(_best_dir) else None
-                    )
+                    if os.path.isdir(_best_dir) or pending_checkpoint(self) == os.path.normpath(_best_dir):
+                        self.state.best_model_checkpoint = _best_dir
                 _fire("on_save")
 
         def _run_callback_control_actions(current_step, grad_norm):
@@ -8103,8 +8172,7 @@ class MLXTrainer:
 
         # global_step advances only on optimizer updates; a stop drains all ranks together before the next collective.
         microstep = _resume_microstep
-        self._global_step = _resume_step
-        # HF also fires on_epoch_begin for a resumed partial epoch, which the loop's predicate would miss.
+        self._global_step = last_checkpoint_step = _resume_step
         if epoch_event_microbatches and microstep % epoch_event_microbatches:
             _run_callback_epoch_begin(
                 float(microstep // epoch_event_microbatches)
@@ -8647,7 +8715,17 @@ class MLXTrainer:
         if steps > 0:
             _run_training_log(self._global_step, None)
 
-        # Token-weighted like HF; the plain window mean is the fallback when the weights are unavailable.
+        wait_for_async_checkpoint(self)
+        if (self._global_step > last_checkpoint_step
+                and self._distributed_any_flag(self.stop_requested and self.save_on_stop)):
+            try:
+                _run_checkpoint(self._global_step)
+            except Exception as e:  # the stopped run still ends normally, so its final adapters are saved
+                _main_print(f"  Unsloth: could not write the stop checkpoint ({e})")
+
+        # Token-weighted, so the returned loss is cadence-free like HF's
+        # (_total_loss_scalar / effective_global_step). Falls back to the plain
+        # window mean when the weights are unavailable (legacy resume, 0 tokens).
         if self._train_loss_weighting_ok and self._train_loss_token_total > 0:
             avg_loss = self._train_loss_token_sum / self._train_loss_token_total
         else:
@@ -8658,7 +8736,12 @@ class MLXTrainer:
         total_time = time.perf_counter() - start_time
 
         completed_steps = self._global_step
-        wait_for_async_checkpoint(self)
+        if (is_main_process and args.save_total_limit == 1 and getattr(args, "load_best_model_at_end", False)
+                and self.state.best_model_checkpoint):
+            # HF's end of training: with save_total_limit=1 only the best checkpoint is kept. eval_loss is tracked by
+            # default here, so a run that did not ask for its best model keeps the newest too, as does a stop that saves.
+            _prune_stale_checkpoints(args.output_dir, 1, self._best_checkpoint_dir or self.state.best_model_checkpoint,
+                                     keep_newest=self.stop_requested and self.save_on_stop)
 
         _main_print(
             f"\nUnsloth: Training complete! "
@@ -8670,7 +8753,9 @@ class MLXTrainer:
 
         restore_abort = None
         if getattr(args, "load_best_model_at_end", False) and self._best_step is not None:
-            _best_path = f"{args.output_dir}/best/adapters.safetensors"
+            _best_path = self._resumed_best_weights
+            if not _best_path or not os.path.exists(_best_path):
+                _best_path = f"{args.output_dir}/best/adapters.safetensors"
             if os.path.exists(_best_path):
                 try:
                     model.load_weights(_best_path, strict=False)
@@ -10696,7 +10781,7 @@ class MLXDecisionTrainer:
         finally:
             shutil.rmtree(staging, ignore_errors = True)
         best = state.best_model_checkpoint
-        _prune_stale_checkpoints(args.output_dir, args.save_total_limit, keep_step = int(best.rpartition("-")[2]) if best else None)
+        _prune_stale_checkpoints(args.output_dir, args.save_total_limit, best)
         self._event("on_save")
 
     def _load_model(self, folder):
