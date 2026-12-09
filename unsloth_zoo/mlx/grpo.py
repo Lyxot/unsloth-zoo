@@ -297,11 +297,10 @@ def reward_function_name(reward_func):
 
 def calculate_rewards(
     reward_funcs, rows, *, prompts, completions, completion_ids, trainer_state,
+    excluded=("prompt", "completion", "completion_ids"),
 ):
     """(len(rows), len(reward_funcs)) float32 rewards, NaN where a function returned None; functions are called as TRL calls them."""
-    columns = [
-        key for key in rows[0] if key not in ("prompt", "completion", "completion_ids")
-    ]
+    columns = [key for key in rows[0] if key not in excluded]
     kwargs = {key: [row[key] for row in rows] for key in columns}
     kwargs["trainer_state"] = trainer_state
     rewards = np.full((len(rows), len(reward_funcs)), np.nan, dtype=np.float32)
@@ -1214,6 +1213,8 @@ class GRPOBatchPlan:
     steps_per_generation * num_iterations micro-steps from start_at, so a resumed run generates at once, as TRL does
     with an empty buffer."""
 
+    reward_excluded_columns = ("prompt", "completion", "completion_ids")  # dataset columns reward functions don't get
+
     def __init__(
         self, dataset, tokenizer, prompt_ids, max_tokens, schedule, *, cycle_length,
         num_generations, batch_size, steps_per_generation, num_iterations,
@@ -1430,8 +1431,12 @@ class GRPOBatchPlan:
         return drift
 
     def pop_metrics(self):
-        """Generation-side metrics recorded since the last call, each averaged."""
-        values = {name: float(np.mean(recorded)) for name, recorded in self._metrics.items()}
+        """Generation-side metrics recorded since the last call, each averaged over its non-NaN values (a batch with
+        nothing to measure, such as all-unscorable rewards, records NaN), and left out when none is."""
+        values = {
+            name: float(np.mean(valid)) for name, recorded in self._metrics.items()
+            if (valid := [value for value in recorded if not np.isnan(value)])
+        }
         self._metrics = {}
         return values
 
@@ -1757,7 +1762,7 @@ class GRPOBatchPlan:
         ], texts)
         rewards = calculate_rewards(
             self._reward_funcs, rows, prompts=reward_prompts, completions=completions,
-            completion_ids=completion_ids, trainer_state=self._trainer_state,
+            completion_ids=completion_ids, trainer_state=self._trainer_state, excluded=self.reward_excluded_columns,
         )
         advantages, reward_stats = self._advantages(rewards, truncated)
         self._record_generation(lengths, truncated, rewards, reward_stats)

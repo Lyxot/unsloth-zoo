@@ -1803,6 +1803,9 @@ class MLXTrainingConfig:
             "shared_prompt_min_token_ratio",
             "normalize_advantages",
             "reward_clip_range",
+            "reward_model_path",
+            "max_new_tokens",
+            "missing_eos_penalty",
         }
         _field_names = {field.name for field in config_fields}
         copied_all_fields = (_field_names - _appended_fields) <= set(provided)
@@ -6524,7 +6527,7 @@ class MLXTrainer:
         if preference_kind == "grpo":
             batches.bind(
                 model, self.reward_funcs, trainer_state=self.state,
-                reward_weights=args.reward_weights, reference_policy=_sampling_reference,
+                reward_weights=self._grpo_reward_weights(args), reference_policy=_sampling_reference,
                 rollout_context=_training_patches_paused,
                 keep_completions=bool(args.log_completions),
                 scorer=loss_fn._unsloth_grpo_scorer,
@@ -7301,7 +7304,7 @@ class MLXTrainer:
                         plan = self._create_grpo_eval_plan(eval_dataset, eval_batch_size, batches)
                         plan.bind(
                             model, self.reward_funcs, trainer_state=self.state,
-                            reward_weights=args.reward_weights,
+                            reward_weights=self._grpo_reward_weights(args),
                             reference_policy=_sampling_reference,
                             rollout_context=_training_patches_paused,
                             keep_completions=bool(args.log_completions),
@@ -7974,7 +7977,7 @@ class MLXTrainer:
                 _rewards = " | ".join(
                     f"{key[len('eval_'):-len('reward')]}Reward: {value:.4f}"
                     for key, value in (self._last_eval_metrics or {}).items()
-                    if key.startswith("eval_") and key.endswith("reward")
+                    if key.startswith("eval_") and key.endswith("reward") and not key.endswith("objective/non_score_reward")
                 )
                 _main_print(
                     f"  Eval  {current_step}/{total_steps} | "
@@ -10232,16 +10235,12 @@ class MLXGRPOTrainer(MLXTrainer):
         self.reward_funcs = grpo_reward_funcs(reward_funcs, reward_processing_classes)
         super().__init__(*args, **kwargs)
         args = self.args
-        eval_batch_size = args.per_device_eval_batch_size or args.per_device_train_batch_size
-        if self.eval_dataset is not None and eval_batch_size % args.num_generations:
+        if self.eval_dataset is not None:
+            self._check_grpo_eval_batch(args)
+        weights = self._grpo_reward_weights(args)
+        if weights is not None and len(weights) != len(self.reward_funcs):
             raise ValueError(
-                f"Unsloth MLX GRPO: per_device_eval_batch_size={eval_batch_size} must be "
-                f"divisible by num_generations={args.num_generations}, so each "
-                "evaluation batch holds whole groups."
-            )
-        if args.reward_weights is not None and len(args.reward_weights) != len(self.reward_funcs):
-            raise ValueError(
-                f"Unsloth MLX GRPO: {len(args.reward_weights)} reward_weights for "
+                f"Unsloth MLX GRPO: {len(weights)} reward_weights for "
                 f"{len(self.reward_funcs)} reward functions."
             )
         # As on CUDA, a vLLM engine samples rollouts; only for plain LoRA on an engine sharing the trained base.
@@ -10289,6 +10288,18 @@ class MLXGRPOTrainer(MLXTrainer):
 
     def _uses_reference(self, args):
         return float(args.beta) != 0.0
+
+    def _grpo_reward_weights(self, args):
+        return args.reward_weights
+
+    def _check_grpo_eval_batch(self, args):
+        eval_batch_size = args.per_device_eval_batch_size or args.per_device_train_batch_size
+        if eval_batch_size % args.num_generations:
+            raise ValueError(
+                f"Unsloth MLX GRPO: per_device_eval_batch_size={eval_batch_size} must be "
+                f"divisible by num_generations={args.num_generations}, so each "
+                "evaluation batch holds whole groups."
+            )
 
     def _grpo_loss_fns(self, model, args, plan):
         """The training loss, the per-batch evaluation loss, and how the run announces them."""
@@ -11530,6 +11541,7 @@ class MLXDecisionTrainer:
 
 _SUBCLASSED_TRAINERS = {
     "MLXRLOOConfig": "rloo", "MLXRLOOTrainer": "rloo",
+    "MLXOnlineDPOConfig": "online_dpo", "MLXOnlineDPOTrainer": "online_dpo",
 }
 
 
