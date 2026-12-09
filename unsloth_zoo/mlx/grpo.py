@@ -688,6 +688,7 @@ class GRPOSampling:
     top_k: int | None = None
     min_p: float | None = None
     repetition_penalty: float = 1.0
+    min_p_first: bool = False  # vLLM's order: min-p before top-k and top-p
 
     def __post_init__(self):
         valid = {
@@ -743,6 +744,13 @@ def hf_logits_filter(sampling, logits):
     vocab = logits.shape[-1]
     if sampling.top_p == 0:  # one token is kept, the first of a tie as greedy decoding takes
         return mx.where(mx.arange(vocab) == mx.argmax(logits, axis=-1, keepdims=True), logits, removed)
+
+    def min_p(logits):
+        probs = mx.softmax(logits, axis=-1)
+        return mx.where(probs < sampling.min_p * mx.max(probs, axis=-1, keepdims=True), removed, logits)
+
+    if sampling.min_p and sampling.min_p_first:
+        logits = min_p(logits)
     if sampling.top_k:
         kept = vocab - min(int(sampling.top_k), vocab)
         cutoff = mx.sort(logits, axis=-1)[..., kept:kept + 1]
@@ -755,10 +763,8 @@ def hf_logits_filter(sampling, logits):
         below = mx.logical_and(below, mx.arange(vocab) < vocab - 1)
         dropped = mx.take_along_axis(below, mx.argsort(order, axis=-1), axis=-1)
         logits = mx.where(dropped, removed, logits)
-    if sampling.min_p:
-        probs = mx.softmax(logits, axis=-1)
-        floor = sampling.min_p * mx.max(probs, axis=-1, keepdims=True)
-        logits = mx.where(probs < floor, removed, logits)
+    if sampling.min_p and not sampling.min_p_first:
+        logits = min_p(logits)
     return logits
 
 
