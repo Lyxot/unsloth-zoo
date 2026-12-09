@@ -4126,9 +4126,13 @@ class MLXTrainer:
             "vision_tower", "vision_model", "vision_encoder",
         )
         adapter_keys = set(adapter_tensors)
+        # get_peft_model's modules_to_save, and tensors an adapter reload restored as trained, are not strays.
+        adapter_keys |= set(getattr(model, "_unsloth_intentional_trainable_keys", None) or ())
+        adapter_keys |= set(getattr(model, "_unsloth_reloaded_parameter_keys", None) or ())
+        saved_modules = tuple(f"{p}." for p in getattr(model, "_unsloth_full_state_modules", None) or ())
         suspect = [
             k for k in trainable
-            if k not in adapter_keys
+            if k not in adapter_keys and not k.startswith(saved_modules)
             and any(frag in k for frag in _NORM_FRAGMENTS)
             and not any(comp in k for comp in _INTENTIONAL_COMPONENTS)
         ]

@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 
@@ -373,9 +374,10 @@ def test_reloaded_cpt_adapter_rebuilds_the_scoped_lr_keys():
     )
 
     m = _tiny(emb="tok_embeddings")
-    _peft(m, target_modules=["q_proj", "embed_tokens"])
+    m.model.layers[0].wpe = nn.Embedding(16, 32)  # a saved positional embedding keeps embedding_learning_rate across reload
+    _peft(m, target_modules=["q_proj", "embed_tokens"], modules_to_save=["wpe"])
     assert m._unsloth_cpt_full_module_weight_keys == {
-        "model.tok_embeddings.weight"}
+        "model.tok_embeddings.weight", "model.layers.0.wpe.weight"}
     d = tempfile.mkdtemp()
     _mlx_save_lora_adapters(m, d)
     weights = os.path.join(d, "adapters.safetensors")
@@ -383,6 +385,7 @@ def test_reloaded_cpt_adapter_rebuilds_the_scoped_lr_keys():
         cfg = json.load(fh)
 
     r = _tiny(emb="tok_embeddings")
+    r.model.layers[0].wpe = nn.Embedding(16, 32)
     r.freeze()
     _apply_lora_at_paths(r, cfg.get("unsloth_mlx_lora_module_paths"), cfg,
                          adapter_weights_file=weights)
@@ -391,7 +394,7 @@ def test_reloaded_cpt_adapter_rebuilds_the_scoped_lr_keys():
     assert "model.tok_embeddings.weight" in set(
         dict(mu.tree_flatten(r.trainable_parameters())))
     assert getattr(r, "_unsloth_cpt_full_module_weight_keys", set()) == {
-        "model.tok_embeddings.weight"}
+        "model.tok_embeddings.weight", "model.layers.0.wpe.weight"}
 
 
 def test_float16_full_modules_train_in_float32():
@@ -447,3 +450,47 @@ def test_float16_tied_cpt_embedding_keeps_its_exact_type_for_head_resolution():
     assert (after.status, after.raw) == (before.status, before.raw) == ("tied", True)
     assert m.model.embed_tokens(mx.array([[1, 2]])).dtype == mx.float16
     assert nn.Embedding(4, 2)(mx.array([1])).dtype == mx.float32  # other embeddings are untouched
+
+
+class _NormedCore(_Core):
+    def __init__(s):
+        super().__init__(False, "embed_tokens")
+        s.model.norm, s.model.layers[0].input_layernorm = nn.RMSNorm(32), nn.LayerNorm(32)
+        s.model_type = "llama"  # a family whose PEFT export of these modules was checked against torch
+
+
+def test_modules_to_save_trains_suffix_matches_in_full_and_exports_peft_layout():
+    """PEFT's suffix selection beats a wrapping LoRA target; main LR off embeddings/head; kept by the norm freeze."""
+    from unsloth_zoo.mlx.loader import _mlx_save_lora_adapters
+    from unsloth_zoo.mlx.trainer import MLXTrainer
+    def trained(marker=None, **kw):
+        m = _NormedCore(); _peft(m, **kw)
+        if marker is not None:  # a stray trainable norm, so the guard's exemptions show
+            m.model.norm.unfreeze(); m.__dict__.update(marker)
+        MLXTrainer._ensure_lora_frozen(m)
+        return m, set(dict(mu.tree_flatten(m.trainable_parameters())))
+    m, keys = trained(target_modules=["q_proj"], modules_to_save=["norm", "lm_head"])
+    half = _NormedCore(); half.apply(lambda p: p.astype(mx.float16)); _peft(half, target_modules=["q_proj"], modules_to_save=["norm"])  # noqa: E501
+    half._unsloth_full_state_modules = {"model.norm": "modules_to_save"}; _peft(half, target_modules=["q_proj"], modules_to_save=["norm"])  # kept, as after an import  # noqa: E501
+    assert half.model.norm.weight.dtype == mx.float16  # the trainer upcasts norms; here it would make the decoder float32
+    full = {"model.norm.weight", "model.layers.0.input_layernorm.weight", "model.layers.0.input_layernorm.bias", "lm_head.weight"}
+    assert full <= keys and m._unsloth_cpt_full_module_weight_keys == {"lm_head.weight"}
+    d = os.path.join(tempfile.mkdtemp(), "peft"); _mlx_save_lora_adapters(m, d, adapter_format="peft")
+    config = json.load(open(os.path.join(d, "adapter_config.json")))  # the saved LayerNorm's bias is no LoRA bias
+    assert sorted(config["modules_to_save"]) == ["lm_head", "model.layers.0.input_layernorm", "model.norm"] and config["bias"] == "none"  # noqa: E501
+    saved = mx.load(os.path.join(d, "adapter_model.safetensors"))
+    assert {k for k in saved if "lora" not in k} == {f"base_model.model.{k}" for k in full}
+    assert mx.array_equal(saved["base_model.model.model.norm.weight"], m.model.norm.weight) and getattr(m, "_unsloth_full_state_modules", None) is None  # noqa: E501
+    m.model_type = "qwen3_next"  # its loader shifts norm weights by +1; the head exports as before
+    with pytest.raises(ValueError, match="only verified for llama, qwen2 models, not qwen3_next"):
+        _mlx_save_lora_adapters(m, d, adapter_format="peft")
+    head, _ = trained({"model_type": "qwen3_next"}, target_modules=["q_proj"], modules_to_save=["lm_head"])
+    _mlx_save_lora_adapters(head, d + "_head", adapter_format="peft")
+    for targets, name in ((["q_proj", "v_proj"], "q_proj"), (["v_proj", "self_attn"], "layers.0.self_attn.q_proj")):
+        _, keys = trained(target_modules=targets, modules_to_save=[name])
+        assert "model.layers.0.self_attn.q_proj.weight" in keys and not any("q_proj.lora" in k for k in keys) and any("v_proj.lora" in k for k in keys)  # noqa: E501
+    for name, match in (("self_attn", "nested parameters"), ("missing_mod", "matches no module")):
+        with pytest.raises(ValueError, match=match): _peft(_NormedCore(), target_modules=["q_proj"], modules_to_save=[name])  # noqa: E501
+    for marker in ({"_unsloth_full_state_modules": {"model.norm": "modules_to_save"}}, {"_unsloth_reloaded_parameter_keys": {"model.norm.weight"}}):  # noqa: E501
+        assert "model.norm.weight" in trained(marker, target_modules=["q_proj"])[1]
+    assert "model.norm.weight" not in trained({}, target_modules=["q_proj"])[1]

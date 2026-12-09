@@ -16024,7 +16024,7 @@ def _mark_full_state_modules(model, fs_map, adapter_weights_file,
         module = by_name[p]
         target = module if origin == "modules_to_save" else _full_state_base_module(module)
         trainable = origin == "modules_to_save" or p in _trainable_at_save
-        _restore_float16_full_module(target, _float16_model, trainable)
+        _restore_float16_full_module(target, p, _float16_model, trainable)
         if trainable:
             target.unfreeze()
         else:
@@ -20844,9 +20844,7 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
     model.train(bool(getattr(model, "training", False)))
     for path, origin in applied_full_state.items():
         if origin == "modules_to_save":
-            # Not norms: the trainer upcasts those, and here they would run the whole decoder in float32.
-            if not is_mlx_norm_parameter_path(f"{path}.weight"):
-                _restore_float16_full_module(by_name[path], float16_model)
+            _restore_float16_full_module(by_name[path], path, float16_model)
             by_name[path].unfreeze()
     model._unsloth_full_state_modules = dict(applied_full_state)
     model._unsloth_peft_converted = True

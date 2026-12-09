@@ -567,7 +567,7 @@ def _raise_on_kept_adapter_mismatch(modules, lora_config):
 
 
 def _uncovered_language_targets(model, target_modules, finetune_last_n_layers=None, layer_keys=None,
-                                selected_ids=None):
+                                selected_ids=None, saved_ids=()):
     """(missing, matched): layer-local paths a fresh wrap would adapt that carry no kept adapter, and how many paths
     the request selects at all, matched like _resolve_lora_keys (or by each layer's default role paths)."""
     roots = list(_mlx_language_layers(model))
@@ -581,6 +581,7 @@ def _uncovered_language_targets(model, target_modules, finetune_last_n_layers=No
         wanted = set(layer_keys[index]) if layer_keys is not None else target_modules
         layer_missing, layer_matched = _uncovered_targets(
             [roots[index]], wanted, exact=layer_keys is not None, with_matched=True, selected_ids=selected_ids,
+            saved_ids=saved_ids,
         )
         missing += layer_missing
         matched += layer_matched
@@ -588,7 +589,7 @@ def _uncovered_language_targets(model, target_modules, finetune_last_n_layers=No
 
 
 def _uncovered_targets(roots, target_modules, skip_subtrees=(), *, exact=False, with_matched=False,
-                       include_convolutions=False, selected_ids=None):
+                       include_convolutions=False, selected_ids=None, saved_ids=()):
     specs = _mlx_lora_type_specs(include_convolutions=include_convolutions)
     missing, matched = set(), 0
     for root in roots:
@@ -608,7 +609,8 @@ def _uncovered_targets(roots, target_modules, skip_subtrees=(), *, exact=False, 
                 continue
             matched += 1
             if not kept:
-                missing.add(name)
+                if id(module) not in saved_ids:
+                    missing.add(name)
             elif selected_ids is not None:
                 selected_ids.add(id(parent))
     return (sorted(missing), matched) if with_matched else sorted(missing)
@@ -6223,6 +6225,11 @@ def _unfreeze_saved_mlx_non_adapter_parameters(model, adapter_weights_file):
     _rebuild_cpt_full_module_weight_keys(model, restored)
 
 
+def _takes_embedding_lr(module, head):
+    import mlx.nn as nn
+    return module is head or isinstance(module, nn.Embedding)
+
+
 def _rebuild_cpt_full_module_weight_keys(model, restored_keys):
     """Re-derives the CPT scoped-LR keys on adapter reload: get_peft_model records them and this path never runs it, so
     embedding_learning_rate falls back to the literal embed_tokens and lm_head names, missing other layouts."""
@@ -6230,13 +6237,11 @@ def _rebuild_cpt_full_module_weight_keys(model, restored_keys):
         return
     from .utils import describe_output_head
 
-    specs = []
+    head = describe_output_head(model).module
+    specs = [(path, module) for path, module in model.named_modules() if _takes_embedding_lr(module, head)]
     embedding, embedding_path = _resolve_embedding_module(model)
     if embedding is not None:
         specs.append((embedding_path, embedding))
-    head = describe_output_head(model)
-    if head.module is not None:
-        specs.append((head.path, head.module))
     if not specs:
         return
     # Only tensors this reload made trainable; anything else stays on the main LR.
@@ -6244,9 +6249,9 @@ def _rebuild_cpt_full_module_weight_keys(model, restored_keys):
     if keys:
         model._unsloth_cpt_full_module_weight_keys = keys
         float16_model = _has_float16_parameters(model)
-        for _path, module in specs:
-            if _full_module_weight_keys(model, [(_path, module)]) & keys:
-                _restore_float16_full_module(module, float16_model)
+        for path, module in specs:
+            if _full_module_weight_keys(model, [(path, module)]) & keys:
+                _restore_float16_full_module(module, path, float16_model)
 
 
 def _is_partial_mlx_checkpoint(model, adapter_weights_file):
@@ -8357,6 +8362,20 @@ def _mlx_push_to_hub_gguf(self, repo_id, tokenizer=None,
                      quantization_method=quantization_method, **kwargs)
 
 
+def _refuse_unverified_peft_state(model, module_paths):
+    from .peft_interop import PEFT_EXPORT_VERIFIED_FAMILIES, _unverified_family_reason
+    from .utils import _config_get, describe_output_head
+    family = _config_get(getattr(model, "config", None), "model_type") or getattr(model, "model_type", None)
+    if family in PEFT_EXPORT_VERIFIED_FAMILIES:
+        return
+    # The token embedding and output head exported to PEFT before; keep them as they were.
+    legacy = (describe_output_head(model).module, _resolve_embedding_module(model)[0])
+    modules = dict(model.named_modules())
+    unverified = sorted(p for p in module_paths if not any(modules.get(p) is m for m in legacy))
+    if unverified:
+        raise ValueError(f"Unsloth MLX: {', '.join(unverified[:5])}: {_unverified_family_reason(family)}.")
+
+
 def _mlx_save_lora_adapters(self, path, adapter_config=None, adapter_format="mlx"):
     # Validate first: the trainable-tensor writer ignores adapter_format.
     if adapter_format not in ("mlx", "peft"):
@@ -8392,20 +8411,36 @@ def _mlx_save_lora_adapters(self, path, adapter_config=None, adapter_format="mlx
         return _full_state_owner(key.rsplit(".", 1)[0], _fs_paths) is not None
     # A tree nothing froze reports every parameter trainable, which is not CPT evidence, so keep the LoRA-only writer;
     # the wrapped-base filter matches MLXTrainer.save_model, so a reload-leaked q_proj.weight does not count.
-    _has_full_module = len(_trainable) < len(_all) and any(
-        k not in _lora
+    _full_keys = [
+        k for k in _trainable
+        if k not in _lora
         and not _is_base_tensor_inside_lora_module(k, _lora_prefixes, _root_lora)
         and not _is_adapter_full_state(k)
-        for k in _trainable
-    )
+    ]
+    _has_full_module = len(_trainable) < len(_all) and bool(_full_keys)
     if _has_full_module:
         if adapter_format == "peft":
-            raise ValueError(
-                "Unsloth MLX: this checkpoint trains full modules "
-                "(continued pretraining), which the PEFT adapter format "
-                "cannot represent here. Export the MLX adapter, or merge "
-                "the model and export the merged weights."
-            )
+            # PEFT stores a fully trained module (embed_tokens, lm_head, any modules_to_save) as modules_to_save.
+            _modules = {k.rsplit(".", 1)[0] for k in _full_keys if k.endswith(".weight")}
+            _refuse_unverified_peft_state(self, _modules)
+            _stray = sorted(k for k in _full_keys if k.rsplit(".", 1)[0] not in _modules)
+            if _stray:
+                raise ValueError(
+                    "Unsloth MLX: these trainable tensors belong to no LoRA "
+                    f"adapter or fully trained module ({', '.join(_stray[:5])}), "
+                    "so the PEFT adapter format cannot represent them. Export "
+                    "the MLX adapter, or merge the model and export the merged "
+                    "weights."
+                )
+            _previous = getattr(self, "_unsloth_full_state_modules", None)
+            self._unsloth_full_state_modules = {
+                **(_previous or {}), **dict.fromkeys(sorted(_modules), "modules_to_save"),
+            }
+            try:
+                save_lora_adapters(self, path, adapter_config=adapter_config, adapter_format="peft")
+            finally:
+                self._unsloth_full_state_modules = _previous
+            return
         save_trainable_adapters(self, path, adapter_config=adapter_config)
     else:
         save_lora_adapters(
@@ -9688,9 +9723,8 @@ def _quantized_descendant_path(path, module):
 
 
 def _partition_cpt_targets(model, target_modules, modules_to_save):
-    """Mirrors the CUDA CPT recipe (unsloth/models/llama.py:3283-3307): embed_tokens trains as a full module; lm_head is
-    a LoRA target unless routed to modules_to_save, which takes precedence over target_modules on overlap; returns
-    (lora_targets, full_specs, lm_head_lora_path, desc)."""
+    """The CUDA CPT recipe, with modules_to_save as in PEFT / CUDA's FastModel (suffix-matched, trained in full);
+    returns (lora_targets, full_specs, lm_head_lora_path, desc, embedding_lr_specs)."""
     from .utils import describe_output_head
     desc = describe_output_head(model)
     tied = desc.status == "tied"
@@ -9704,13 +9738,6 @@ def _partition_cpt_targets(model, target_modules, modules_to_save):
     if isinstance(modules_to_save, str):
         modules_to_save = [modules_to_save]  # a bare name, not a char iterable
     mts = list(dict.fromkeys(modules_to_save or []))  # dedup, keep order
-    for name in mts:
-        if name not in ("embed_tokens", "lm_head"):
-            raise ValueError(
-                f"Unsloth: modules_to_save={name!r} is not supported on MLX; "
-                "only 'embed_tokens' and 'lm_head' can be trained as full "
-                "modules (continued-pretraining recipe)."
-            )
 
     full_specs, seen_full = [], set()
 
@@ -9739,6 +9766,37 @@ def _partition_cpt_targets(model, target_modules, modules_to_save):
         _add_full(emb_path, emb)
 
     lora_targets = [m for m in tm if m not in ("embed_tokens", "lm_head")]
+    embedding_lr_specs = list(full_specs)
+
+    import mlx.utils as _mu
+    # A kept LoRA wrapper's own `linear` / `embedding` base is not a module of the model.
+    inner = {id(base) for _p, wrapper in (model.named_modules() if mts else ()) if _is_lora_wrapper(wrapper)
+             for _n, base in wrapper.named_modules() if base is not wrapper}
+    for name in mts:
+        if name in ("embed_tokens", "lm_head"):
+            continue
+        # PEFT selects modules_to_save by raw suffix ("norm" also selects input_layernorm).
+        matches = [
+            (path, module) for path, module in model.named_modules()
+            if path and path.endswith(name) and id(module) not in inner and _mu.tree_flatten(module.parameters())
+        ]
+        if not matches:
+            raise ValueError(
+                f"Unsloth: modules_to_save={name!r} matches no module with "
+                "parameters in this model."
+            )
+        for path, module in matches:
+            leaves = [key for key, _ in _mu.tree_flatten(module.parameters())]
+            if any(key not in ("weight", "bias") for key in leaves):
+                raise ValueError(
+                    f"Unsloth: modules_to_save={name!r} selects {path!r}, which "
+                    f"holds nested parameters ({', '.join(leaves[:4])}); only "
+                    "modules owning their weight/bias directly can be saved. "
+                    "Name its layers instead."
+                )
+            _add_full(path, module)
+            if _takes_embedding_lr(module, desc.module):
+                embedding_lr_specs.append((path, module))
 
     lm_head_lora_path = None
     if "lm_head" in tm or "lm_head" in mts:
@@ -9761,6 +9819,7 @@ def _partition_cpt_targets(model, target_modules, modules_to_save):
             )
         elif "lm_head" in mts:            # precedence: modules_to_save -> full module
             _add_full(desc.path, desc.module)
+            embedding_lr_specs.append((desc.path, desc.module))
         elif _is_lora_capable_head(desc.module):
             lm_head_lora_path = desc.path  # target_modules -> LoRA on the head
         else:
@@ -9777,7 +9836,23 @@ def _partition_cpt_targets(model, target_modules, modules_to_save):
                 raise ValueError(unusable)
             warnings.warn(unusable, stacklevel=3)
 
-    return lora_targets, full_specs, lm_head_lora_path, desc
+    return lora_targets, full_specs, lm_head_lora_path, desc, embedding_lr_specs
+
+
+def _unwrap_saved_modules(model, full_specs):
+    """modules_to_save takes precedence over target_modules, as in PEFT: unwrap any LoRA around a saved module."""
+    if not full_specs:
+        return
+    from mlx.utils import tree_unflatten
+    from .utils import iter_mlx_lora_modules
+    saved = {id(module) for _, module in full_specs}
+    unwrapped = [
+        (name, base) for name, wrapper in iter_mlx_lora_modules(model)
+        for base in [next((m for _, m in wrapper.named_modules() if id(m) in saved), None)]
+        if base is not None
+    ]
+    if unwrapped:
+        model.update_modules(tree_unflatten(unwrapped))
 
 
 def _cast_embedding_output(module, dtype):
@@ -9799,24 +9874,28 @@ def _cast_embedding_output(module, dtype):
     cls.__call__ = __call__
 
 
-def _upcast_float16_full_module(module):
-    """Train a float16 full module in float32 like CUDA: Adam's 1e-8 eps is 0 in float16, so one step makes it nan."""
+def _upcast_float16_full_module(module, path):
+    """Train a float16 full module in float32 like CUDA: Adam's 1e-8 eps is 0 in float16, so one step makes it nan.
+    Not its norms: the trainer upcasts those, and here they would run the whole decoder in float32."""
     import mlx.core as mx
     import mlx.utils as _mu
+    from .utils import is_mlx_norm_parameter_path
 
-    if not any(p.dtype == mx.float16 for _, p in _mu.tree_flatten(module.parameters())):
+    half = [(k, p) for k, p in _mu.tree_flatten(module.parameters())
+            if p.dtype == mx.float16 and not is_mlx_norm_parameter_path(f"{path}.{k}")]
+    if not half:
         return
-    module.apply(lambda p: p.astype(mx.float32) if p.dtype == mx.float16 else p)
+    module.update(_mu.tree_unflatten([(k, p.astype(mx.float32)) for k, p in half]))
     _cast_embedding_output(module, mx.float16)
 
 
-def _restore_float16_full_module(module, float16_model, trainable=True):
+def _restore_float16_full_module(module, path, float16_model, trainable=True):
     """Reloaded full module of a float16 model: train it in float32, and feed the decoder float16 from a float32 master."""
     import mlx.core as mx
     import mlx.utils as _mu
 
     if trainable:
-        _upcast_float16_full_module(module)
+        _upcast_float16_full_module(module, path)
     if float16_model and all(
         v.dtype == mx.float32 for _, v in _mu.tree_flatten(module.parameters())
     ):
@@ -9831,13 +9910,12 @@ def _has_float16_parameters(model):
 
 
 def _unfreeze_full_modules(full_specs):
-    """Unfreeze the CPT full modules; the trainer scales only their `.weight` by `embedding_learning_rate`."""
-    for _path, module in full_specs:
-        _upcast_float16_full_module(module)
+    for path, module in full_specs:
+        _upcast_float16_full_module(module, path)
         module.unfreeze(recurse=True)
 
 
-def _full_module_weight_keys(model, full_specs):
+def _full_module_weight_keys(model, full_specs, weights_only=True):
     """Registered ``.weight`` keys of the CPT full modules, matched by module
     identity in the live tree.
 
@@ -9851,6 +9929,8 @@ def _full_module_weight_keys(model, full_specs):
     ``<name>.weight`` would name a nonexistent tensor and the scoped LR would
     never apply. A plain Embedding / Linear still yields ``<name>.weight``.
     """
+    if not full_specs:
+        return set()
     import mlx.utils as _mu
     targets = [m for _, m in full_specs]
     keys = set()
@@ -9858,7 +9938,7 @@ def _full_module_weight_keys(model, full_specs):
         if not name or not any(module is t for t in targets):
             continue
         for leaf, _value in _mu.tree_flatten(module.parameters()):
-            if leaf == "weight" or leaf.endswith(".weight"):
+            if not weights_only or leaf == "weight" or leaf.endswith(".weight"):
                 keys.add(f"{name}.{leaf}")
     return keys
 
@@ -11700,9 +11780,8 @@ class FastMLXModel:
                 filtered.append(m)
             target_modules = filtered
 
-        # CPT partition: embed_tokens becomes a full module, lm_head a LoRA target (or full module via modules_to_save), everything else a layer target.
         (target_modules, _cpt_full_specs, _cpt_lm_head_lora_path,
-         _cpt_head_desc) = _partition_cpt_targets(
+         _cpt_head_desc, _cpt_lr_specs) = _partition_cpt_targets(
             model, target_modules, modules_to_save,
         )
         # Descriptor-rooted at `model`; the VLM branch strips its own prefix.
@@ -11772,6 +11851,17 @@ class FastMLXModel:
             if _is_lora_wrapper(module)
         ] if hasattr(model, "named_modules") else []
         has_adapters = len(kept) > 0
+        kept_intentional = set(getattr(model, "_unsloth_intentional_trainable_keys", None) or ()) if has_adapters else set()
+        saved = dict(_cpt_full_specs)  # trained in full, now or since a reload, so they carry no adapter
+        if has_adapters:
+            from mlx.utils import tree_flatten
+            owners = {k.rpartition(".")[0] for k in kept_intentional | set(
+                getattr(model, "_unsloth_reloaded_parameter_keys", None) or ()) if k.endswith(".weight")}
+            owners |= {p for p, o in (getattr(model, "_unsloth_full_state_modules", None) or {}).items() if o == "modules_to_save"}
+            # A snapshot that stays frozen covers no target.
+            owners &= {k.rpartition(".")[0] for k, _v in tree_flatten(model.trainable_parameters()) if k.endswith(".weight")}
+            saved.update((path, module) for path, module in model.named_modules() if path in owners)
+        saved_ids = {id(module) for module in saved.values()}
         # The call that added the adapters records its request; reuse refuses any difference, like the PEFT path.
         def _leaves(targets):
             # Qualified names select differently from bare leaves, so they are compared as given.
@@ -11823,13 +11913,13 @@ class FastMLXModel:
                         ))
                         if targets_defaulted else None
                     ),
-                    selected_ids=selected_ids,
+                    selected_ids=selected_ids, saved_ids=saved_ids,
                 )
                 scoped += list(_mlx_language_layers(language))
                 missing += language_missing
                 matched += language_matched
             if explicit:
-                missing += sorted(_cpt_lm_head_keys - {name for name, _module in kept})
+                missing += sorted(_cpt_lm_head_keys - {name for name, _module in kept} - saved.keys())
             if is_vlm and (train_vision or train_projector):
                 _warn_text_only_towers(model, vision_flag, train_vision, train_projector, stacklevel=3)
                 vision_owner, _attr, vision_path, vision_module = _resolve_vision_group(model)
@@ -11846,7 +11936,7 @@ class FastMLXModel:
                 missing += [
                     f"{path}.{name}" if name else path
                     for _owner, _attr, path, module in projector
-                    for name in _uncovered_targets([module], None)
+                    for name in _uncovered_targets([module], None, saved_ids=saved_ids)
                 ]
                 vision_path = vision_path if train_vision else None
                 # By identity: a tower read through a property is registered under another name.
@@ -11856,7 +11946,7 @@ class FastMLXModel:
                     ("train_projector", projector[0][2] if projector else None, projector[0][3] if projector else None),
                 ):
                     if group is not None and not any(
-                        id(module) in kept_ids for _name, module in group.named_modules()
+                        id(module) in kept_ids | saved_ids for _name, module in group.named_modules()
                     ):
                         missing.append(f"{flag} ({path})")
                 if train_vision and vision_module is not None and (explicit or targets_defaulted):
@@ -11871,7 +11961,7 @@ class FastMLXModel:
                     # The default tower walk also adapts pointwise convolutions.
                     vision_missing, vision_matched = _uncovered_targets(
                         [vision_module], wanted, nested, exact=targets_defaulted, with_matched=True,
-                        include_convolutions=targets_defaulted, selected_ids=selected_ids,
+                        include_convolutions=targets_defaulted, selected_ids=selected_ids, saved_ids=saved_ids,
                     )
                     scoped.append(vision_module)
                     # Each enabled tower must select something, as the fresh tower pass requires.
@@ -11935,10 +12025,10 @@ class FastMLXModel:
             # Only the adapters (and full modules, requested now or by the call that added them) train, as on the
             # other branches; a stock mlx-lm adapter load leaves the base trainable.
             kept_full = set(getattr(model, "_unsloth_cpt_full_module_weight_keys", None) or ())
-            if _cpt_full_specs:
+            if _cpt_lr_specs:
                 # Merged, not replaced: a kept full module still needs its scoped learning rate.
                 model._unsloth_cpt_full_module_weight_keys = (
-                    kept_full | _full_module_weight_keys(model, _cpt_full_specs)
+                    kept_full | _full_module_weight_keys(model, _cpt_lr_specs)
                 )
             _fix_missing_no_grad(model)
             import mlx.utils
@@ -11954,7 +12044,7 @@ class FastMLXModel:
             # stays frozen. Dict- or list-held tensors unfreeze through their nearest module ancestor.
             reloaded = set(getattr(model, "_unsloth_reloaded_parameter_keys", None) or ())
             owners = {"": model, **modules}
-            for key in (kept_full | reloaded) & trained_before:
+            for key in (kept_full | kept_intentional | reloaded) & trained_before:
                 parts = key.split(".")
                 for split in range(len(parts) - 1, -1, -1):
                     owner = owners.get(".".join(parts[:split]))
@@ -11981,7 +12071,7 @@ class FastMLXModel:
                 prefix = f"{names.get(id(target), path)}."
                 if origin == "modules_to_save" or any(k.startswith(prefix) for k in trained_before):
                     # Float32 master with a float16 output, as on reload: Adam's eps is 0 in float16.
-                    _restore_float16_full_module(target, float16_model, trainable=True)
+                    _restore_float16_full_module(target, path, float16_model, trainable=True)
                     target.unfreeze()
         elif is_vlm:
             # Decide, and refuse, before anything is modified.
@@ -12031,8 +12121,8 @@ class FastMLXModel:
 
             # Scopes embedding_learning_rate to exactly these tensors.
             model._unsloth_cpt_full_module_weight_keys = (
-                _full_module_weight_keys(model, _cpt_full_specs)
-                if _cpt_full_specs else set()
+                _full_module_weight_keys(model, _cpt_lr_specs)
+                if _cpt_lr_specs else set()
             )
 
             _fix_missing_no_grad(model)
@@ -12096,8 +12186,8 @@ class FastMLXModel:
 
             # Scopes embedding_learning_rate to exactly these tensors.
             model._unsloth_cpt_full_module_weight_keys = (
-                _full_module_weight_keys(model, _cpt_full_specs)
-                if _cpt_full_specs else set()
+                _full_module_weight_keys(model, _cpt_lr_specs)
+                if _cpt_lr_specs else set()
             )
 
             # _fix_missing_no_grad handles modules created with __new__ without __init__ (e.g. Gemma4 AudioRelativePosition...).
@@ -12160,9 +12250,14 @@ class FastMLXModel:
             _unfreeze_full_modules(_cpt_full_specs)
 
         if not has_adapters:
+            _unwrap_saved_modules(model, _cpt_full_specs)
             _apply_mlx_lora_initialization(model, init_lora_weights)
             # Instance attribute, not a module-tree child: a dict assigned normally joins the parameter tree.
             object.__setattr__(model, "_unsloth_mlx_peft_request", peft_request)
+        # Trained in full on purpose, so MLXTrainer's stray-norm freeze leaves them alone.
+        model._unsloth_intentional_trainable_keys = kept_intentional | _full_module_weight_keys(
+            model, _cpt_full_specs, weights_only=False,
+        )
         # Adapters are invisible to a cached weight fusion.
         _disable_fused_input_projections(model)
 

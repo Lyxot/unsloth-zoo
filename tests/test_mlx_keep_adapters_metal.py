@@ -158,6 +158,29 @@ def test_kept_adapters_still_train_requested_full_modules():
     assert model._unsloth_cpt_full_module_weight_keys == {"model.embed_tokens.weight"}
 
 
+def test_kept_adapters_accept_their_saved_modules_again():
+    targets = dict(target_modules=["q_proj", "v_proj", "lm_head"])
+    request = dict(targets, modules_to_save=["q_proj", "norm", "head"])
+    model = _peft(llama.Model(llama.ModelArgs(**ARGS)), **request)
+    trainable, intentional = dict(tree_flatten(model.trainable_parameters())).keys(), model._unsloth_intentional_trainable_keys
+    for again in (request, targets, dict(target_modules=["v_proj"])):  # then as reloaded, naming no saved module
+        model = _peft(model, **again)
+        assert dict(tree_flatten(model.trainable_parameters())).keys() == trainable and model._unsloth_intentional_trainable_keys == intentional  # noqa: E501
+        assert model._unsloth_cpt_full_module_weight_keys == {"lm_head.weight"}
+        model.__dict__.pop("_unsloth_mlx_peft_request", None)
+    model._unsloth_reloaded_parameter_keys = model.__dict__.pop("_unsloth_intentional_trainable_keys")  # an MLX reload's record
+    assert dict(tree_flatten(_peft(model, **targets).trainable_parameters())).keys() == trainable
+    model.lm_head.freeze()
+    pytest.raises(TypeError, _peft, model, **targets).match("lm_head.*no adapter yet")  # a frozen snapshot covers no target
+
+
+def test_kept_wrapper_bases_are_not_saved_modules():
+    model = llama.Model(llama.ModelArgs(**ARGS)); model.model.linear = nn.Linear(4, 4)
+    for _ in range(2):  # the second call sees q_proj.linear inside its wrapper
+        model = _peft(model, target_modules=["q_proj"], modules_to_save=["linear"])
+        assert {k for k, _ in tree_flatten(model.trainable_parameters()) if "lora" not in k} == {"model.linear.weight", "model.linear.bias"}  # noqa: E501
+
+
 def test_kept_adapters_refuse_a_qat_scheme_their_base_cannot_simulate():
     model = llama.Model(llama.ModelArgs(**ARGS))
     nn.quantize(model, group_size=32, bits=4)

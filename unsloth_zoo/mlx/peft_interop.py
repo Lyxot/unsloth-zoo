@@ -739,6 +739,18 @@ def _peft_full_state_path(path, model_type=None):
     return path
 
 
+# Checked against torch PEFT; other families' mlx-lm loaders may rewrite weights at load (norm +1, multipliers).
+PEFT_EXPORT_VERIFIED_FAMILIES = ("llama", "qwen2")
+
+
+def _unverified_family_reason(model_type):
+    return (
+        f"PEFT export of this state is only verified for {', '.join(PEFT_EXPORT_VERIFIED_FAMILIES)} models, not "
+        f"{model_type or 'this model'}: its MLX loader may hold these weights in a form transformers reads "
+        "differently. Export the MLX adapter instead"
+    )
+
+
 def convert_mlx_dir_to_peft(src, dst, module_types=None, model_type=None):
     """Convert an mlx-lm / mlx-vlm adapter directory to a PEFT LoRA directory; model_type maps an mlx-vlm text
     decoder (`language_model.model.layers.N`) to the transformers module path of the same family."""
