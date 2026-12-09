@@ -4488,7 +4488,7 @@ class MLXTrainer:
         """HF-style AdamW decay filter: decay weights, skip bias and norms."""
         parts = [part.lower() for part in str(name).split(".") if part]
         leaf = parts[-1] if parts else str(name).lower()
-        if leaf == "bias":
+        if "bias" in leaf:   # as HF's pattern: routing biases (e_score_correction_bias) are not weights either
             return False
         # Cover RMSNorm/LayerNorm via "norm" + GPT-2 style ln_1/ln_2/ln_f.
         if any(_part_is_norm(part) for part in parts):

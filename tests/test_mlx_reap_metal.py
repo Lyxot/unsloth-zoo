@@ -108,14 +108,11 @@ def test_saliency_matches_router_math_and_pruned_checkpoint_reloads(tmp_path, mo
     expected = _qwen2_saliency(model, 0)
     (tmp_path / "pruned").mkdir()   # a folder holding an earlier, sharded checkpoint
     (tmp_path / "pruned" / "model-00002-of-00002.safetensors").write_bytes(b"stale")
-    (tmp_path / "pruned" / "model-backup.safetensors").write_bytes(b"kept")   # not a shard name
     model.train()
     model.model.layers[1].eval()
     _prune(model, report_path=str(tmp_path / "report.json"), save_directory=str(tmp_path / "pruned"))
     assert (model.training, model.model.layers[1].training) == (True, False)   # the merged save's eval() does not stick
     assert not (tmp_path / "pruned" / "model-00002-of-00002.safetensors").exists()
-    assert (tmp_path / "pruned" / "model-backup.safetensors").read_bytes() == b"kept"
-    (tmp_path / "pruned" / "model-backup.safetensors").unlink()   # mlx-lm's load_model reads every model*.safetensors
 
     np.testing.assert_allclose(model._unsloth_reap_saliency["model.layers.0.mlp"], expected, rtol=1e-4)
     kept = model._unsloth_reap_report["model.layers.0.mlp"]
@@ -289,17 +286,12 @@ def test_refuses_blocks_it_cannot_score(tmp_path, monkeypatch):
     assert (two.training, two.model.layers[0].training, two.model.layers[1].training) == (True, False, True)
 
     renorm = _model("qwen2_moe", QWEN2_MOE)
-    renorm._config = dict(QWEN2_MOE, norm_topk_prob=True)   # mlx-lm's Qwen2-MoE router skips it
+    renorm._config = dict(QWEN2_MOE, norm_topk_prob=True)   # built as mlx-lm's own loader builds it
     with pytest.raises(ValueError, match="does not renormalize"):
         _prune(renorm)
     with pytest.raises(ValueError, match="does not renormalize"):   # one token per batch too
         reap_prune(renorm, None, dataset=[[t] for t in range(1, 30, 3)], max_batch_tokens=1, sparsity=0.25)
     assert renorm.args.num_experts == 8
-
-    ernie = _model("qwen3_moe", QWEN3_MOE)
-    ernie._config = dict(QWEN3_MOE, model_type="ernie4_5_moe", moe_use_aux_free=True)
-    with pytest.raises(ValueError, match="e_score_correction_bias"):
-        _prune(ernie)
 
     klear = _model("qwen3_moe", QWEN3_MOE)
     klear.args.model_type = "Klear"   # rescales the routed sum per token
@@ -341,17 +333,126 @@ def test_merged_save_replaces_the_shards_of_an_earlier_checkpoint(tmp_path, monk
     for name in (*shards, "model.fp16.safetensors"):
         (tmp_path / name).write_bytes(b"old")
     model = _model("qwen3_moe", QWEN3_MOE)
-    source = tmp_path / "pruned"   # a REAP save: its provenance names that folder's experts only
+    with pytest.raises(ValueError, match="model.fp16.safetensors"):   # mlx-lm would load it beside the save
+        save_merged_model(model, None, tmp_path)
+    with pytest.raises(ValueError, match="model.fp16.safetensors"):
+        _prune(model, save_directory=str(tmp_path))
+    assert model.model.layers[0].mlp.gate.weight.shape[0] == 8
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([*shards, "model.fp16.safetensors"])
+    (tmp_path / "model.fp16.safetensors").unlink()
+    source = tmp_path / "pruned"   # a reloaded REAP save carries its provenance on
     source.mkdir()
     for name in ("unsloth_reap.json", "generation_config.json"):
-        (source / name).write_text("{}")
+        (source / name).write_text('{"kept_experts": {}}')
     model._src_path = str(source)
+    (tmp_path / "unsloth_reap.json").write_text('{"kept_experts": {"old": []}}')   # an earlier, different prune
     save_merged_model(model, None, tmp_path)   # one file, so both old shards go
-    assert (tmp_path / "generation_config.json").exists() and not (tmp_path / "unsloth_reap.json").exists()
-    assert sorted(p.name for p in tmp_path.glob("*.safetensors")) == ["model.fp16.safetensors", "model.safetensors"]
+    assert (tmp_path / "generation_config.json").exists()
+    assert (tmp_path / "unsloth_reap.json").read_text() == '{"kept_experts": {}}'
+    save_merged_model(model, None, source)
+    assert (source / "unsloth_reap.json").read_text() == '{"kept_experts": {}}'
+    assert sorted(p.name for p in tmp_path.glob("*.safetensors")) == ["model.safetensors"]
+    model._unsloth_reap_report = {"model.layers.0.mlp": [0, 2]}
+    model._unsloth_reap_source = "../pruned"   # a local source that no longer exists
+    save_merged_model(model, None, tmp_path / "plain")
+    assert json.loads((tmp_path / "plain" / "unsloth_reap.json").read_text()) == {
+        "source_model": "pruned", "kept_experts": {"model.layers.0.mlp": [0, 2]}}
+    model._unsloth_reap_report, model._src_path = None, str(tmp_path / "unpruned")
+    save_merged_model(model, None, tmp_path / "plain")   # an unpruned save over it drops the old record
+    assert not (tmp_path / "plain" / "unsloth_reap.json").exists()
     # A sharded save keeps every shard its index names.
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict(zip("ab", shards))}))
     for name in shards:
         (tmp_path / name).write_bytes(b"new")
     _drop_stale_shards(tmp_path)
-    assert sorted(p.name for p in tmp_path.glob("*.safetensors")) == sorted(["model.fp16.safetensors", *shards])
+    assert sorted(p.name for p in tmp_path.glob("*.safetensors")) == sorted(shards)
+
+
+class _Constant(nn.Module):   # every expert outputs its own index, so the block returns its weighted index sum
+    def __call__(self, x, inds):
+        return mx.broadcast_to(inds[..., None].astype(mx.float32), (*inds.shape, x.shape[-1]))
+
+
+ERNIE = dict(model_type="ernie4_5_moe", hidden_size=64, intermediate_size=128, max_position_embeddings=512,
+             num_attention_heads=4, num_key_value_heads=2, head_dim=16, num_hidden_layers=2, rms_norm_eps=1e-6,
+             vocab_size=128, rope_theta=1e4, use_bias=False, tie_word_embeddings=False, moe_num_experts=8,
+             moe_layer_start_index=0, moe_intermediate_size=32, moe_k=2, moe_num_shared_experts=0)
+
+
+def test_routers_follow_the_reference_implementations(tmp_path, monkeypatch):
+    import mlx_lm.utils
+    from unsloth_zoo.mlx.moe_reference import ensure_reference_moe
+    from unsloth_zoo.mlx.utils import save_merged_model
+
+    for model_type in ("qwen2_moe", "hunyuan_v1_moe", "ernie4_5_moe"):
+        ensure_reference_moe(model_type)
+    x = mx.random.normal((1, 5, 64))
+    hunyuan = dict(QWEN2_MOE, model_type="hunyuan_v1_moe", attention_bias=False, moe_topk=2, num_shared_expert=1,
+                   use_mixed_mlp_moe=True, use_qk_norm=True, use_cla=False, cla_share_factor=2, rope_theta=1e4,
+                   rope_scaling={"alpha": 1.0, "factor": 1.0, "type": "dynamic"})
+    assert not _model("hunyuan", hunyuan).cast_predicate("model.layers.0.mlp.gate.wg.weight")
+    for module, config, shared in (("qwen2_moe", dict(QWEN2_MOE, norm_topk_prob=True), "shared_expert"),
+                                   ("hunyuan", hunyuan, "shared_mlp")):
+        block = _model(module, config).model.layers[0].mlp
+        block[shared].down_proj.weight = mx.zeros_like(block[shared].down_proj.weight)
+        block.switch_mlp = _Constant()
+        weights = block.gate(x) if module == "qwen2_moe" else block.gate.wg(x)
+        top = np.argsort(-np.array(mx.softmax(weights, axis=-1)), axis=-1)[..., :2]
+        probs = np.take_along_axis(np.array(mx.softmax(weights, axis=-1)), top, axis=-1)
+        expected = (probs * top).sum(-1) / probs.sum(-1)
+        np.testing.assert_allclose(np.array(block(x))[..., 0], expected, rtol=1e-5)
+
+    ernie = _model("ernie4_5_moe", ERNIE)
+    bias = mx.random.normal((1, 8)) * 0.2
+    statics = {f"model.layers.{i}.mlp.moe_statics.e_score_correction_bias": bias for i in range(2)}
+    ernie.load_weights(list(ernie.sanitize(statics).items()), strict=False)
+    assert [ernie.cast_predicate(f"layers.0.mlp.{k}") for k in ("gate.weight", "moe_statics.b", "up.w")] == [0, 0, 1]
+    block = ernie.model.layers[0].mlp
+    statics_module = block.moe_statics
+    assert len(ernie.sanitize(statics)) == 2 and block.moe_statics is statics_module
+    switch = block.switch_mlp
+    block.switch_mlp = _Constant()
+    probs = np.array(mx.softmax(block.gate(x).astype(mx.float32), axis=-1))
+    top = np.argsort(-(probs + np.array(bias)), axis=-1)[..., :2]
+    picked = np.take_along_axis(probs, top, axis=-1)
+    np.testing.assert_allclose(np.array(block(x))[..., 0], (picked * top).sum(-1) / picked.sum(-1), rtol=1e-5)
+    block.switch_mlp = switch
+
+    monkeypatch.setattr(mlx_lm.utils, "create_model_card", lambda *a, **k: None)
+    _prune(ernie)
+    kept = ernie._unsloth_reap_report["model.layers.0.mlp"]
+    np.testing.assert_array_equal(np.array(block.moe_statics.e_score_correction_bias), np.array(bias)[:, kept])
+    save_merged_model(ernie, None, tmp_path)
+    reloaded, _ = mlx_lm.utils.load_model(tmp_path)
+    np.testing.assert_allclose(*(np.array(m(mx.array([[1, 2, 3]]))) for m in (reloaded, ernie)), atol=1e-5)
+    with pytest.raises(ValueError, match="moe_statics"):   # built as mlx-lm's own loader builds it
+        _prune(_model("ernie4_5_moe", dict(ERNIE, moe_use_aux_free=True)))
+
+
+def test_gpt_oss_loads_the_unquantized_transformers_layout():
+    from mlx.utils import tree_flatten, tree_map
+    from unsloth_zoo.mlx.moe_reference import ensure_reference_moe
+
+    ensure_reference_moe("gpt_oss")
+    model = _model("gpt_oss", dict(
+        model_type="gpt_oss", hidden_size=64, num_hidden_layers=2, intermediate_size=32, num_attention_heads=4,
+        num_key_value_heads=2, head_dim=16, num_local_experts=4, num_experts_per_tok=2, sliding_window=8,
+        vocab_size=128, rms_norm_eps=1e-5, rope_theta=150000, layer_types=["sliding_attention", "full_attention"]))
+    model.update(tree_map(lambda a: mx.random.normal(a.shape), model.parameters()))
+    mlx = dict(tree_flatten(model.parameters()))
+    hf = {k: v for k, v in mlx.items() if ".experts." not in k}
+    interleave = lambda gate, up: mx.stack([gate, up], axis=-1).reshape(*gate.shape[:-1], -1)
+    for i in range(2):
+        e = f"model.layers.{i}.mlp.experts"
+        hf[f"{e}.gate_up_proj"] = interleave(mlx[f"{e}.gate_proj.weight"].swapaxes(-1, -2),
+                                             mlx[f"{e}.up_proj.weight"].swapaxes(-1, -2))
+        hf[f"{e}.gate_up_proj_bias"] = interleave(mlx[f"{e}.gate_proj.bias"], mlx[f"{e}.up_proj.bias"])
+        hf[f"{e}.down_proj"] = mlx[f"{e}.down_proj.weight"].swapaxes(-1, -2)
+        hf[f"{e}.down_proj_bias"] = mlx[f"{e}.down_proj.bias"]
+    sanitized = model.sanitize(hf)
+    assert sorted(sanitized) == sorted(mlx)
+    from unsloth_zoo.mlx.utils import _MLX_GGUF_SOURCE_LAYOUTS
+    back = {k: v for k, (_, v) in _MLX_GGUF_SOURCE_LAYOUTS["gpt_oss"](mlx).items() if "down_proj" in k}
+    assert all(mx.array_equal(back[k], hf[k]).item() for k in back) and len(back) == 4
+    for key, value in mlx.items():
+        np.testing.assert_array_equal(np.array(sanitized[key]), np.array(value), err_msg=key)

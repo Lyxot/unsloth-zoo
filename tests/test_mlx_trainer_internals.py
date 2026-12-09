@@ -1268,6 +1268,7 @@ def test_adamw_weight_decay_uses_hf_bias_norm_filter():
         assert optimizer._kw["weight_decay"] == 0.0
     assert MLXTrainer._should_apply_weight_decay("layers.0.mlp.down_proj.weight")
     assert not MLXTrainer._should_apply_weight_decay("layers.0.mlp.down_proj.bias")
+    assert not MLXTrainer._should_apply_weight_decay("layers.1.mlp.moe_statics.e_score_correction_bias")
     assert not MLXTrainer._should_apply_weight_decay("layers.0.input_layernorm.weight")
     assert not MLXTrainer._should_apply_weight_decay("vision.blocks.0.norm1.weight")
 

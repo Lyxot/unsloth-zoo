@@ -17195,7 +17195,21 @@ def _inkling2_source_weights(weights):
     return out
 
 
+def _gpt_oss_source_weights(weights):
+    """llama.cpp reads a full-precision gpt-oss down projection under transformers' name and layout."""
+    out = {}
+    for key, value in weights.items():
+        name = key
+        if key.endswith("mlp.experts.down_proj.weight"):
+            name, value = key[: -len(".weight")], mx.contiguous(value.swapaxes(-1, -2))
+        elif key.endswith("mlp.experts.down_proj.bias"):
+            name = key[: -len(".bias")] + "_bias"
+        out[name] = (key, value)
+    return out
+
+
 _MLX_GGUF_SOURCE_LAYOUTS = {
+    "gpt_oss": _gpt_oss_source_weights,
     "inkling2": _inkling2_source_weights,
     "inkling2_loop": _inkling2_source_weights,
 }
@@ -18991,7 +19005,7 @@ def _copy_source_sidecars(src_path, path):
             continue
         if name in _PACKED_QUANT_SIDECARS:
             continue
-        if name == "unsloth_reap.json":   # describes only the folder reap_prune saved, as on torch
+        if name == "unsloth_reap.json":   # write_reap_provenance writes it
             continue
         if name.startswith("model-") or name.startswith("pytorch_model"):
             continue
@@ -19361,6 +19375,19 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
         )
 
 
+_SAVED_SHARD = re.compile(r"model(-\d{5}-of-\d{5})?\.safetensors")
+
+
+def _refuse_foreign_weights(path):
+    """mlx-lm loads every model*.safetensors in a folder; only the shard files a save writes may be replaced."""
+    foreign = sorted(p.name for p in Path(path).glob("model*.safetensors") if not _SAVED_SHARD.fullmatch(p.name))
+    if foreign:
+        raise ValueError(
+            f"Unsloth: {path} already holds {', '.join(foreign)}, which mlx-lm would load beside the saved "
+            "weights. Save to an empty folder, or move those files out first."
+        )
+
+
 def _drop_stale_shards(path):
     """Like transformers' save_pretrained: shards an earlier save left in this folder would shadow the new index."""
     index = Path(path) / "model.safetensors.index.json"
@@ -19368,7 +19395,7 @@ def _drop_stale_shards(path):
         return
     current = set(json.loads(index.read_text(encoding="utf-8"))["weight_map"].values())
     for shard in Path(path).iterdir():
-        if re.fullmatch(r"model(-\d{5}-of-\d{5})?\.safetensors", shard.name) and shard.name not in current:
+        if _SAVED_SHARD.fullmatch(shard.name) and shard.name not in current:
             shard.unlink()
 
 
@@ -19378,7 +19405,7 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
     fp16/bf16 for GGUF; quantize_unquantized is only set by merged_4bit, never inferred from dequantize=False
     (push_to_hub_merged's default, which must keep precision)."""
     from mlx_lm.utils import save_model, create_model_card, dequantize_model
-    from .reap import raise_if_partial_reap
+    from .reap import raise_if_partial_reap, write_reap_provenance
 
     raise_if_partial_reap(model)
     refuse_released_vision(model, "saving")
@@ -19386,6 +19413,7 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
         repack.restore_model(model)   # Fast Verify layouts are not a checkpoint format
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
+    _refuse_foreign_weights(path)
     restore_after_save = None
 
     model.eval()
@@ -19467,6 +19495,7 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
     # copy_model: never retry a local link the sidecar copy refused.
     from unsloth_zoo.llama_cpp import preserve_sentencepiece_tokenizer_assets
     preserve_sentencepiece_tokenizer_assets(tokenizer, path, copy_model=not (src_path and os.path.isdir(src_path)))
+    write_reap_provenance(model, path)
 
     hf_repo = getattr(model, "_hf_repo", None)
     try:

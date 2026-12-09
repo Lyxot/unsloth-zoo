@@ -6,8 +6,10 @@
 Same saliency, selection and calibration as Unsloth's torch ``reap_prune``; MLX installs ship
 without torch, so the calibration helpers are restated here."""
 
+import inspect
 import json
 import os
+from pathlib import Path
 import sys
 import time
 
@@ -33,8 +35,8 @@ _STATEFUL_LAYERS = (
     "that hand extra state to the next layer (GLM-5 / HY-V4 sparse-attention top-k indices, ZAYA "
     "router states, Kimi K3 attention residuals)."
 )
+# mlx-vlm's glm_moe_dsa hands top-k indices on and is refused by the layer-handoff check; mlx-lm's recomputes them.
 _REFUSED_MODEL_TYPES = {
-    "glm_moe_dsa": _STATEFUL_LAYERS,
     "glm5_next": _STATEFUL_LAYERS,
     "glm5_next_text": _STATEFUL_LAYERS,
     "hy_v4": _STATEFUL_LAYERS,
@@ -123,6 +125,17 @@ def _expert_leading(module, num_experts):
         for m in _walk(module)
         for v in _arrays(m).values()
     )
+
+
+def _stacked_child(module, num_experts):
+    try:
+        params = [p for p in inspect.signature(module.__call__).parameters.values()
+                  if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    except (TypeError, ValueError):
+        return None
+    if len(params) < 3:
+        return None
+    return next((k for k, c in _children(module) if _expert_leading(c, num_experts)), None)
 
 
 def _walk(module):
@@ -363,6 +376,16 @@ class _CaptureLayer:
         return out
 
 
+def _text_forward(model, input_ids):
+    # mlx-vlm wrappers such as Mistral 3 take pixel_values and mask positionally.
+    try:
+        params = inspect.signature(model.__call__).parameters.values()
+    except (TypeError, ValueError):
+        params = ()
+    images = {p.name: None for p in params if p.name in ("pixel_values", "mask") and p.default is p.empty}
+    return model(input_ids, **images)
+
+
 def _capture_inputs(model, layers, input_ids):
     """Embedding output and per-layer call arguments. The whole model runs, since VLM wrappers
     compute position ids (M-RoPE) above the decoder stack."""
@@ -372,7 +395,7 @@ def _capture_inputs(model, layers, input_ids):
     for i, layer in enumerate(originals):
         layers[i] = _CaptureLayer(layer, i, capture)
     try:
-        model(input_ids)
+        _text_forward(model, input_ids)
     except _StopForward:
         pass
     finally:
@@ -491,8 +514,8 @@ class _BlockTap(nn.Module):
                 raise ValueError(
                     f"Unsloth: REAP cannot prune {self._block_name} on MLX: the config sets "
                     "`norm_topk_prob = true`, but the MLX router does not renormalize its top-k weights "
-                    "(mlx-lm's Qwen2-MoE and HunYuan skip it), so it would score other weights than "
-                    "the checkpoint uses."
+                    "(mlx-lm's own loader builds Qwen2-MoE and HunYuan that way), so it would score other "
+                    "weights than the checkpoint uses. Load it with Unsloth's `from_pretrained`."
                 )
         self.total += np.array(total, dtype = np.float64)
         self.count += np.array(count, dtype = np.float64)
@@ -525,10 +548,11 @@ def _is_property(module, key):
 def _prune_block(block, experts, router, retained, num_experts):
     index = mx.array(retained, dtype = mx.int32)
     kept = len(retained)
-    # Experts on dim 0; anything per expert inside the router (on dim 0 or -1); the block's own biases.
+    # Experts on dim 0; per expert router arrays (dim 0 or -1); block routing biases, incl. ERNIE's moe_statics.
     targets = [(m, False, None) for m in _walk(experts)]
     targets += [(m, True, None) for m in _walk(router)]
-    targets.append((block, False, _BLOCK_EXPERT_ARRAYS))
+    seen = {id(m) for m, _, _ in targets}
+    targets += [(m, True, _BLOCK_EXPERT_ARRAYS) for m in _walk(block) if id(m) not in seen]
     for module, last_axis, only in targets:
         for name, value in _arrays(module).items():
             if only is not None and name not in only or not value.ndim:
@@ -586,7 +610,7 @@ def _check_causal(model, sample):
     other = ids[0] if ids[0] != ids[-1] else (ids[-1] - 1 if ids[-1] > 0 else 1)
     logits = []
     for row in (ids, ids[:-1] + [other]):
-        out = model(mx.array([row]))
+        out = _text_forward(model, mx.array([row]))
         out = getattr(out, "logits", out)
         logits.append((out[0] if isinstance(out, (tuple, list)) else out)[:, :-1].astype(mx.float32))
     if not mx.allclose(*logits, rtol = 1e-3, atol = 1e-4).item():
@@ -640,8 +664,11 @@ def reap_prune(
             "adapters first (`unsloth_zoo.mlx.utils.fuse_lora_adapters(model)`)."
         )
     from .loader import _refuse_offloaded
+    from .utils import _refuse_foreign_weights
 
     _refuse_offloaded(model, "REAP pruning", needs_vision = False)
+    if save_directory is not None:
+        _refuse_foreign_weights(save_directory)   # before pruning, so a refused folder leaves the model intact
     layout = _parallel_layout(model)
     if layout:
         # Each rank holds a slice of the experts or of the layers.
@@ -667,11 +694,12 @@ def reap_prune(
             )
         if _get(config, "zero_expert_num"):
             raise ValueError("Unsloth: REAP does not support MoE routers with zero (identity) experts.")
-        if _get(config, "model_type") == "ernie4_5_moe" and _get(config, "moe_use_aux_free"):
+        if (_get(config, "model_type") == "ernie4_5_moe" and _get(config, "moe_use_aux_free")
+                and not any("moe_statics" in m for _, m in model.named_modules())):
             raise ValueError(
-                "Unsloth: REAP cannot prune this ERNIE 4.5 MoE model on MLX: mlx-lm drops the "
-                "`e_score_correction_bias` its router selects experts with (`moe_use_aux_free`), so "
-                "it would score other experts than the checkpoint uses."
+                "Unsloth: REAP cannot prune this ERNIE 4.5 MoE model: it was built without the "
+                "`moe_statics` routing bias its router selects experts with (`moe_use_aux_free`), as "
+                "mlx-lm's own loader builds it. Load it with Unsloth's `from_pretrained`."
             )
     normalized = _asks_normalized(model, configs)
     num_experts = _first_attr(configs, _NUM_EXPERTS_KEYS)
@@ -705,10 +733,10 @@ def reap_prune(
                 f"{layer_names[id(layer)]} has {len(moes)} (e.g. separate text and vision experts)."
             )
         if moes:
-            if not moes[0][0]:
+            if not moes[0][0] and _stacked_child(moes[0][3], num_experts) is None:
                 raise ValueError(
                     f"Unsloth: REAP cannot score {layer_names[id(layer)]}: its router and experts sit "
-                    "on the decoder layer itself rather than in an MoE block."
+                    "on the decoder layer itself and its experts module does not take the router's weights."
                 )
             _check_weights(moes[0][3], moes[0][4], layer_names[id(moes[0][1])])
 
@@ -793,9 +821,14 @@ def reap_prune(
             if moes:
                 path, block, key, experts, router = moes[0]
                 block_name = layer_names[id(block)]
-                parent, _, attr = path.rpartition(".")
-                parent = layer if not parent else dict(layer.named_modules())[parent]
-                tap = _BlockTap(block, key, num_experts, block_name, normalized)
+                if path:
+                    parent, _, attr = path.rpartition(".")
+                    parent, tapped = layer if not parent else dict(layer.named_modules())[parent], block
+                    tap = _BlockTap(block, key, num_experts, block_name, normalized)
+                else:
+                    # Gemma 4: experts(x, indices, weights) returns the weighted sum, so it is the block to tap.
+                    parent, attr, tapped = layer, key, experts
+                    tap = _BlockTap(experts, _stacked_child(experts, num_experts), num_experts, block_name, normalized)
                 setattr(parent, attr, tap)
                 try:
                     for b in range(len(batches)):
@@ -805,7 +838,7 @@ def reap_prune(
                         except _StopForward:
                             pass
                 finally:
-                    setattr(parent, attr, block)
+                    setattr(parent, attr, tapped)
                 if not tap.count.sum():
                     raise RuntimeError(f"Unsloth: REAP saw no tokens reach {block_name}'s experts.")
                 scores = tap.mean()
@@ -852,20 +885,15 @@ def reap_prune(
                 setattr(module, key, kept_count)
     model._unsloth_reap_report = report
     model._unsloth_reap_saliency = saliencies
+    model._unsloth_reap_source = _public_source(getattr(model, "_hf_repo", None) or getattr(model, "_src_path", None))
     if save_directory is not None:
         from .utils import save_merged_model
 
         save_directory = os.path.abspath(save_directory)
-        # The Hub id, not the snapshot folder the loader read it from; a local folder by name only.
-        source_model = getattr(model, "_hf_repo", None) or getattr(model, "_src_path", None)
-        if source_model and os.path.exists(str(source_model)):
-            source_model = os.path.basename(os.path.normpath(str(source_model)))
         try:
             save_merged_model(model, tokenizer, save_directory)
         finally:
             _restore_modes(modes)   # the merged save switches the model to eval
-        with open(os.path.join(save_directory, REAP_PROVENANCE_FILE), "w", encoding = "utf-8") as f:
-            json.dump({"source_model": source_model, "kept_experts": report}, f, indent = 1)
         # Later saves, merges and adapters build on the pruned copy, as torch repoints _name_or_path.
         model._src_path = model._hf_repo = save_directory
         model._unsloth_base_revision = model._unsloth_base_commit_hash = None
@@ -879,6 +907,32 @@ def reap_prune(
         f"in {time.time() - start:.1f}s."
     )
     return model
+
+
+def _public_source(source):
+    """A Hub id as is; a local path by its folder name only, since the saved folder may be pushed."""
+    path = str(source or "")
+    if path and (os.path.isabs(path) or os.path.exists(path) or path.startswith((".", "~")) or path.count("/") > 1):
+        return os.path.basename(os.path.normpath(path))
+    return source
+
+
+def write_reap_provenance(model, path):
+    """Every merged save records a pruned model's kept experts, from its prune or the folder it was loaded from."""
+    from .utils import _asset_link_stays_in_the_model
+
+    report = getattr(model, "_unsloth_reap_report", None)
+    src = getattr(model, "_unsloth_reap_source", None) if report else getattr(model, "_src_path", None)
+    if report:
+        record = json.dumps({"source_model": _public_source(src), "kept_experts": report}, indent = 1).encode()
+    else:
+        loaded = Path(str(src), REAP_PROVENANCE_FILE) if src else None
+        keep = loaded is not None and loaded.is_file() and _asset_link_stays_in_the_model(loaded, src)
+        record = loaded.read_bytes() if keep else None
+    target = Path(path, REAP_PROVENANCE_FILE)
+    target.unlink(missing_ok = True)   # never written through a link
+    if record is not None:
+        target.write_bytes(record)
 
 
 def raise_if_unsaved_reap(model):

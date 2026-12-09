@@ -60,6 +60,7 @@ from .compile import (
 from .attention import install_fused_attention, install_quantized_attention
 from unsloth_zoo.lora_init_seed import seed_default_lora_init
 from .inference import inference_scopes
+from .moe_reference import ensure_reference_moe
 
 _vlm_model_types_cache = None
 _VLM_MODALITY_CONFIG_FIELDS = ("vision_config", "audio_config", "dflash_config")
@@ -10391,6 +10392,7 @@ class FastMLXModel:
                 vlm_config_override_data = dict(config_data)
         # Before any routing below: an aliased family resolves to mlx-vlm only once its alias is installed.
         _ensure_mlx_vlm_family_alias(config_data.get("model_type", ""))
+        ensure_reference_moe(config_data.get("model_type", ""))
 
         # bitsandbytes-quantized repos store NF4 weights MLX cannot read; if the real bitsandbytes is importable,
         # dequantize to fp16 and reload a clean copy so MLX re-quantizes it to 4-bit, else fall back to a clear,
@@ -11069,6 +11071,7 @@ class FastMLXModel:
 
         model_type = config_data.get("model_type", "")
         _ensure_qwen4_mlx_lm_layout(model_type)
+        ensure_reference_moe(model_type)
         _keep_qwen4_ngram_tables_resident(model_type)
 
         is_vlm = False
