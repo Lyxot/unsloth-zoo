@@ -114,6 +114,8 @@ _PEFT_NEUTRAL_KEYS = {
     "eva_config",
     "qalora_group_size",
     "megatron_core",
+    # Unsloth Studio records how the run trained; it changes nothing the adapter computes.
+    "unsloth_training_method",
 }
 _PEFT_REJECTED_KEYS = {
     "target_parameters": "expert-parameter (MoE) LoRA is not supported on "
@@ -138,8 +140,9 @@ def _is_empty(value):
     return value in (None, False, 0, 0.0, "", "none") or value == [] or value == {}
 
 
-def normalize_peft_adapter_config(cfg, adapter_dir=None):
-    """Validate a PEFT LoraConfig dict for MLX import; raise ValueError naming the first unsupported field."""
+def normalize_peft_adapter_config(cfg, adapter_dir=None, inference=False):
+    """Validate a PEFT LoraConfig dict for MLX import; raise ValueError naming the first unsupported field.
+    ``inference`` admits what only training would read differently: DoRA dropout and trained base biases."""
     peft_type = cfg.get("peft_type", "")
     if str(getattr(peft_type, "value", peft_type)).upper() != "LORA":
         raise ValueError(
@@ -153,8 +156,11 @@ def normalize_peft_adapter_config(cfg, adapter_dir=None):
             f"Unsloth MLX: task_type={task_type!r} adapters cannot be "
             "imported; the MLX backend serves CAUSAL_LM only."
         )
-    _reject_dora_dropout(cfg)
-    if cfg.get("bias") not in (None, "none"):
+    if not inference:
+        _reject_dora_dropout(cfg)
+    if cfg.get("bias") not in (None, "none") and not (
+        inference and cfg.get("bias") in ("all", "lora_only")
+    ):
         raise ValueError(
             "Unsloth MLX: PEFT LoRA bias terms (bias="
             f"{cfg.get('bias')!r}) are not supported on the MLX backend."
@@ -220,6 +226,8 @@ def group_peft_lora_pairs(tensors, cfg=None):
     """Split raw PEFT tensors into (pairs, full_state, rejected)."""
     cfg = cfg or {}
     m2s_paths = set(cfg.get("modules_to_save") or [])
+    # peft's bias="all" saves every parameter whose name holds "bias" (Qwen3.5's dt_bias too).
+    trained_bias = cfg.get("bias") in ("all", "lora_only")
 
     def _m2s_hit(cand):
         for m2s in m2s_paths:
@@ -234,13 +242,12 @@ def group_peft_lora_pairs(tensors, cfg=None):
     full_state = {}
     rejected = {}
     for key, tensor in tensors.items():
-        if re.match(
+        emb = re.match(
             rf"^{re.escape(_PEFT_PREFIX)}(.+)\.lora_embedding_(A|B)$", key
-        ):
-            rejected[key] = (
-                "embedding LoRA, which this converter does not support; "
-                "retrain without the embedding in target_modules"
-            )
+        )
+        if emb is not None:
+            # lora_embedding_A is (r, num_embeddings) and _B (dim, r): the linear layout.
+            pairs.setdefault(emb.group(1), {"kind": "embedding"})[emb.group(2)] = tensor
             continue
         mag = re.match(
             rf"^{re.escape(_PEFT_PREFIX)}(.+)\.lora_magnitude_vector(?:\.weight)?$",
@@ -256,10 +263,16 @@ def group_peft_lora_pairs(tensors, cfg=None):
             pairs.setdefault(m.group(1), {})[m.group(2)] = tensor
             continue
         fs = re.match(
-            rf"^{re.escape(_PEFT_PREFIX)}(.+)\.(weight|bias)$", key
+            rf"^{re.escape(_PEFT_PREFIX)}(.+)\.(weight|\w*bias\w*)$", key
         )
-        if fs is not None:
+        if fs is not None and (fs.group(2) in ("weight", "bias") or trained_bias):
             fs_path, tname = fs.group(1), fs.group(2)
+            if "bias" in tname and trained_bias:
+                fs_path = fs_path.removesuffix(".base_layer")
+                if _m2s_hit(fs_path) is None:
+                    full_state.setdefault(fs_path, {})[tname] = tensor
+                    full_state[fs_path].setdefault("__origin__", "bias")
+                    continue
             if fs_path.endswith(".base_layer"):
                 fs_path = fs_path[: -len(".base_layer")]
                 if not _is_auto_saved_module_path(fs_path):
@@ -275,6 +288,10 @@ def group_peft_lora_pairs(tensors, cfg=None):
                 _idx = fs_path.find(_marker)
                 if _idx > 0 and _m2s_hit(fs_path[:_idx]) is not None:
                     _rem = fs_path[_idx + len(_marker):].lstrip(".")
+                    if _rem and "." in _rem and "bias" in tname and trained_bias:
+                        # bias="all" also saves the wrapper's own copies; the canonical snapshot has them.
+                        fs_path = None
+                        break
                     if _rem and "." in _rem:
                         rejected[key] = (
                             "wrapper-internal duplicate of a composite "
@@ -323,7 +340,7 @@ def group_peft_lora_pairs(tensors, cfg=None):
             rejected[f"{_PEFT_PREFIX}{path}.lora_*"] = (
                 "incomplete lora_A/lora_B pair"
             )
-    _linear_pairs = {p for p, v in pairs.items() if "A" in v}
+    _linear_pairs = {p for p, v in pairs.items() if "A" in v and v.get("kind") != "embedding"}
     if has_mag and has_mag != _linear_pairs:
         rejected[f"{_PEFT_PREFIX}<mixed>.lora_magnitude_vector"] = (
             "magnitudes present on only some modules; peft DoRA is all-or-"
@@ -413,6 +430,14 @@ def convert_peft_dir_to_mlx(src, dst, base_config):
     ranks, scales = {}, {}
     fs_origins = {}
     _base_ties = _config_ties_word_embeddings(base_config)
+    _emb_pairs = sorted(p for p, v in pairs.items() if v.get("kind") == "embedding")
+    if _emb_pairs and (_base_ties or float(cfg.get("lora_dropout") or 0.0)):
+        # mlx-lm's LoRAEmbedding adds its delta to a tied output head and drops it out; peft does neither.
+        raise ValueError(
+            f"Unsloth MLX: {_emb_pairs} are embedding LoRA "
+            f"{'on a tied embedding' if _base_ties else 'with lora_dropout'}, which an mlx-lm adapter "
+            "directory cannot represent."
+        )
     if _base_ties:
         _m2s_emb = sorted(
             p for p, v in full_state.items()
@@ -447,7 +472,10 @@ def convert_peft_dir_to_mlx(src, dst, base_config):
                 raise ValueError(f"Unsloth MLX: {_err}.")
             continue
         fs_origins[path] = entries["__origin__"]
-        _kp = f"{path}.linear" if path in pairs else path
+        _kp = (
+            f"{path}.{'embedding' if pairs[path].get('kind') == 'embedding' else 'linear'}"
+            if path in pairs else path
+        )
         for tname, tensor in entries.items():
             if tname == "__origin__":
                 continue
@@ -650,6 +678,35 @@ _TIED_FULL_STATE_REASON = (
 
 def _leaf_in(path, names):
     return path.rsplit(".", 1)[-1] in names
+
+
+_VISION_TOWER_NAMES = ("visual", "vision_model", "vision_tower")
+
+
+def resolve_adapter_module_path(path, names):
+    """The module in ``names`` an adapter's module name means across Hugging Face, mlx-lm and mlx-vlm layouts:
+    the exact name, else the only one equal to it once ``model`` components are dropped and vision-tower names
+    unified, else the only one that is it under ``language_model`` (a text model's adapter on an mlx-vlm wrapper).
+    None when nothing or more than one matches."""
+    names = list(names)
+    if path in names:
+        return path
+
+    def _plain(name):
+        return tuple(
+            "vision_tower" if part in _VISION_TOWER_NAMES else part
+            for part in name.split(".") if part != "model"
+        )
+
+    want = _plain(path)
+    plain = [(_plain(name), name) for name in names]
+    for hits in (
+        [name for parts, name in plain if parts == want],
+        [name for parts, name in plain if parts == ("language_model",) + want],
+    ):
+        if hits:
+            return hits[0] if len(hits) == 1 else None
+    return None
 
 
 def _is_auto_saved_module_path(path):

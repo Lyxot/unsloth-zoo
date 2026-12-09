@@ -15041,6 +15041,11 @@ def _save_adapter_artifacts(model, path, tensors, adapter_config=None):
             "save_trainable_adapters() at the public entry point."
         )
     _fs_map = dict(getattr(model, "_unsloth_full_state_modules", None) or {})
+    if "bias" in _fs_map.values():
+        raise ValueError(
+            "Unsloth MLX: this model carries a PEFT adapter's trained base biases, attached "
+            "for inference; an MLX adapter cannot record them, so it is not saved."
+        )
     if _fs_map:
         _by_name = dict(model.named_modules())
         tensors = dict(tensors)
@@ -20567,8 +20572,9 @@ def normalize_peft_adapter_config(cfg, adapter_dir=None):
     return _impl(cfg, adapter_dir=adapter_dir)
 
 
-def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
-    """Attach PEFT LoRA onto a live MLX model; all-or-nothing, never partially applied."""
+def attach_and_bind_peft_adapter(model, adapter_dir, cfg, inference = False):
+    """Attach PEFT LoRA onto a live MLX model; all-or-nothing, never partially applied. ``inference`` admits
+    what only training reads differently (DoRA dropout, trained base biases)."""
     from unsloth_zoo.mlx.peft_interop import (
         PEFT_WEIGHTS_FILE,
         _EMBEDDING_LEAF_NAMES,
@@ -20580,15 +20586,24 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
         _raise_rejected,
         _reject_dora_dropout,
         group_peft_lora_pairs,
+        resolve_adapter_module_path,
     )
     import mlx.core as mx
     import mlx.nn as nn
-    from mlx_lm.tuner.lora import LoRALinear
+    from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear
 
     if not cfg.get("_unsloth_peft_import"):
         from unsloth_zoo.mlx.peft_interop import normalize_peft_adapter_config
-        cfg = normalize_peft_adapter_config(dict(cfg), adapter_dir=adapter_dir)
-    _reject_dora_dropout(cfg)
+        cfg = normalize_peft_adapter_config(
+            dict(cfg), adapter_dir=adapter_dir, inference=inference,
+        )
+    if not inference:
+        _reject_dora_dropout(cfg)
+        if cfg.get("bias") not in (None, "none"):
+            raise ValueError(
+                f"Unsloth MLX: PEFT bias={cfg.get('bias')!r} trains base biases, which MLX LoRA "
+                "training does not; only an inference attach reads them."
+            )
     use_dora = bool(cfg.get("use_dora"))
     if use_dora:
         from mlx_lm.tuner.dora import DoRALinear
@@ -20603,7 +20618,8 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
         )
     by_name = dict(model.named_modules())
     linear_types = (nn.Linear, nn.QuantizedLinear)
-    dropout = float(cfg.get("lora_dropout") or 0.0)
+    # Replies are served whatever mode the model is in.
+    dropout = 0.0 if inference else float(cfg.get("lora_dropout") or 0.0)
     unmatched = []
     module_scales = {}
     module_ranks = {}
@@ -20612,15 +20628,38 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
         t for t in (nn.Embedding, nn.QuantizedEmbedding) if t is not None
     )
     tied_embeddings = _model_ties_output_to_embedding(model, by_name)
-    for path in sorted(pairs):
-        a, b = pairs[path]["A"], pairs[path]["B"]
+    # Adapter names in the model's own layout; two that land on one module cannot both bind.
+    live_paths = {}
+    for source in sorted(pairs):
+        live = resolve_adapter_module_path(source, by_name) or source
+        if live in live_paths:
+            unmatched.append(f"{source} (lands on {live}, as {live_paths[live]} does)")
+        else:
+            live_paths[live] = source
+    live_state = {}
+    for source in sorted(full_state):
+        live = resolve_adapter_module_path(source, by_name) or source
+        if live in live_state:
+            unmatched.append(f"{source} (lands on {live}, as another full-state entry does)")
+        else:
+            live_state[live] = full_state[source]
+    full_state = live_state
+    for path, path_in_file in sorted(live_paths.items()):
+        a, b = pairs[path_in_file]["A"], pairs[path_in_file]["B"]
         rank = int(a.shape[0])
         if int(b.shape[1]) != rank:
             unmatched.append(f"{path} (lora_A rank {rank} != lora_B rank {int(b.shape[1])})")
             continue
+        embedding = pairs[path_in_file].get("kind") == "embedding"
         module = by_name.get(path)
+        if embedding and (use_dora or tied_embeddings or dropout):
+            # mlx-lm's LoRAEmbedding also adds its delta to a tied output head, which peft does not, and a
+            # saved training checkpoint keeps one dropout for every wrapper, while peft has none here.
+            why = "with DoRA" if use_dora else "on a tied embedding" if tied_embeddings else "with lora_dropout"
+            unmatched.append(f"{path} (embedding LoRA {why})")
+            continue
         # Exact types only: Linear subclasses misbehave inside LoRALinear.
-        if module is None or type(module) not in linear_types:
+        if module is None or type(module) not in (emb_types if embedding else linear_types):
             found = type(module).__name__ if module is not None else "no module"
             unmatched.append(
                 f"{path} ({found}; the base model's MLX module tree names "
@@ -20628,8 +20667,8 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
                 "unsupported linear variant)"
             )
             continue
-        scale = _effective_scale(cfg, path, rank)
-        mag = pairs[path].get("M")
+        scale = _effective_scale(cfg, path_in_file, rank)
+        mag = pairs[path_in_file].get("M")
         if use_dora and mag is None:
             unmatched.append(f"{path} (use_dora set but magnitude missing)")
             continue
@@ -20641,8 +20680,9 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
                 module, r=rank, dropout=dropout, scale=scale
             )
         else:
-            wrapped = LoRALinear.from_base(
-                module, r=rank, dropout=dropout, scale=scale
+            # peft applies no dropout to an embedding's delta.
+            wrapped = (LoRAEmbedding if embedding else LoRALinear).from_base(
+                module, r=rank, dropout=0.0 if embedding else dropout, scale=scale
             )
         lora_a, lora_b = a.T, b.T
         if wrapped.lora_a.shape != lora_a.shape:
@@ -20715,7 +20755,8 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
             else:
                 unmatched.append(f"{path} (full-state target missing)")
             continue
-        if isinstance(module, (nn.QuantizedLinear, nn.QuantizedEmbedding)):
+        # A bias is never quantized, so a quantized module takes a trained one as it is.
+        if isinstance(module, (nn.QuantizedLinear, nn.QuantizedEmbedding)) and origin != "bias":
             unmatched.append(
                 f"{path} (a quantized base cannot verify or accept a "
                 "full-module snapshot; exclude the module from "
@@ -20764,9 +20805,10 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
     # peft replaces the ENTIRE module, so a truncated snapshot keeps base state.
     from mlx.utils import tree_flatten as _tree_flatten
     for _name in sorted(set(cfg.get("modules_to_save") or [])):
+        _live_name = resolve_adapter_module_path(_name, by_name)
         for _parent_path, _parent in by_name.items():
             # Raw endswith, matching peft's selection (["head"] wraps lm_head).
-            if not _parent_path.endswith(_name):
+            if not _parent_path.endswith(_name) and _parent_path != _live_name:
                 continue
             for _k, _v in _tree_flatten(_parent.parameters()):
                 _tname = _k.rsplit(".", 1)[-1]

@@ -68,6 +68,20 @@ def base_dir(tmp_path_factory):
     return str(path)
 
 
+@pytest.fixture(scope="module")
+def biased_base_dir(tmp_path_factory):
+    path = tmp_path_factory.mktemp("tiny-llama-biased")
+    config = transformers.LlamaConfig(
+        vocab_size=VOCAB, hidden_size=HIDDEN, intermediate_size=128,
+        num_hidden_layers=LAYERS, num_attention_heads=4, num_key_value_heads=2,
+        max_position_embeddings=128, tie_word_embeddings=False,
+        attention_bias=True, mlp_bias=True,
+    )
+    torch.manual_seed(0)
+    transformers.LlamaForCausalLM(config).save_pretrained(path, safe_serialization=True)
+    return str(path)
+
+
 def _make_peft_adapter(base_dir, out, dtype=torch.float32,
                        save_embedding_layers=False, mutate=None, **lora_kwargs):
     model = transformers.LlamaForCausalLM.from_pretrained(base_dir, dtype=dtype)
@@ -333,6 +347,8 @@ def test_attach_normalizes_raw_config(tmp_path, base_dir):
      (8, HIDDEN), "decoder.blocks"),
     ("base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight",
      (HIDDEN + 8, 8), "out-dim"),
+    # Another layout's name for a module the file already adapts.
+    ("base_model.model.layers.0.self_attn.q_proj.lora_A.weight", (8, HIDDEN), "lands on"),
 ])
 def test_attach_rejects_bad_tensors(tmp_path, base_dir, key, shape, match):
     peft_dir = str(tmp_path / "peft")
@@ -340,7 +356,7 @@ def test_attach_rejects_bad_tensors(tmp_path, base_dir, key, shape, match):
 
     def mutate(tensors):
         tensors[key] = torch.zeros(*shape)
-        if "decoder.blocks" in key:  # give the alien path a complete pair
+        if "lora_A" in key:  # give the alien path a complete pair
             tensors[key.replace("lora_A", "lora_B")] = torch.zeros(HIDDEN, 8)
 
     from safetensors.torch import save_file
@@ -738,25 +754,101 @@ def test_mixed_lora_dora_save_refused(tmp_path, base_dir):
             saver(model, str(tmp_path / "x"))
 
 
-def test_embedding_lora_is_refused(tmp_path, base_dir):
+def test_embedding_lora_matches_peft(tmp_path, base_dir):
     peft_dir = str(tmp_path / "peft")
-    _make_peft_adapter(
-        base_dir, peft_dir, target_modules=["q_proj", "embed_tokens"],
-        save_embedding_layers="auto",
+    wrapped, cfg = _make_peft_adapter(
+        base_dir, peft_dir, target_modules=["q_proj", "embed_tokens"], save_embedding_layers=True,
     )
-    assert any("lora_embedding_A" in k for k in st_load_file(
-        os.path.join(peft_dir, PEFT_WEIGHTS_FILE)
-    ))
-    with pytest.raises(ValueError, match="does not support"):
-        convert_peft_dir_to_mlx(
-            peft_dir, str(tmp_path / "mlx"),
-            json.load(open(os.path.join(base_dir, "config.json"))),
-        )
+    wrapped.eval()
+    model, _ = load_model(Path(base_dir))
+    assert attach_and_bind_peft_adapter(model, peft_dir, cfg) == LAYERS + 1
+    np.testing.assert_allclose(_mlx_logits(model), _peft_logits(wrapped), atol=2e-4)
     from unsloth_zoo.mlx.loader import FastMLXModel
-    with pytest.raises(ValueError, match="does not support"):
-        FastMLXModel.from_pretrained(
-            peft_dir, load_in_4bit=False, max_seq_length=64,
-        )
+    mlx_dir = str(tmp_path / "mlx")
+    convert_peft_dir_to_mlx(peft_dir, mlx_dir, json.load(open(os.path.join(base_dir, "config.json"))))
+    for source in (peft_dir, mlx_dir):
+        loaded, _ = FastMLXModel.from_pretrained(source, load_in_4bit=False, max_seq_length=64)
+        # The loader serves in half precision, as the converted-directory loop does.
+        np.testing.assert_allclose(_mlx_logits(loaded), _peft_logits(wrapped), atol=5e-3)
+    # A training checkpoint keeps one dropout for every wrapper; peft drops out no embedding.
+    with pytest.raises(ValueError, match="embedding LoRA with lora_dropout"):
+        attach_and_bind_peft_adapter(load_model(Path(base_dir))[0], peft_dir, {**cfg, "lora_dropout": 0.1})
+    assert attach_and_bind_peft_adapter(
+        load_model(Path(base_dir))[0], peft_dir, {**cfg, "lora_dropout": 0.1}, inference=True
+    ) == LAYERS + 1
+
+
+def test_inference_attach_reads_other_layouts_dropout_and_trained_biases(tmp_path, biased_base_dir):
+    def nudge(model):
+        for name, param in model.named_parameters():
+            if name.endswith(".bias"):
+                param.add_(0.1)
+
+    peft_dir = str(tmp_path / "peft")
+    wrapped, cfg = _make_peft_adapter(
+        biased_base_dir, peft_dir, bias="all", mutate=nudge, use_dora=True, lora_dropout=0.1,
+    )
+    cfg["unsloth_training_method"] = "lora"
+    wrapped.eval()
+    model, _ = load_model(Path(biased_base_dir))
+    with pytest.raises(ValueError, match="different training-mode"):
+        attach_and_bind_peft_adapter(model, peft_dir, cfg)
+    base_bias = load_model(Path(biased_base_dir))[0].model.layers[1].mlp.up_proj.bias
+    model, _ = load_model(Path(biased_base_dir))
+    # Mounted the way a loaded mlx-vlm wrapper holds its text model, left in training mode.
+    outer = nn.Module()
+    outer.language_model = model
+    attach_and_bind_peft_adapter(outer, peft_dir, cfg, inference=True)
+    np.testing.assert_allclose(_mlx_logits(model), _peft_logits(wrapped), atol=2e-4)
+    assert hasattr(model.model.layers[1].self_attn.v_proj, "m")
+    from unsloth_zoo.mlx.utils import save_lora_adapters
+    with pytest.raises(ValueError, match="trained base biases"):
+        save_lora_adapters(outer, str(tmp_path / "saved"))
+    model, _ = load_model(Path(biased_base_dir))
+    nn.quantize(model, group_size=64, bits=4)
+    attach_and_bind_peft_adapter(model, peft_dir, cfg, inference=True)
+    assert mx.allclose(model.model.layers[1].mlp.up_proj.bias, base_bias + 0.1, atol=1e-6).item()
+    wrapped_q = model.model.layers[1].self_attn.q_proj.linear
+    assert isinstance(wrapped_q, nn.QuantizedLinear) and not mx.array_equal(
+        wrapped_q.bias, load_model(Path(biased_base_dir))[0].model.layers[1].self_attn.q_proj.bias
+    ).item()
+
+
+def test_trained_biases_group_by_peft_rules():
+    from unsloth_zoo.mlx.peft_interop import group_peft_lora_pairs
+
+    t = torch.zeros(4)
+    keys = ("model.layers.0.linear_attn.dt_bias", "model.layers.0.mlp.up_proj.bias",
+            "model.layers.0.mlp.modules_to_save.default.up_proj.bias")
+    tensors = {f"base_model.model.{key}": t for key in keys}
+    _, full_state, rejected = group_peft_lora_pairs(tensors, {"bias": "all", "modules_to_save": ["mlp"]})
+    # bias="all" saves every *bias* parameter, and a modules_to_save wrapper's own copies too.
+    assert full_state["model.layers.0.linear_attn"] == {"dt_bias": t, "__origin__": "bias"}
+    assert sorted(full_state) == ["model.layers.0.linear_attn", "model.layers.0.mlp.up_proj"] and not rejected
+    assert group_peft_lora_pairs(tensors, {"modules_to_save": ["mlp"]})[2]
+
+
+@pytest.mark.parametrize("path,resolved", [
+    ("model.layers.1.self_attn.q_proj", "language_model.model.layers.1.self_attn.q_proj"),
+    ("model.language_model.layers.1.self_attn.q_proj", "language_model.model.layers.1.self_attn.q_proj"),
+    ("model.visual.blocks.0.attn.qkv", "vision_tower.blocks.0.attn.qkv"),
+    ("lm_head", "language_model.lm_head"),
+    # A text model's name never lands in another tower.
+    ("model.layers.0.self_attn.q_proj", "language_model.model.layers.0.self_attn.q_proj"),
+    ("model.encoder.layers.0.self_attn.q_proj", None),
+    ("model.layers.7.attn.qkv", None),
+    ("model.norm", None),  # two live names fit
+    # A vision layer the model lacks never lands on the text layer of the same index.
+    ("model.vision_model.encoder.layers.1.self_attn.q_proj", None),
+])
+def test_adapter_module_names_resolve_across_layouts(path, resolved):
+    from unsloth_zoo.mlx.peft_interop import resolve_adapter_module_path
+    names = [
+        "language_model.model.layers.0.self_attn.q_proj", "language_model.model.layers.1.self_attn.q_proj",
+        "language_model.lm_head", "vision_tower.blocks.0.attn.qkv", "language_model.norm", "language_model.model.norm",
+        "vision_tower.encoder.layers.0.self_attn.q_proj",
+    ]
+    assert resolve_adapter_module_path(path, names) == resolved
 
 
 def test_full_state_modules_lifecycle(tmp_path, base_dir):
