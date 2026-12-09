@@ -760,7 +760,7 @@ def linear_to_lora_layers(model, num_layers, config, *, dry_run=False):
         from .qat import validate_mlx_qat_targets
         validate_mlx_qat_targets(
             [pair for _, modules in [*selected, (root, root_modules)] for pair in modules],
-            config["qat_scheme"],
+            config["qat_scheme"], merged=config.get("qat_merged", True),
         )
     if dry_run:
         return sum(len(modules) for _, modules in selected) + len(root_modules)
@@ -10113,11 +10113,31 @@ def _warn_block_swap(kwargs):
               "unified memory has no separate RAM to offload to.")
 
 
+def _with_full_finetuning_qat(load):
+    @wraps(load)
+    def wrapper(*args, **kwargs):
+        qat_scheme = kwargs.pop("qat_scheme", None)
+        if qat_scheme in (None, False):
+            return load(*args, **kwargs)
+        from .qat import apply_mlx_full_finetuning_qat, full_finetuning_qat_grid
+        full_finetuning_qat_grid(qat_scheme)  # refuse an unsupported scheme before the download
+        result = load(*args, **kwargs)
+        model = result[0] if isinstance(result, tuple) else result
+        if getattr(model, "_unsloth_full_finetuning", False):
+            apply_mlx_full_finetuning_qat(model, qat_scheme)
+        else:
+            print("Unsloth: from_pretrained applies qat_scheme to full_finetuning=True; for LoRA, pass it to "
+                  "get_peft_model.")
+        return result
+    return wrapper
+
+
 class FastMLXModel:
     """MLX loader for Apple Silicon mirroring the unsloth GPU API so notebooks need minimal changes; accepts any HF
     model name, pre-quantized mlx-community repos included, with mlx-lm handling the load."""
 
     @staticmethod
+    @_with_full_finetuning_qat
     @_scoped_mlx_model_file_trust
     @_remove_scratch_dirs_on_error
     def from_pretrained(
@@ -10974,6 +10994,9 @@ class FastMLXModel:
                         )
                     if adapter_cfg.get("unsloth_peft_converted"):
                         model._unsloth_peft_converted = True
+                    if adapter_cfg.get("unsloth_mlx_lora_qat"):
+                        from .qat import mark_mlx_qat_adapters
+                        mark_mlx_qat_adapters(model)
                     _fs_map = dict(adapter_cfg.get("full_state_modules") or {})
                     if _fs_map and not adapter_cfg.get("_unsloth_peft_import"):
                         from .utils import _mark_full_state_modules
@@ -11008,6 +11031,9 @@ class FastMLXModel:
                         model._config = loaded_model_config
                     else:
                         model._config = config_data
+                    if adapter_cfg.get("unsloth_mlx_qat_scheme"):  # a QAT full fine-tune's step checkpoint
+                        model._config = {**(model._config or {}),
+                                         "unsloth_mlx_qat_scheme": adapter_cfg["unsloth_mlx_qat_scheme"]}
                     model._hf_repo = base_model_id
                     model._src_path = base_local
                     model._unsloth_base_revision = adapter_base_revision
@@ -11411,6 +11437,11 @@ class FastMLXModel:
                 want_runtime_quant=want_runtime_quant,
             )
 
+            qat_scheme = config_data.get("unsloth_mlx_qat_scheme") if isinstance(config_data, dict) else None
+            if want_runtime_quant and qat_scheme:
+                print(f"Unsloth: {display_name} trained with qat_scheme={qat_scheme!r}; runtime quantization replaces "
+                      "that grid. To ship the trained grid, load it with load_in_4bit=False and save with "
+                      "save_method='merged_4bit'.")
             offload = _settle_offload(offload, want_runtime_quant, _OFFLOAD_RUNTIME_QUANT)
             if want_runtime_quant:
                 print(
@@ -11471,7 +11502,14 @@ class FastMLXModel:
                     f"Unsloth: Quantized text model to "
                     f"{quantization_spec.bits}-bit {quantization_spec.mode}."
                 )
+                if isinstance(config, dict):
+                    config.pop("unsloth_mlx_qat_scheme", None)  # it no longer describes these weights
 
+            if dtype is None and not full_finetuning and (config or {}).get("unsloth_mlx_qat_scheme"):
+                from .utils import _merged_save_cast_dtype
+                # A QAT full fine-tune trained its grid on the weights in the config dtype (as saved without one);
+                # M1/M2's float16 default would round them off it before merged_4bit.
+                target_dtype = _merged_save_cast_dtype(config)
             if target_dtype is not None:
                 _convert_mlx_dtype(model, target_dtype, model_type=model_type, default_dtype=dtype is None)
             elif want_runtime_quant:
@@ -11568,13 +11606,16 @@ class FastMLXModel:
             raise NotImplementedError(
                 "Unsloth: loftq_config is not supported for MLX LoRA yet."
             )
-        qat_scheme = kwargs.pop("qat_scheme", None)
+        qat_scheme, fallback = kwargs.pop("qat_scheme", None), None
         if qat_scheme not in (None, False):
             # Before the full_finetuning early return, else QAT is silently dropped.
             from .qat import validate_mlx_qat_request
-            validate_mlx_qat_request(
+            fallback = validate_mlx_qat_request(
                 model, qat_scheme, lora_dropout=lora_dropout, use_dora=use_dora,
             )
+            if fallback:
+                print(f"Unsloth: qat_scheme={qat_scheme!r} trains as plain QLoRA on MLX with {fallback}, "
+                      "as CUDA's QAT falls back to the quantized base alone.")
         if bias not in (None, False, "none"):
             print(
                 "Unsloth: bias is not supported for MLX LoRA yet - "
@@ -11918,11 +11959,11 @@ class FastMLXModel:
                 )
             if qat_scheme not in (None, False):
                 from .qat import validate_mlx_qat_targets
-                # Every kept wrapper must be one QAT can simulate (a LoRALinear over a quantized linear).
-                from mlx_lm.tuner.lora import LoRALinear
+                # Checked by their bases, as a fresh call checks its targets.
                 validate_mlx_qat_targets(
-                    [(name, module.linear if isinstance(module, LoRALinear) else module) for name, module in kept],
-                    qat_scheme,
+                    [(name, getattr(module, "linear", None) or getattr(module, "embedding", None) or module)
+                     for name, module in kept],
+                    qat_scheme, merged=not fallback,
                 )
 
         # Fast Verify's packed projections are not LoRA bases: wrap the stock layouts.
@@ -12023,7 +12064,7 @@ class FastMLXModel:
                     lm, num_layers,
                     {**lora_config, "keys": language_lora_keys,
                      "layer_keys": language_layer_keys,
-                     "qat_scheme": qat_scheme}, dry_run=True,
+                     "qat_scheme": qat_scheme, "qat_merged": not fallback}, dry_run=True,
                 )
             if qat_scheme not in (None, False) and not language_lora_keys:
                 from .qat import validate_mlx_qat_targets
@@ -12141,7 +12182,7 @@ class FastMLXModel:
                     num_layers=num_layers,
                     config={**lora_config, "keys": language_lora_keys,
                             "layer_keys": language_layer_keys,
-                            "qat_scheme": qat_scheme},
+                            "qat_scheme": qat_scheme, "qat_merged": not fallback},
                 )
                 if language_lora_count == 0:
                     _raise_no_lora_targets(target_modules, model, _requested_target_modules)
@@ -12166,7 +12207,7 @@ class FastMLXModel:
         # Adapters are invisible to a cached weight fusion.
         _disable_fused_input_projections(model)
 
-        if qat_scheme not in (None, False):
+        if qat_scheme not in (None, False) and not fallback:
             from .qat import _QAT_FLAG, apply_mlx_qat
             # Kept adapters a previous call already put under QAT need nothing more.
             qat_done = has_adapters and all(

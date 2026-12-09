@@ -45,17 +45,17 @@ from mlx_lm.tuner.lora import LoRALinear
 from unsloth_zoo.mlx.loader import FastMLXModel
 
 
-def _lora(bias, dtype, dims=128):
+def _lora(bias, dtype, dims=128, grid=(64, 4, "affine")):
     mx.random.seed(1)
     lin = nn.Linear(dims, dims, bias=bias)
     lin.set_dtype(dtype)
-    layer = LoRALinear.from_base(nn.QuantizedLinear.from_linear(lin, 64, 4), r=8, scale=2.0)
+    layer = LoRALinear.from_base(nn.QuantizedLinear.from_linear(lin, *grid), r=8, scale=2.0)
     layer.lora_b = (mx.random.normal(layer.lora_b.shape) * 0.05).astype(dtype)
     layer.lora_a = layer.lora_a.astype(dtype)
     return layer
 
 
-def _tiny_llama(quantized=True):
+def _tiny_llama(quantized=True, o_proj_bits=4):
     from mlx_lm.models import llama
     args = llama.ModelArgs(
         model_type="llama", hidden_size=128, num_hidden_layers=2, intermediate_size=256,
@@ -64,11 +64,12 @@ def _tiny_llama(quantized=True):
     mx.random.seed(0)
     model = llama.Model(args)
     model.update(tree_map(lambda v: v.astype(mx.bfloat16), model.parameters()))
+    wide = {"group_size": 64, "bits": o_proj_bits}  # 8: kept wider by the model's quant_predicate, as Granite does
     if quantized:
-        nn.quantize(model, group_size=64, bits=4)
+        nn.quantize(model, group_size=64, bits=4, class_predicate=lambda p, m: hasattr(m, "to_quantized") and (wide if p.endswith("o_proj") else True))
     model._config = {**vars(args), "torch_dtype": "bfloat16"}
     if quantized:
-        model._config["quantization"] = {"group_size": 64, "bits": 4, "mode": "affine"}
+        model._config["quantization"] = {"group_size": 64, "bits": 4, "mode": "affine", **{f"model.layers.{i}.self_attn.o_proj": wide for i in range(2) if o_proj_bits != 4}}
     return model
 
 
@@ -78,13 +79,14 @@ def _peft(model, **kwargs):
     return FastMLXModel.get_peft_model(model, **kwargs)
 
 
+@pytest.mark.parametrize("grid", [(64, 4, "affine"), (16, 4, "nvfp4"), (32, 8, "mxfp8")], ids=lambda g: g[2])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32], ids=["bf16", "fp32"])
 @pytest.mark.parametrize("bias", [False, True], ids=["nobias", "bias"])
-def test_qat_forward_is_bit_exact_to_the_fused_module(bias, dtype):
+def test_qat_forward_is_bit_exact_to_the_fused_module(bias, dtype, grid):
     # bf16 is where a dense GEMM and quantized_matmul round differently.
     from unsloth_zoo.mlx import qat
 
-    layer = _lora(bias, dtype)
+    layer = _lora(bias, dtype, grid=grid)
     fused = layer.fuse(dequantize=False)
     qat.apply_mlx_qat(layer)
     x = mx.random.normal((64, 128)).astype(dtype)
@@ -116,12 +118,40 @@ def test_straight_through_gradients_match_the_dense_reference():
         assert float(mx.abs(g).max()) > 0
 
 
-def test_get_peft_model_qat_trains_compiled_and_survives_the_merged_4bit_save(tmp_path):
+def test_moe_expert_qat_forward_is_the_fused_module_and_its_gradients_are_straight_through():
+    from mlx_lm.models.switch_layers import SwitchLinear
+    from mlx_lm.tuner.lora import LoRASwitchLinear
+    from unsloth_zoo.mlx import qat
+
+    mx.random.seed(2)
+    layer = LoRASwitchLinear.from_base(SwitchLinear(128, 64, 4).to_quantized(group_size=64, bits=4), r=4, scale=2.0)
+    layer.lora_b = mx.random.normal(layer.lora_b.shape) * 0.05
+    fused = layer.fuse(dequantize=False)
+    x, indices = mx.random.normal((5, 1, 1, 128)), mx.array([[0, 3], [1, 1], [2, 0], [3, 2], [1, 3]])
+
+    def dense_ste(a, b, base=layer.linear):
+        merged = mx.dequantize(base.weight, base.scales, base.biases, group_size=64, bits=4) + (2.0 * b) @ a
+        fake = mx.dequantize(*mx.quantize(merged, group_size=64, bits=4), group_size=64, bits=4)
+        return mx.gather_mm(x, (merged + mx.stop_gradient(fake - merged)).swapaxes(-1, -2), rhs_indices=indices).sum()
+
+    def ours(a, b):
+        layer.lora_a, layer.lora_b = a, b
+        return layer(x, indices).sum()
+
+    ref, _ = mx.grad(dense_ste, argnums=(0, 1))(layer.lora_a, layer.lora_b), qat.apply_mlx_qat(layer)
+    assert mx.array_equal(layer(x, indices), fused(x, indices)).item()
+    got = mx.grad(ours, argnums=(0, 1))(layer.lora_a, layer.lora_b)
+    assert all(mx.allclose(g, r, rtol=1e-4, atol=1e-4).item() and float(mx.abs(g).max()) > 0 for g, r in zip(got, ref))
+
+
+@pytest.mark.parametrize("o_proj_bits,scheme", [(4, "auto"), (8, "int4")])
+def test_get_peft_model_qat_trains_compiled_and_survives_the_merged_4bit_save(tmp_path, o_proj_bits, scheme, capsys):
     from mlx_lm.utils import load_model
 
     from unsloth_zoo.mlx.utils import save_merged_model
 
-    model = _peft(_tiny_llama())
+    model = _peft(_tiny_llama(o_proj_bits=o_proj_bits), qat_scheme=scheme)
+    assert ("2 of 14 QAT targets load on another grid than affine 4-bit" in capsys.readouterr().out) == (o_proj_bits == 8)
     assert sum(getattr(m, "_unsloth_mlx_qat_active", False) for _, m in model.named_modules()) == 14
 
     ids = mx.array([[3, 11, 19, 27, 35, 43, 51, 59] * 4])
@@ -158,6 +188,81 @@ def test_get_peft_model_qat_trains_compiled_and_survives_the_merged_4bit_save(tm
     assert mx.array_equal(reloaded(ids), logits).item()
 
 
+@pytest.mark.parametrize("grid, o_proj_bits", [((64, 4, "affine"), 8), ((64, 8, "affine"), 4), ((16, 4, "nvfp4"), 4)])
+def test_merged_4bit_after_a_16bit_save_returns_to_the_qat_grids(tmp_path, grid, o_proj_bits):
+    from mlx_lm.utils import load_model
+    from unsloth_zoo.mlx.utils import save_merged_model
+
+    model, keys = _tiny_llama(quantized=False), ("group_size", "bits", "mode")
+    own = {"group_size": 64, "bits": o_proj_bits, "mode": "affine"}
+    nn.quantize(model, *grid[:2], mode=grid[2], class_predicate=lambda p, m: hasattr(m, "to_quantized") and (own if p.endswith("o_proj") else True))
+    grids = lambda m: {n: tuple(getattr(x, k) for k in keys) for n, x in m.named_modules() if hasattr(x, "bits")}
+    model._config["quantization"] = {**dict(zip(keys, grid)), **{f"model.layers.{i}.self_attn.o_proj": own for i in range(2)}}
+    trained = grids(model)
+    assert len(set(trained.values())) == 2
+    model, tok = _peft(model, target_modules=["q_proj", "o_proj"]), type("Tok", (), {"save_pretrained": lambda self, path: None})()
+    save_merged_model(model, tok, tmp_path / "dense", dequantize=True)
+    assert not grids(load_model(tmp_path / "dense")[0])
+    save_merged_model(model, tok, tmp_path / "packed", quantize_unquantized=True)
+    assert grids(load_model(tmp_path / "packed")[0]) == trained
+
+
+@pytest.mark.parametrize("scheme", [True, "nvfp4"])
+def test_full_finetuning_qat_trains_and_merged_4bit_ships_its_forward(tmp_path, scheme):
+    from mlx_lm.utils import load_model
+    from unsloth_zoo.mlx.loader import _with_full_finetuning_qat
+    from unsloth_zoo.mlx.utils import _enrich_mlx_adapter_config, save_merged_model
+
+    model = _set_full_finetuning(_tiny_llama(quantized=False))
+    _with_full_finetuning_qat(lambda **kwargs: (model, None))(qat_scheme=scheme)
+    ids = mx.array([[3, 11, 19, 27, 35, 43, 51, 59] * 4])
+    loss = lambda m: nn.losses.cross_entropy(m(ids[:, :-1]).astype(mx.float32), ids[:, 1:]).mean()
+    opt, grad_fn, first = optim.Adam(learning_rate=1e-3), nn.value_and_grad(model, loss), float(loss(model))
+    for _ in range(3):
+        opt.update(model, grad_fn(model)[1])
+    assert float(loss(model)) < first
+    mx.eval(logits := model(ids))
+    save_merged_model(model, type("Tok", (), {"save_pretrained": lambda self, path: None})(), tmp_path, dequantize=False, quantize_unquantized=True)
+    reloaded, config = load_model(tmp_path)
+    assert mx.array_equal(reloaded(ids), logits).item()
+    assert config["unsloth_mlx_qat_scheme"] == _enrich_mlx_adapter_config(model, {})["unsloth_mlx_qat_scheme"] == ("auto" if scheme is True else scheme)
+
+
+def test_full_finetuning_qat_covers_the_expert_and_multi_head_layers_merged_4bit_quantizes():
+    from mlx_lm.models.mla import MultiLinear
+    from mlx_lm.models.switch_layers import SwitchLinear
+    from unsloth_zoo.mlx.qat import apply_mlx_full_finetuning_qat
+    from unsloth_zoo.mlx.utils import _quantize_merged_model_for_save
+
+    mx.random.seed(3)
+    model, gate = nn.Module(), nn.Module()
+    model.experts, model.heads, model._config = SwitchLinear(128, 64, 4), MultiLinear(128, 64, 2), {}
+    x, indices = mx.random.normal((5, 1, 1, 128)), mx.array([[0, 3], [1, 1], [2, 0], [3, 2], [1, 3]])
+    h, h_out = mx.random.normal((3, 2, 5, 128)), mx.random.normal((3, 2, 5, 64))
+    experts, heads = model.experts.to_quantized(group_size=64, bits=4), model.heads.to_quantized(64, 4)
+    assert apply_mlx_full_finetuning_qat(model, "int4") == 2
+    assert all(mx.array_equal(a, b).item() for a, b in [(model.experts(x, indices), experts(x, indices)), (model.heads(h), heads(h))])
+    assert mx.array_equal(model.heads(h_out, transpose=False), heads(h_out, transpose=False)).item()
+    grad = nn.value_and_grad(model, lambda m: (m.heads(h_out, transpose=False) ** 2).sum())(model)[1]["heads"]["weight"]
+    assert mx.allclose(grad, mx.grad(lambda w: ((h_out @ w) ** 2).sum())(mx.dequantize(heads.weight, heads.scales, heads.biases, group_size=64, bits=4)), rtol=1e-3, atol=1e-3).item()
+    gate.proj, gate._config = nn.Linear(128, 64), {"torch_dtype": "bfloat16"}  # a float32 input a bfloat16 model casts itself stays float32
+    gate.set_dtype(mx.bfloat16)
+    exported, _ = gate.proj.to_quantized(group_size=64, bits=4), apply_mlx_full_finetuning_qat(gate, "int4")
+    assert mx.array_equal(gate.proj(h), exported(h)).item() and gate.proj(h).dtype == mx.float32
+    from mlx_lm.models.afm7 import FusedLinear
+    model = nn.Module()  # a width the global or the layer's own group size does not divide stays dense in both, as does AFM7's fused layer
+    model.fused = FusedLinear(128, [64, 32])
+    model.narrow, model.odd, model.wide, model.kept = nn.Linear(96, 32), nn.Linear(192, 32), nn.Linear(128, 64), nn.Linear(128, 64)
+    model._config, model.cast_predicate = {"torch_dtype": "bfloat16"}, lambda key: key != "kept.weight"
+    model.quant_predicate = lambda path, module: {"narrow": {"group_size": 32, "bits": 8}, "odd": {"group_size": 128, "bits": 8}}.get(path, True)
+    assert apply_mlx_full_finetuning_qat(model, "int4") == 2 and (model.wide._unsloth_qat_dtype, model.kept._unsloth_qat_dtype) == (mx.bfloat16, mx.float32)
+    model = _quantize_merged_model_for_save(model)
+    assert type(model.narrow) is nn.Linear and type(model.odd) is nn.Linear and type(model.fused) is FusedLinear and isinstance(model.wide, nn.QuantizedLinear)
+    model._config["vision_config"] = {"hidden_size": 8}
+    with pytest.raises(NotImplementedError, match="text-only"):
+        apply_mlx_full_finetuning_qat(model, "nvfp4")
+
+
 def test_peft_format_adapter_save_matches_plain_lora(tmp_path):
     from unsloth_zoo.mlx.utils import save_lora_adapters
 
@@ -175,15 +280,29 @@ def _set_full_finetuning(model):
     return model
 
 
+@pytest.mark.parametrize("kwargs", [{"lora_dropout": 0.1}, {"use_dora": True}], ids=["dropout", "dora"])
+def test_an_adapter_qat_cannot_fold_trains_as_plain_qlora(kwargs, capsys):
+    model = _peft(_tiny_llama(), **kwargs)
+    assert not any(getattr(m, "_unsloth_mlx_qat_active", False) for _, m in model.named_modules())
+    assert "trains as plain QLoRA" in capsys.readouterr().out
+
+
+def test_the_float32_merge_takes_qat_layers():
+    from unsloth_zoo.mlx import qat, utils
+
+    qat.apply_mlx_qat(layer := _lora(False, mx.float32))
+    assert isinstance(utils._fuse_mlx_lora_float32(layer, True, "q_proj"), nn.Linear)
+
+
 _REFUSALS = [
     ("torchao scheme", {"qat_scheme": "fp8-int4"}, NotImplementedError, None),
     ("unknown scheme", {"qat_scheme": "int3"}, NotImplementedError, None),
     ("non-string scheme", {"qat_scheme": 4}, TypeError, None),
     ("bit mismatch", {"qat_scheme": "int8"}, ValueError, None),
-    ("lora_dropout", {"lora_dropout": 0.1}, NotImplementedError, None),
-    ("dora", {"use_dora": True}, NotImplementedError, None),
+    ("mode mismatch", {"qat_scheme": "nvfp4"}, ValueError, None),
     ("no targets", {"finetune_language_layers": False}, ValueError, None),
     ("unquantized base", {}, ValueError, lambda: _tiny_llama(quantized=False)),
+    ("dropout on an unquantized base", {"lora_dropout": 0.1}, ValueError, lambda: _tiny_llama(quantized=False)),
     ("full_finetuning", {}, NotImplementedError, lambda: _set_full_finetuning(_tiny_llama())),
 ]
 
@@ -218,6 +337,20 @@ def test_text_only_vlm_is_validated_before_mutation(kwargs, make):
         _peft(model, **kwargs)
     assert not any(isinstance(m, LoRALinear) for _, m in model.named_modules())
     assert tree_flatten(model.trainable_parameters())
+
+
+def test_the_fallback_needs_only_targets_quantized_on_the_scheme():
+    from mlx_lm.models.switch_layers import SwitchLinear
+    from mlx_vlm.quantization.nvfp4 import ScaledQuantizedLinear
+    from unsloth_zoo.mlx.qat import validate_mlx_qat_targets
+
+    expert = SwitchLinear(64, 32, 2).to_quantized(group_size=16, bits=4, mode="nvfp4")
+    expert.global_scale = mx.ones((2,))
+    scaled = ScaledQuantizedLinear(nn.QuantizedLinear(64, 32, group_size=16, bits=4, mode="nvfp4"), mx.ones(()), "weight_global_scale")
+    validate_mlx_qat_targets([("experts", expert), ("q", scaled)], "nvfp4", merged=False)
+    for rest, scheme, merged, error in (([], "nvfp4", True, "1 are not"), ([("q", nn.QuantizedLinear(64, 32))], "mxfp8", False, "load as 4-bit affine")):
+        with pytest.raises(ValueError, match=error):
+            validate_mlx_qat_targets([("experts", expert), *rest], scheme, merged=merged)
 
 
 def test_text_only_vlm_trains_the_language_tower_with_qat():

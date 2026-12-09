@@ -16303,6 +16303,16 @@ def _enrich_mlx_adapter_config(model, adapter_config):
     else:
         adapter_config.pop("base_quantized_source", None)
 
+    qat_scheme = (_get_model_config(model) or {}).get("unsloth_mlx_qat_scheme")
+    if qat_scheme:
+        adapter_config["unsloth_mlx_qat_scheme"] = qat_scheme
+    else:
+        adapter_config.pop("unsloth_mlx_qat_scheme", None)
+    if any(getattr(module, "_unsloth_mlx_qat_trained", False) for _, module in iter_mlx_lora_modules(model)):
+        adapter_config["unsloth_mlx_lora_qat"] = True
+    else:
+        adapter_config.pop("unsloth_mlx_lora_qat", None)
+
     resolved_map = {
         **(getattr(model, "_unsloth_released_quantization_map", None) or {}),
         **_effective_mlx_quantization_map(model),
@@ -19130,7 +19140,8 @@ def _fuse_mlx_lora_float32(module, dequantize, key):
     to leave the module to its own fuse. mlx-lm's fuse casts the delta to the 16-bit base dtype before adding it
     (two roundings) and dequantizes a QLoRA base in 16-bit (three); on NAX GPUs its float32 GEMM also runs as TF32,
     so the delta is taken on the CPU there. A quantized base kept quantized (merged_4bit) rounds to its own grid, or
-    uses mlx-lm's fuse with UNSLOTH_MERGE_ROUNDING=nearest and for modes other than affine."""
+    uses mlx-lm's fuse with UNSLOTH_MERGE_ROUNDING=nearest, for modes other than affine and for QAT adapters, whose
+    training rounded to nearest."""
     try:
         from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear, LoRASwitchLinear
         from mlx_lm.tuner.dora import DoRAEmbedding, DoRALinear
@@ -19138,6 +19149,8 @@ def _fuse_mlx_lora_float32(module, dequantize, key):
     except Exception:
         return None
     kind = type(module)
+    if getattr(kind, "_unsloth_mlx_qat_active", False):
+        kind = kind.__base__  # QAT forward subclass, see mlx/qat.py
     if kind not in (LoRALinear, LoRASwitchLinear, LoRAEmbedding, DoRALinear, DoRAEmbedding):
         return None
     base = module.embedding if kind in (LoRAEmbedding, DoRAEmbedding) else module.linear
@@ -19152,7 +19165,8 @@ def _fuse_mlx_lora_float32(module, dequantize, key):
         out_dtype, weight = weight.dtype, weight.astype(mx.float32)
     elif type(base) is quant_types.get(kind):
         args = dict(group_size = base.group_size, bits = base.bits, mode = getattr(base, "mode", "affine"))
-        if not dequantize and (args["mode"] != "affine" or _mlx_merge_rounding_mode() != "stochastic"):
+        if not dequantize and (args["mode"] != "affine" or _mlx_merge_rounding_mode() != "stochastic"
+                               or getattr(module, "_unsloth_mlx_qat_trained", False)):
             return None
         try:
             # The dtype mlx-lm's fuse writes (the scales dtype, else bf16), taken lazily, and the same weights in float32.
@@ -19295,15 +19309,37 @@ def _quantize_merged_model_for_save(model):
     quantized bases; uses the loader's predicate, not a bare nn.quantize, so embeddings and lm_head are skipped."""
     from mlx_lm.utils import quantize_model
     from .loader import _MLXQuantizationSpec, _compose_mlx_quant_predicate
+    from .qat import QAT_SCHEME_CONFIG_KEY, _layer_grid, full_finetuning_qat_grid
 
+    # A QAT full fine-tune saves on the grid it trained against.
+    qat_scheme = (_get_model_config(model) or {}).get(QAT_SCHEME_CONFIG_KEY)
+    group_size, bits, mode = (full_finetuning_qat_grid(qat_scheme) if qat_scheme else
+                              (_MERGED_SAVE_QUANT_GROUP_SIZE, _MERGED_SAVE_QUANT_BITS, _MERGED_SAVE_QUANT_MODE))
+    # A LoRA QAT model an earlier merged_16bit or GGUF save dequantized goes back to each layer's own grid.
+    trained_grids = getattr(model, "_unsloth_lora_qat_grids", None)
+    if trained_grids:
+        # quantize_model skips a layer the global group size does not divide, so take the smallest.
+        grid = min(trained_grids.values(), key=lambda g: g["group_size"])
+        group_size, bits, mode = grid["group_size"], grid["bits"], grid.get("mode", "affine")
     spec = _MLXQuantizationSpec(
         enabled=True,
-        bits=_MERGED_SAVE_QUANT_BITS,
-        group_size=_MERGED_SAVE_QUANT_GROUP_SIZE,
-        mode=_MERGED_SAVE_QUANT_MODE,
+        bits=bits,
+        group_size=group_size,
+        mode=mode,
         source="merged_4bit_save",
     )
-    predicate = _compose_mlx_quant_predicate(model, spec, is_vlm=False)
+    layer_predicate = _compose_mlx_quant_predicate(model, spec, is_vlm=False)
+
+    def predicate(path, module):
+        # quantize_model checks only the global group size, then applies a layer's own.
+        chosen = trained_grids.get(path, False) if trained_grids else layer_predicate(path, module)
+        if isinstance(chosen, dict) and module.weight.shape[-1] % _layer_grid(chosen, None)[0]:
+            return False
+        # AFM7's FusedLinear.to_quantized takes no mode, which nn.quantize always passes, so it stays dense.
+        if chosen and "mode" not in inspect.signature(module.to_quantized).parameters:
+            return False
+        return chosen
+
     config = _get_model_config(model) or {}
     # Any grid here is stale: kept, quantize_model() emits per-layer entries with no top-level group_size (reload raises
     # KeyError) or copies a populated one over tensors that do not use it.
@@ -19312,9 +19348,9 @@ def _quantize_merged_model_for_save(model):
     model, updated_config = quantize_model(
         model,
         config,
-        group_size=_MERGED_SAVE_QUANT_GROUP_SIZE,
-        bits=_MERGED_SAVE_QUANT_BITS,
-        mode=_MERGED_SAVE_QUANT_MODE,
+        group_size=group_size,
+        bits=bits,
+        mode=mode,
         quant_predicate=predicate,
     )
     if not _model_has_quantized_module(model):
@@ -19324,16 +19360,16 @@ def _quantize_merged_model_for_save(model):
         print(
             "Unsloth: save_method='merged_4bit' could not quantize any layer of "
             "this model (no layer is compatible with "
-            f"group_size={_MERGED_SAVE_QUANT_GROUP_SIZE}), so it is saved at "
+            f"group_size={group_size}), so it is saved at "
             "full precision, without quantization metadata."
         )
         return model
     model._config = updated_config
     print(
         f"Unsloth: quantizing the merged model to "
-        f"{_MERGED_SAVE_QUANT_BITS}-bit "
-        f"(group_size={_MERGED_SAVE_QUANT_GROUP_SIZE}, "
-        f"mode={_MERGED_SAVE_QUANT_MODE!r}) for save_method='merged_4bit'."
+        f"{bits}-bit "
+        f"(group_size={group_size}, "
+        f"mode={mode!r}) for save_method='merged_4bit'."
     )
     return model
 
@@ -19399,6 +19435,8 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
         for n, m in model.named_modules()
         if hasattr(m, "fuse")
     ]
+    if dequantize and any(getattr(m, "_unsloth_mlx_qat_trained", False) for _, m in iter_mlx_lora_modules(model)):
+        model._unsloth_lora_qat_grids = _effective_mlx_quantization_map(model)
     if fused_linears:
         model.update_modules(tree_unflatten(fused_linears))
 
