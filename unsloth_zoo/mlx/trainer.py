@@ -5869,6 +5869,7 @@ class MLXTrainer:
                 _model_logits, adapter_off_teacher, assert_tokenizers_compatible, build_gkd_loss_fn,
                 is_adapter_off_teacher, load_teacher, make_gkd_on_policy_sampler,
             )
+            _spec = self._gkd_spec()
             if is_vlm:
                 raise ValueError(
                     "Unsloth: GKD distillation is text-only on MLX; the teacher "
@@ -5901,7 +5902,7 @@ class MLXTrainer:
                 for _, p in tree_flatten(model.trainable_parameters())
             )
             loss_fn = build_gkd_loss_fn(
-                _teacher, args,
+                _teacher, _spec,
                 vocab_size = _teacher_vocab,
                 batch_size = _gkd_batch_size,
                 resident_bytes = mx.get_active_memory() + _trainable_bytes,
@@ -5910,23 +5911,23 @@ class MLXTrainer:
                 teacher_policy = _teacher_policy,
             )
             use_cce = False
-            if args.gkd_lmbda:
+            if _spec.lmbda:
                 if distributed_world_size > 1 or args.packing:
                     raise ValueError(
                         "Unsloth: on-policy GKD (gkd_lmbda > 0) samples each row from its own prompt, which MLX "
                         "supports for single-process training without packing."
                     )
                 _gkd_on_policy = make_gkd_on_policy_sampler(
-                    model, self.tokenizer, args, rollout_context=_training_patches_paused,
+                    model, self.tokenizer, _spec, rollout_context=_training_patches_paused,
                 )
             _main_print(
-                (f"Unsloth: GKD with on-policy student samples on {args.gkd_lmbda:.0%} of steps "
-                 f"(up to {args.gkd_max_new_tokens} new tokens), teacher " if args.gkd_lmbda
+                (f"Unsloth: GKD with on-policy student samples on {_spec.lmbda:.0%} of steps "
+                 f"(up to {_spec.sampling.max_tokens} new tokens), teacher " if _spec.lmbda
                  else "Unsloth: GKD off-policy distillation from ")
                 + ("the base model (adapters off)" if _teacher_policy is not None
                    else str(args.teacher_model_name_or_path))
-                + f" (beta={args.gkd_beta}, temperature={args.gkd_temperature}"
-                + (f", over the teacher's top {args.gkd_candidate_k} tokens" if args.gkd_candidate_k else "")
+                + f" (beta={_spec.beta}, temperature={_spec.loss_temperature}"
+                + (f", over the teacher's top {_spec.candidate_k} tokens" if _spec.candidate_k else "")
                 + ")."
             )
         elif is_vlm:
@@ -9427,6 +9428,11 @@ class MLXTrainer:
             **distributed_diagnostics,
             **self._distributed_result_fields(),
         })
+
+    def _gkd_spec(self):
+        from .distill import gkd_spec
+
+        return gkd_spec(self.args)
 
     def _resolve_vlm_processor(self):
         """Resolve the processor used for VLM collation without mutating model."""
