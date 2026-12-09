@@ -40,14 +40,11 @@ def test_8bit_names_reach_the_quantized_path(name):
 
 
 @pytest.mark.parametrize("name", [
-    "paged_adamw_8bit",
-    "adamw_bnb_8bit",
     "paged_adamw_32bit",
     "adamw_torch",
     "adamw_hf",
 ])
-def test_paged_and_bnb_names_still_collapse(name):
-    """Deliberate limit: "paged" promises CPU offload, "bnb" a library MLX lacks."""
+def test_full_precision_adamw_names_collapse(name):
     assert _normalize(name) == "adamw"
 
 
@@ -107,6 +104,7 @@ def test_non_main_processes_stay_quiet(capsys):
 
 @pytest.mark.parametrize("name,expected", [("lion_8bit", "lion"), ("paged_lion_8bit", "lion"), ("lion_32bit", "lion"),
                                            ("ademamix", "ademamix"), ("ademamix_8bit", "ademamix"),
-                                           ("paged_ademamix_32bit", "ademamix"), ("muon_8bit", "muon")])
+                                           ("paged_ademamix_32bit", "ademamix"), ("muon_8bit", "muon"),
+                                           ("paged_adamw_8bit", "adamw_8bit"), ("adamw_4bit_unsloth", "adamw_8bit"), ("adamw_torch_4bit", "adamw_8bit")])
 def test_cuda_lion_ademamix_muon_names_reach_their_native_optimizer(name, expected):
     assert _normalize(name) == expected

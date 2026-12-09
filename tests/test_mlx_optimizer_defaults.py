@@ -233,9 +233,12 @@ def test_ademamix_beta3_warmup_moves_the_slow_moment_of_bfloat16_weights():
     optimizer.apply_gradients({"w": mx.ones((2, 3), dtype=mx.bfloat16)}, {"w": mx.zeros((2, 3), dtype=mx.bfloat16)})
     expected = 1 - math.exp(math.log(0.9) * math.log(0.9999) / (0.9 * math.log(0.9999) + 0.1 * math.log(0.9)))
     np.testing.assert_allclose(np.array(optimizer.state["w"]["m2"].astype(mx.float32)), expected, rtol=0.01)
+    for _ in range(10):
+        optimizer.apply_gradients({"w": mx.zeros((2, 3), dtype=mx.bfloat16)}, {"w": mx.zeros((2, 3), dtype=mx.bfloat16)})
+    assert float(optimizer.state["w"]["nu"].max()) < 0.000995
 
 
-def test_trainer_builds_ademamix_for_the_cuda_names():
+def test_trainer_builds_ademamix_and_lion_for_the_cuda_names():
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 
     trainer = MLXTrainer.__new__(MLXTrainer)
@@ -244,6 +247,11 @@ def test_trainer_builds_ademamix_for_the_cuda_names():
     optimizer = trainer._build_optimizer(total_steps=4)
     assert isinstance(optimizer, AdEMAMix) and (optimizer.alpha, optimizer.betas[2], optimizer.t_alpha) == (8.0, 0.999, 5)
     assert trainer._manual_weight_decay == pytest.approx(0.1)
+    trainer.args = MLXTrainingConfig(optim="paged_lion_8bit", learning_rate=0.0)
+    optimizer, weights = trainer._build_optimizer(total_steps=4), {"w": mx.zeros((4,), mx.bfloat16)}
+    for _ in range(1000):
+        mx.eval(weights := optimizer.apply_gradients({"w": mx.ones((4,), mx.bfloat16)}, weights), optimizer.state)
+    assert weights["w"].dtype == mx.bfloat16 and float(optimizer.state["w"]["m"][0]) == pytest.approx(1 - 0.999**1000, rel=1e-4)
 
 
 def _cuda_muon(p, grads, lr, ratio, mu=0.95):

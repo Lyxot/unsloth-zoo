@@ -872,6 +872,8 @@ _FULL_PRECISION_STATE_NAMES = {
     "muon_8bit": "muon",
 }
 _ANNOUNCED_FULL_PRECISION_STATE = set()
+_EIGHT_BIT_ADAMW_NAMES = ("paged_adamw_8bit", "adamw_bnb_8bit", "adamw_torch_8bit", "adamw_torch_4bit", "adamw_4bit_unsloth")
+_CUDA_LION_NAMES = ("lion_8bit", "paged_lion_8bit", "lion_32bit", "paged_lion_32bit")
 
 
 def _announce_full_precision_state(requested, resolved, enabled=True):
@@ -889,13 +891,12 @@ def _requested_mlx_optimizer_name(name):
 
 def _normalize_mlx_optimizer_name(name):
     opt_name = _requested_mlx_optimizer_name(name)
-    # adamw_8bit and adam_8bit route to a real 8-bit optimizer; the other *_8bit names run full-precision state (see
-    # _FULL_PRECISION_STATE_NAMES); paged_* and *_bnb_* collapse since they promise CPU offload or a library MLX does not use.
+    # adamw_8bit, adam_8bit and _EIGHT_BIT_ADAMW_NAMES get the 8-bit optimizer; see _FULL_PRECISION_STATE_NAMES.
     if opt_name in _FULL_PRECISION_STATE_NAMES:
         opt_name = _FULL_PRECISION_STATE_NAMES[opt_name]
+    elif opt_name in _EIGHT_BIT_ADAMW_NAMES:
+        opt_name = "adamw_8bit"
     elif opt_name in (
-        "paged_adamw_8bit",
-        "adamw_bnb_8bit",
         "paged_adamw_32bit",
         "adamw_torch",
         "adamw_torch_fused",
@@ -1041,6 +1042,15 @@ class _BiasCorrectedAdamax(optim.Adamax):
         state["v"] = v
         clr = (lr / (1 - b1 ** self.step)).astype(gradient.dtype)
         return parameter - clr * m / (v + self.eps)
+
+
+class _Float32StateLion(optim.Lion):
+    def init_single(self, parameter, state):
+        state["m"] = mx.zeros(parameter.shape, mx.float32)
+
+    def apply_single(self, gradient, parameter, state):
+        state["m"] = state["m"].astype(mx.float32)
+        return super().apply_single(gradient.astype(mx.float32), parameter, state).astype(parameter.dtype)
 
 
 _part_is_norm = _mlx_norm_path_part_is_norm
@@ -4500,7 +4510,7 @@ class MLXTrainer:
                 QuantizedMomentAdamW,
                 announce_quantized_optimizer,
             )
-            announce_quantized_optimizer(opt_name, enabled=self.is_main_process)
+            announce_quantized_optimizer(requested if requested in _EIGHT_BIT_ADAMW_NAMES else opt_name, enabled=self.is_main_process)
             if opt_name == "adamw_8bit":
                 self._manual_weight_decay = float(wd or 0.0)
                 optimizer = QuantizedMomentAdamW(
@@ -4534,14 +4544,16 @@ class MLXTrainer:
             )
         elif opt_name == "lion":
             self._manual_weight_decay = float(wd or 0.0)
-            # Unset betas keep MLX's Lion default (0.9, 0.99).
+            # transformers builds the CUDA Lion names with the Adam betas (0.9, 0.999); unset, plain lion keeps MLX's (0.9, 0.99).
             lion_kwargs = {}
-            if adam_beta1 is not None or adam_beta2 is not None:
+            if requested in _CUDA_LION_NAMES:
+                lion_kwargs["betas"] = (float(0.9 if adam_beta1 is None else adam_beta1), float(0.999 if adam_beta2 is None else adam_beta2))
+            elif adam_beta1 is not None or adam_beta2 is not None:
                 lion_kwargs["betas"] = (
                     float(0.9 if adam_beta1 is None else adam_beta1),
                     float(0.99 if adam_beta2 is None else adam_beta2),
                 )
-            optimizer = optim.Lion(
+            optimizer = (_Float32StateLion if requested in _CUDA_LION_NAMES else optim.Lion)(
                 learning_rate=initial_lr, weight_decay=0.0, **lion_kwargs,
             )
         elif opt_name == "ademamix":
