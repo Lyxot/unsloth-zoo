@@ -541,6 +541,7 @@ def _mlx_declared_iterable_length(dataset):
     return int(length)
 
 
+from .async_checkpoint import pending_checkpoint, start_async_checkpoint, wait_for_async_checkpoint
 from .utils import (
     _config_get,
     is_mlx_norm_parameter_path,
@@ -5722,7 +5723,14 @@ class MLXTrainer:
             # Only rank 0 opens W&B / TensorBoard so DDP runs don't double-log.
             if self.is_main_process:
                 self._setup_report_to_callbacks()
-            return self._train_inner()
+            try:
+                result = self._train_inner()
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    wait_for_async_checkpoint(self)  # train's own error is the one to see
+                raise
+            wait_for_async_checkpoint(self)
+            return result
         finally:
             # The correction belongs to this run only.
             if getattr(self, "_audio_merge_patched", False):
@@ -8138,91 +8146,106 @@ class MLXTrainer:
             # Declared here too: the on_save guard below reads it on every rank,
             # and only rank 0 enters the write block that assigns it.
             checkpoint_complete = False
+            def _checkpoint_trainer_state():
+                return {
+                    "global_step": current_step,
+                    # HF checkpoints TrainerState wholesale, so
+                    # epoch travels with global_step and a resumed
+                    # run reports progress from on_train_begin.
+                    # Same key name as trainer_state.json.
+                    "epoch": self.state.epoch,
+                    "train_loss_history": list(
+                        self._train_loss_history
+                    ),
+                    "train_loss_token_sum": ckpt_loss_sum,
+                    "train_loss_token_total": ckpt_loss_total,
+                    "best_metric": self._best_metric,
+                    "best_step": self._best_step,
+                    "es_patience_counter": self._es_patience_counter,
+                    **(
+                        {"loss_scale": _loss_scaler.state_dict()}
+                        if _loss_scaler is not None else {}
+                    ),
+                    # Persist the callback-visible input-token
+                    # counter so a token-budget stopping callback
+                    # does not restart at 0 on resume (HF saves
+                    # num_input_tokens_seen in trainer_state.json).
+                    "num_input_tokens_seen": int(
+                        self.state.num_input_tokens_seen
+                    ),
+                    # HF's TrainerState watermark, persisted
+                    # wholesale by _save_checkpoint. It advances
+                    # on every eval, so it is non-null even when
+                    # "best_metric"/"best_step" above are null.
+                    "callback_best_metric": (
+                        None if self.state.best_metric is None
+                        else float(self.state.best_metric)
+                    ),
+                    "callback_best_step": (
+                        None if self.state.best_global_step is None
+                        else int(self.state.best_global_step)
+                    ),
+                    # HF writes this into every checkpoint;
+                    # without it the field stays permanently
+                    # empty and no later release can recover it.
+                    "stateful_callbacks":
+                        self._export_callback_states(),
+                    # HF's trainer_state.json carries the full
+                    # log_history; without it a resumed run
+                    # loses every pre-resume entry.
+                    "log_history": list(self.state.log_history),
+                    "preference_reference": getattr(
+                        self, "_preference_reference_provenance", None,
+                    ),
+                }
+
             if is_main_process:
                 ckpt_dir = f"{args.output_dir}/checkpoint-{current_step}"
                 try:
-                    try:
-                        save_trainable_adapters(model, ckpt_dir)
-                    except ValueError as e:
-                        _main_print(f"  Unsloth: skipped checkpoint ({e})")
+                    wait_for_async_checkpoint(self)
+                    keep_step = self.state.best_global_step
+                    if start_async_checkpoint(
+                        self, ckpt_dir, model, optimizer, _checkpoint_trainer_state,
+                        # Peers cannot see a background write's failure, so distributed runs save synchronously.
+                        force_sync=(current_step >= total_steps or self.control.should_training_stop
+                                    or self.stop_requested or self._early_stopped or _sync_reference
+                                    or self.distributed_world_size > 1),
+                        after=lambda: _prune_stale_checkpoints(
+                            args.output_dir, args.save_total_limit, keep_step=keep_step,
+                        ),
+                    ):
+                        checkpoint_written = checkpoint_complete = True
+                        _main_print(f"  Saving checkpoint to {ckpt_dir} in the background")
                     else:
-                        checkpoint_written = True
-                        # Also write optimizer + trainer state so
-                        # resume_from_checkpoint restores Adam moments, step
-                        # counter, loss history, and best-model / early-stopping
-                        # tracking. Best-effort: the adapter save already
-                        # succeeded, so log failures but keep it.
                         try:
-                            save_optimizer_state(optimizer, ckpt_dir)
-                            if _sync_reference:
-                                _sampling_reference.save(ckpt_dir)
-                            save_trainer_state(
-                                {
-                                    "global_step": current_step,
-                                    # HF checkpoints TrainerState wholesale, so
-                                    # epoch travels with global_step and a resumed
-                                    # run reports progress from on_train_begin.
-                                    # Same key name as trainer_state.json.
-                                    "epoch": self.state.epoch,
-                                    "train_loss_history": list(
-                                        self._train_loss_history
-                                    ),
-                                    "train_loss_token_sum": ckpt_loss_sum,
-                                    "train_loss_token_total": ckpt_loss_total,
-                                    "best_metric": self._best_metric,
-                                    "best_step": self._best_step,
-                                    "es_patience_counter": self._es_patience_counter,
-                                    **(
-                                        {"loss_scale": _loss_scaler.state_dict()}
-                                        if _loss_scaler is not None else {}
-                                    ),
-                                    # Persist the callback-visible input-token
-                                    # counter so a token-budget stopping callback
-                                    # does not restart at 0 on resume (HF saves
-                                    # num_input_tokens_seen in trainer_state.json).
-                                    "num_input_tokens_seen": int(
-                                        self.state.num_input_tokens_seen
-                                    ),
-                                    # HF's TrainerState watermark, persisted
-                                    # wholesale by _save_checkpoint. It advances
-                                    # on every eval, so it is non-null even when
-                                    # "best_metric"/"best_step" above are null.
-                                    "callback_best_metric": (
-                                        None if self.state.best_metric is None
-                                        else float(self.state.best_metric)
-                                    ),
-                                    "callback_best_step": (
-                                        None if self.state.best_global_step is None
-                                        else int(self.state.best_global_step)
-                                    ),
-                                    # HF writes this into every checkpoint;
-                                    # without it the field stays permanently
-                                    # empty and no later release can recover it.
-                                    "stateful_callbacks":
-                                        self._export_callback_states(),
-                                    # HF's trainer_state.json carries the full
-                                    # log_history; without it a resumed run
-                                    # loses every pre-resume entry.
-                                    "log_history": list(self.state.log_history),
-                                    "preference_reference": getattr(
-                                        self, "_preference_reference_provenance", None,
-                                    ),
-                                },
-                                ckpt_dir,
-                            )
-                            checkpoint_complete = True
-                        except Exception as e:
-                            _main_print(
-                                "  Unsloth: checkpoint saved without "
-                                f"resume state ({e})"
-                            )
-                        _main_print(f"  Saved checkpoint to {ckpt_dir}")
-                        if checkpoint_complete:
-                            _prune_stale_checkpoints(
-                                args.output_dir,
-                                args.save_total_limit,
-                                keep_step=self.state.best_global_step,
-                            )
+                            save_trainable_adapters(model, ckpt_dir)
+                        except ValueError as e:
+                            _main_print(f"  Unsloth: skipped checkpoint ({e})")
+                        else:
+                            checkpoint_written = True
+                            # Also write optimizer + trainer state so
+                            # resume_from_checkpoint restores Adam moments, step
+                            # counter, loss history, and best-model / early-stopping
+                            # tracking. Best-effort: the adapter save already
+                            # succeeded, so log failures but keep it.
+                            try:
+                                save_optimizer_state(optimizer, ckpt_dir)
+                                if _sync_reference:
+                                    _sampling_reference.save(ckpt_dir)
+                                save_trainer_state(_checkpoint_trainer_state(), ckpt_dir)
+                                checkpoint_complete = True
+                            except Exception as e:
+                                _main_print(
+                                    "  Unsloth: checkpoint saved without "
+                                    f"resume state ({e})"
+                                )
+                            _main_print(f"  Saved checkpoint to {ckpt_dir}")
+                            if checkpoint_complete:
+                                _prune_stale_checkpoints(
+                                    args.output_dir,
+                                    args.save_total_limit,
+                                    keep_step=self.state.best_global_step,
+                                )
                 except BaseException as e:
                     checkpoint_error = e
             self._raise_distributed_failure(
@@ -8252,7 +8275,8 @@ class MLXTrainer:
                 if _best_step:
                     _best_dir = f"{args.output_dir}/checkpoint-{int(_best_step)}"
                     self.state.best_model_checkpoint = (
-                        _best_dir if os.path.isdir(_best_dir) else None
+                        _best_dir if os.path.isdir(_best_dir)
+                        or pending_checkpoint(self) == os.path.normpath(_best_dir) else None
                     )
                 _fire("on_save")
 
@@ -9238,6 +9262,7 @@ class MLXTrainer:
         # Report the step actually reached, which is < total_steps after an
         # early stop (self._global_step == total_steps on a full run).
         completed_steps = self._global_step
+        wait_for_async_checkpoint(self)
 
         _main_print(
             f"\nUnsloth: Training complete! "

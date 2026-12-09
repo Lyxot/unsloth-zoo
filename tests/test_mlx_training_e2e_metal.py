@@ -5304,3 +5304,160 @@ def test_mistral5_functions_keep_their_values_and_gain_gradients(monkeypatch):
         for part, (shape, scale) in enumerate((((2, 6, 2, 8), shown), (shapes[-1], 1))):
             output = lambda update, scale = None: lambda *p: update(*p, *mask)[part] * (1 if scale is None else scale)
             check(output(attention.gated_delta_kernel), output(stock_kernel), output(attention.gated_delta_ops, scale), primals, noise(20, shape), unused = part)  # no query reaches the state
+
+
+def _checkpoint_contents(folder):
+    state = json.loads((folder / "trainer_state.json").read_text())
+    for entry in state["log_history"]:  # timing differs between any two runs
+        entry.pop("peak_memory_gb", None)
+        entry.pop("tokens_per_second", None)
+    files = ("adapters.safetensors", "optimizer_state.safetensors")
+    return folder.stat().st_mode, state, {name: (folder / name).read_bytes() for name in files}
+
+
+@metal_only
+def test_background_checkpoints_match_a_synchronous_save(tmp_path, monkeypatch):
+    import time
+    from pathlib import Path
+
+    from unsloth_zoo.mlx import async_checkpoint, utils
+
+    write = utils._write_optimizer_state
+
+    def slow_write(*args, **kwargs):
+        time.sleep(0.5)  # training runs ahead of the writer, as it does on a large model
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(utils, "_write_optimizer_state", slow_write)
+    runs = {}
+    for mode in ("0", "1"):
+        monkeypatch.setenv("UNSLOTH_ASYNC_CHECKPOINT", mode)
+        before = async_checkpoint.ASYNC_CHECKPOINT_STATS["deferred_saves"]
+        out = Path(tmp_path / mode)
+        _train(out, max_steps=6, save_steps=2, optim="adamw_8bit")
+        runs[mode] = {step: _checkpoint_contents(out / f"checkpoint-{step}") for step in (2, 4, 6)}
+        deferred = async_checkpoint.ASYNC_CHECKPOINT_STATS["deferred_saves"] - before
+        # Steps 2 and 4 in the background; the final step's save finishes before train() returns.
+        assert deferred == (2 if mode == "1" else 0)
+        assert not list(out.glob(".checkpoint-*")), "a staging folder was left behind"
+    assert runs["0"] == runs["1"]
+
+
+@metal_only
+def test_a_failed_background_write_fails_training_and_leaves_no_checkpoint(tmp_path, monkeypatch):
+    from unsloth_zoo.mlx import utils
+
+    monkeypatch.setenv("UNSLOTH_ASYNC_CHECKPOINT", "1")
+
+    def disk_full(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(utils, "_write_optimizer_state", disk_full)
+    with pytest.raises(RuntimeError, match="background checkpoint write failed"):
+        _train(tmp_path, max_steps=4, save_steps=1)
+    assert not list(tmp_path.glob("checkpoint-*")) and not list(tmp_path.glob(".checkpoint-*"))
+
+
+@metal_only
+def test_training_ends_only_after_a_background_checkpoint_lands(tmp_path, monkeypatch):
+    import time
+
+    from transformers import TrainerCallback
+
+    from unsloth_zoo.mlx import async_checkpoint, utils
+
+    monkeypatch.setenv("UNSLOTH_ASYNC_CHECKPOINT", "1")
+    write = utils._write_optimizer_state
+
+    def slow_write(*args, **kwargs):
+        time.sleep(0.5)
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(utils, "_write_optimizer_state", slow_write)
+    seen = []
+
+    class SaveOnlyAtStep2(TrainerCallback):
+        def on_step_end(self, args, state, control, **kwargs):
+            control.should_save = state.global_step == 2  # no final save to drain the write
+
+        def on_train_end(self, args, state, control, **kwargs):
+            seen.append(sorted(path.name for path in tmp_path.iterdir() if "checkpoint" in path.name))
+
+    before = async_checkpoint.ASYNC_CHECKPOINT_STATS["deferred_saves"]
+    _callback_trainer(tmp_path, [SaveOnlyAtStep2()], max_steps=3, eval_steps=0).train()
+    assert async_checkpoint.ASYNC_CHECKPOINT_STATS["deferred_saves"] - before == 1
+    assert seen == [["checkpoint-2"]]
+
+
+def test_an_interrupted_drain_keeps_the_write_pending():
+    from unsloth_zoo.mlx import async_checkpoint
+
+    class Done:
+        waits = 0
+
+        def wait(self):
+            Done.waits += 1
+            if Done.waits == 1:
+                raise KeyboardInterrupt
+
+    trainer = types.SimpleNamespace()
+    pending = async_checkpoint._Pending("checkpoint-2")
+    pending.done, pending.thread = Done(), types.SimpleNamespace(join=lambda: None)
+    trainer.__dict__[async_checkpoint._PENDING] = pending
+    with pytest.raises(KeyboardInterrupt):
+        async_checkpoint.wait_for_async_checkpoint(trainer)
+    assert async_checkpoint.pending_checkpoint(trainer) == "checkpoint-2"
+    async_checkpoint.wait_for_async_checkpoint(trainer)
+    assert async_checkpoint.pending_checkpoint(trainer) is None
+
+
+def test_only_callbacks_that_read_checkpoints_force_a_synchronous_save():
+    from transformers import TrainerCallback
+
+    from unsloth_zoo.mlx.async_checkpoint import _reads_checkpoint
+
+    class WandbCallback(TrainerCallback):
+        def on_save(self, args, state, control, **kwargs):
+            pass
+
+    class Uploader(WandbCallback):
+        pass
+
+    Uploader.__name__ = "Uploader"
+    wandb = WandbCallback()
+    wandb._log_model = "end"
+    assert not _reads_checkpoint(wandb) and not _reads_checkpoint(TrainerCallback())
+    wandb._log_model = "checkpoint"
+    assert _reads_checkpoint(wandb) and _reads_checkpoint(Uploader())
+
+
+@pytest.mark.parametrize("launched", [False, True])
+def test_a_writer_that_cannot_start_fails_the_save_instead_of_pending(tmp_path, monkeypatch, launched):
+    import threading
+
+    from unsloth_zoo.mlx import async_checkpoint, utils
+
+    monkeypatch.setenv("UNSLOTH_ASYNC_CHECKPOINT", "1")
+    monkeypatch.setattr(utils, "_trainable_adapter_tensors", lambda model: {"w": mx.zeros((2,))})
+    monkeypatch.setattr(utils, "_adapter_artifacts", lambda model, tensors: (tensors, {}))
+    monkeypatch.setattr(utils, "_optimizer_state_arrays", lambda optimizer: ({"m": mx.zeros((2,))}, None))
+
+    start = threading.Thread.start
+
+    def failing_start(self):
+        if launched:  # Ctrl-C after the thread is running, before the caller registers it
+            start(self)
+            raise KeyboardInterrupt
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", failing_start)
+    trainer = types.SimpleNamespace(args=types.SimpleNamespace(push_to_hub=False))
+    with pytest.raises(KeyboardInterrupt if launched else RuntimeError):
+        async_checkpoint.start_async_checkpoint(
+            trainer, tmp_path / "checkpoint-2", None, None, dict, force_sync=False, after=lambda: None,
+        )
+    for thread in threading.enumerate():
+        if thread.name == "unsloth-async-checkpoint":
+            thread.join()
+    assert async_checkpoint.pending_checkpoint(trainer) is None
+    assert not list(tmp_path.iterdir())

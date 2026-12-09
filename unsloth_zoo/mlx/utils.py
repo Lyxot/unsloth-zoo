@@ -15033,6 +15033,16 @@ def _inherit_target_permissions(tmp_file, target):
 
 
 def _save_adapter_artifacts(model, path, tensors, adapter_config=None):
+    # The weights are written before the config is enriched, the order this save has always had.
+    _write_adapter_tensors(path, _full_state_tensors(model, tensors))
+    _write_adapter_config(path, _enrich_mlx_adapter_config(model, adapter_config or {}))
+
+
+def _adapter_artifacts(model, tensors, adapter_config=None):
+    return _full_state_tensors(model, tensors), _enrich_mlx_adapter_config(model, adapter_config or {})
+
+
+def _full_state_tensors(model, tensors):
     # Refuse to write adapter_config.json without adapters.safetensors beside it; mlx-lm reload chokes on the missing weights file.
     if not tensors:
         raise ValueError(
@@ -15083,6 +15093,15 @@ def _save_adapter_artifacts(model, path, tensors, adapter_config=None):
                     "weight/bias arrays to persist (it may have been "
                     "quantized after attach); refusing a partial artifact."
                 )
+    return tensors
+
+
+def _write_adapter_artifacts(path, tensors, adapter_config):
+    _write_adapter_tensors(path, tensors)
+    _write_adapter_config(path, adapter_config)
+
+
+def _write_adapter_tensors(path, tensors):
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
 
@@ -15100,9 +15119,10 @@ def _save_adapter_artifacts(model, path, tensors, adapter_config=None):
         tmp_file.unlink(missing_ok=True)
         raise
 
-    adapter_config = _enrich_mlx_adapter_config(model, adapter_config or {})
+
+def _write_adapter_config(path, adapter_config):
     if adapter_config:
-        with open(path / "adapter_config.json", "w", encoding="utf-8") as f:
+        with open(Path(path) / "adapter_config.json", "w", encoding="utf-8") as f:
             json.dump(adapter_config, f, indent=2)
 
 
@@ -15572,6 +15592,10 @@ def _is_base_tensor_inside_lora_module(
 def save_trainable_adapters(model, path, adapter_config=None):
     """Save trainable parameters plus all LoRA adapter tensors, frozen or not; wrapped base weights inside LoRA modules
     are excluded, as reload leaks them and would bloat the adapter export."""
+    _save_adapter_artifacts(model, path, _trainable_adapter_tensors(model), adapter_config=adapter_config)
+
+
+def _trainable_adapter_tensors(model):
     refuse_released_vision(model, "saving", whole_model=False)
     _reject_mixed_lora_dora(model)
     trainable = dict(mlx.utils.tree_flatten(model.trainable_parameters()))
@@ -15595,15 +15619,28 @@ def save_trainable_adapters(model, path, adapter_config=None):
             "Unsloth: save_trainable_adapters() found no trainable or LoRA "
             "parameters to save. The model may be fully frozen without LoRA."
         )
-    _save_adapter_artifacts(model, path, tensors, adapter_config=adapter_config)
+    return tensors
 
 
 def save_optimizer_state(optimizer, path):
     """Save Adam/AdamW moments, step and learning_rate to optimizer_state.safetensors for identical resume; quantized
     first moments flatten to .m.0/.1/.2 and group_size/bits go in metadata."""
+    _write_optimizer_state(path, *_optimizer_state_arrays(optimizer))
+
+
+def _optimizer_state_arrays(optimizer):
+    metadata = None
+    if hasattr(optimizer, "group_size") and hasattr(optimizer, "bits"):
+        metadata = {
+            "quantized_moment_group_size" : str(optimizer.group_size),
+            "quantized_moment_bits"       : str(optimizer.bits),
+        }
+    return dict(mlx.utils.tree_flatten(optimizer.state)), metadata
+
+
+def _write_optimizer_state(path, flat, metadata):
     import os
     os.makedirs(path, exist_ok=True)
-    flat = dict(mlx.utils.tree_flatten(optimizer.state))
     target = f"{path}/optimizer_state.safetensors"
     # load_optimizer_state() returns file-backed mx.load() arrays, so checkpointing over the resume source truncates
     # them; write beside the target, then replace.
@@ -15613,11 +15650,7 @@ def save_optimizer_state(optimizer, path):
     tmp_target = f"{path}/optimizer_state.tmp.safetensors"
     try:
         precreate_private_temp(tmp_target, target)
-        if hasattr(optimizer, "group_size") and hasattr(optimizer, "bits"):
-            metadata = {
-                "quantized_moment_group_size" : str(optimizer.group_size),
-                "quantized_moment_bits"       : str(optimizer.bits),
-            }
+        if metadata:
             try:
                 mx.save_safetensors(tmp_target, flat, metadata = metadata)
             except TypeError:
