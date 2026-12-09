@@ -102,3 +102,16 @@ def test_labels_aware_path_still_uses_safe_targets():
         "make_baseline_loss_fn must still call mx.where on the labels-aware path"
     )
     assert "safe_targets" in src, "labels-aware path must keep safe_targets"
+
+
+def test_vlm_label_smoothing_matches_torch_through_the_cce_fallback(monkeypatch):
+    import types, numpy as np, torch, torch.nn.functional as F
+    from unsloth_zoo.mlx import utils
+    rng = np.random.default_rng(0)
+    logits, ids = rng.standard_normal((2, 6, 11)).astype(np.float32), rng.integers(1, 11, size=(2, 6)).astype(np.int32)
+    monkeypatch.setattr(utils, "_vlm_forward_logits", lambda _m, _b: utils.mx.array(logits))
+    batch = {"input_ids": utils.mx.array(ids), "attention_mask": utils.mx.ones((2, 6), dtype=utils.mx.int32)}
+    ref = F.cross_entropy(torch.from_numpy(logits[:, :-1]).reshape(-1, 11), torch.from_numpy(ids[:, 1:].astype(np.int64)).reshape(-1), label_smoothing=0.2)  # noqa: E501
+    no_cce_backbone = types.SimpleNamespace(language_model=types.SimpleNamespace(), get_input_embeddings=lambda: None)
+    loss, _ntoks = utils.make_vlm_cce_loss_fn(no_cce_backbone, ignore_token_ids=[], label_smoothing=0.2)(None, batch)
+    assert abs(float(loss) - float(ref)) < 1e-5

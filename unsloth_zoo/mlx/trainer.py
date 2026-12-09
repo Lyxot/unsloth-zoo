@@ -1322,16 +1322,6 @@ def _clip_grad_norm_fp32(grad, max_norm):
     return tree_map(lambda g: (g.astype(mx.float32) * scale).astype(g.dtype), grad), total_norm
 
 
-def _validate_label_smoothing(value, is_vlm):
-    """Shared normalizer: domain (config errors raise, model-derived fall back); adds VLM rule."""
-    eps = _normalize_label_smoothing(value)
-    if is_vlm and eps > 0.0:
-        raise ValueError(
-            "label_smoothing_factor > 0 is not supported for VLM training on MLX."
-        )
-    return eps
-
-
 def _resolve_sft_loss_type(args, *, fused):
     loss_type = getattr(args, "loss_type", "nll")
     if loss_type not in ("nll", "dft"):
@@ -1619,7 +1609,7 @@ class MLXTrainingConfig:
     per_device_eval_batch_size: int | None = None
     image_size: object = None  # VLM image resize override from UnslothVisionDataCollator(resize=...)
     # Appended after image_size, before the streaming fields, so a positional copy from a main config still maps correctly.
-    label_smoothing_factor: float = 0.0  # HF LabelSmoother epsilon (text models only)
+    label_smoothing_factor: float = 0.0  # HF LabelSmoother epsilon
 
     # Opt-in global grad_norm (appended for positional binding); no-op under global-norm clipping; off: grad_norm
     # absent, no reduction in graph; on: one cross-tree fp32 reduction per update; reports the pre-clip fp32 norm of the
@@ -5816,8 +5806,8 @@ class MLXTrainer:
         preference_kind = self.preference_kind
         if preference_kind:
             use_cce = False
-        label_smoothing = 0.0 if preference_kind else _validate_label_smoothing(
-            getattr(args, "label_smoothing_factor", 0.0), is_vlm,
+        label_smoothing = 0.0 if preference_kind else _normalize_label_smoothing(
+            getattr(args, "label_smoothing_factor", 0.0),
         )
         sft_loss_type = "nll" if preference_kind else _resolve_sft_loss_type(
             args, fused=use_cce and label_smoothing == 0.0
@@ -5889,6 +5879,7 @@ class MLXTrainer:
                     assistant_token_id=_atid,
                     ignore_token_ids=_vlm_ignore_token_ids,
                     loss_type=sft_loss_type,
+                    label_smoothing=label_smoothing,
                 )
                 cce_backend = getattr(loss_fn, "_unsloth_cce_backend", "unknown")
                 if sft_loss_type == "dft" and cce_backend != "runtime-cce":
@@ -5908,6 +5899,7 @@ class MLXTrainer:
                     model,
                     assistant_token_id=_atid,
                     ignore_token_ids=_vlm_ignore_token_ids,
+                    label_smoothing=label_smoothing,
                 )
                 _main_print("Unsloth: Using VLM standard cross-entropy loss.")
         else:
