@@ -1899,7 +1899,7 @@ def test_grpo_scores_a_reference_model_through_its_own_scorer(monkeypatch):
 
     policy, reference = TinyModel(), TinyModel()
     make = _owned_scorers(monkeypatch, lambda model: 1.0 if model is reference else 2.0)
-    plan = types.SimpleNamespace(with_reference=True, score_temperature=0.5, _prefix=False)
+    plan = types.SimpleNamespace(with_reference=True, score_temperature=0.5, _prefix=False, token_advantages=False)
     held = preference.ReferencePolicy(model=reference)
     grpo.GRPOBatchPlan.bind(plan, policy, [], trainer_state=None, reference_policy=held,
                             scorer=make(policy, temperature=0.5))
@@ -5127,7 +5127,7 @@ def test_grpo_config_refuses_what_trl_refuses(overrides, match):
 
 
 def test_vllm_rollout_params_let_vllm_sampling_params_override_all_but_what_grpo_config_owns():
-    from unsloth_zoo.mlx.grpo import GRPOSampling, vllm_rollout_params
+    from unsloth_zoo.mlx.grpo import GRPOSampling, grpo_distillation_sampler_problem, vllm_rollout_params
 
     class SamplingParams:
         def __init__(self, temperature=1.0, top_p=1.0, top_k=-1, min_p=0.0, seed=None, max_tokens=16, n=1,
@@ -5147,6 +5147,9 @@ def test_vllm_rollout_params_let_vllm_sampling_params_override_all_but_what_grpo
     # Unsloth's vLLMSamplingParams records what was passed, so an explicit default still overrides.
     user._set_kwargs = dict(top_p=1.0, seed=1, bogus=2)
     assert vllm_rollout_params(sampling, 5, user) == {**base, "top_p": 1.0}
+    rescoring = lambda params: grpo_distillation_sampler_problem(sampling, 0.9, rollout_logps=False, vllm_params=params)  # noqa: E731
+    assert rescoring(vllm_rollout_params(sampling, 5, user)) is None
+    assert "structured_outputs" in rescoring({**base, "top_p": 1.0, "stop": ["</s>"], "structured_outputs": object()})
     # top_p=0 keeps the most likely token, which vLLM spells top_k=1 (it rejects top_p=0).
     zero = GRPOSampling(max_tokens=8, top_p=0.0, top_k=5)
     assert vllm_rollout_params(zero, 5) == {**base, "temperature": 1.0, "top_p": 1.0, "top_k": 1}

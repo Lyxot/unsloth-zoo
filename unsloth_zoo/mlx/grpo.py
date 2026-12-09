@@ -161,6 +161,11 @@ def vllm_rollout_params(sampling, eos_id, vllm_sampling_params=None):
     return params
 
 
+def vllm_temperature(temperature):
+    """The temperature vLLM samples at, which its log-probs are taken at too: never below 0.01."""
+    return max(temperature, 0.01)
+
+
 def cut_completion(token_ids, finish_reason, *, eos_id, pad_id):
     """TRL's completion runs through the first EOS and reports whether it was truncated; the generation engine leaves the stopping id out of token_ids."""
     ids = [int(token) for token in token_ids]
@@ -260,7 +265,7 @@ def scalerl_sample_weights(rewards, num_generations, lengths, exclude, prompt_le
     rows = np.repeat(keep, num_generations).astype(np.float64)
     tokens = (lengths * rows).reshape(-1, num_generations).sum(axis=1)
     if prompt_level:
-        weights = rows / (np.repeat(np.maximum(tokens, 1.0), num_generations) * max(int(keep.sum()), 1))
+        weights = rows / (np.repeat(np.maximum(tokens, 1.0), num_generations) * max(int((tokens > 0).sum()), 1))
     else:
         weights = rows / max(float(tokens.sum()), 1.0)
     return weights.astype(np.float32), float(1.0 - keep.mean())
@@ -375,6 +380,11 @@ def _masked_mean(values, mask):
     return (values * mask).sum() / mx.maximum(mask.sum(), mx.array(1.0))
 
 
+def _per_token(advantages):
+    """A row's advantage for each of its tokens; on-policy distillation hands them per token already."""
+    return advantages if advantages.ndim == 2 else advantages[:, None]
+
+
 def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None):
     """Unsloth's ``grpo_compute_loss`` per-token loss, KL and importance weight."""
     keep = mask > 0
@@ -384,7 +394,7 @@ def grpo_terms(objective, new, advantages, mask, *, old=None, ref=None):
         old = mx.where(old[1], old[0], mx.stop_gradient(new))
     old = None if old is None else mx.where(keep, old, zero)
     ref = None if ref is None else mx.where(keep, ref, zero)
-    advantages = advantages[:, None]
+    advantages = _per_token(advantages)
     log_ratio = new - (mx.stop_gradient(new) if old is None else old)
     if objective.importance_sampling_level == "sequence":
         log_ratio = ((log_ratio * mask).sum(-1) / mx.maximum(mask.sum(-1), mx.array(1.0)))[:, None]
@@ -425,7 +435,7 @@ def grpo_stats(objective, kl, coef_1, advantages, mask):
     else:
         row_kl = (kl * mask).sum(-1) / mx.maximum(rows, mx.array(1.0))
         mean_kl = row_kl.sum() / mx.maximum((rows > 0).sum(), mx.array(1))
-    advantages = advantages[:, None]
+    advantages = _per_token(advantages)
     low = mx.logical_and(coef_1 < 1 - objective.epsilon, advantages < 0).astype(mx.float32)
     high = mx.logical_and(coef_1 > 1 + objective.epsilon_high, advantages > 0).astype(mx.float32)
     region = mx.logical_or(low > 0, high > 0).astype(mx.float32)
@@ -914,6 +924,7 @@ class _Generation:
     eager: bool = False
     features: list | None = None
     vision_inputs: dict | None = None  # (first row, width) -> that micro-batch's vision inputs
+    token_advantages: list | None = None  # on-policy distillation's per-token term, laid out as log-probs
 
 
 class GRPOBatchPlan:
@@ -928,9 +939,10 @@ class GRPOBatchPlan:
         with_old_logps, with_reference, max_seq_length, seed, counts_tokens=True,
         processor=None, model_config=None, vision=False, rollout_old=False, group_by_length=False, layout_block=1,
         skip_zero_advantage=False, sample_weighting=None, media_signatures=None, prefix_grouping=False,
-        first_pass_slots=0,
+        first_pass_slots=0, token_advantages=False,
     ):
         self._dataset = dataset
+        self.token_advantages = token_advantages
         self._first_pass_slots = first_pass_slots
         self._media_signatures = media_signatures
         self._tokenizer = tokenizer
@@ -956,7 +968,8 @@ class GRPOBatchPlan:
         self.seed = seed
         self.counts_tokens = counts_tokens
         self.group_by_length = group_by_length
-        self.skip_zero_advantage = skip_zero_advantage
+        # With a per-token distillation term, a zero row advantage no longer means a zero gradient.
+        self.skip_zero_advantage = skip_zero_advantage and not token_advantages
         self.sample_weighting = sample_weighting
         self._prefix = prefix_grouping
         self._prefix_tokr = float(os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER_TOKR", "1.3"))
@@ -994,7 +1007,7 @@ class GRPOBatchPlan:
     def bind(
         self, model, reward_funcs, *, trainer_state, reward_weights=None,
         reference_policy=None, rollout_context=None, keep_completions=False, scorer=None,
-        step_compiled=None, vllm_params=None,
+        step_compiled=None, vllm_params=None, distillation=None,
     ):
         """Attach the policy, rewards and reference; trainer_state reaches reward functions and counts prompt and
         completion tokens as TRL does; keep_completions holds the latest texts; scorer is the loss's runtime CCE, so
@@ -1009,6 +1022,9 @@ class GRPOBatchPlan:
             [1.0] * len(self._reward_funcs) if reward_weights is None
             else [float(weight) for weight in reward_weights]
         )
+        if self.token_advantages != (distillation is not None):
+            raise ValueError("Unsloth MLX GRPO: distillation must be given exactly when the plan has token_advantages.")
+        self._distillation = distillation
         self._reference_policy = reference_policy
         self._trainer_state = trainer_state
         self._rollout_context = rollout_context or nullcontext
@@ -1400,6 +1416,9 @@ class GRPOBatchPlan:
         weights = None
         if self.sample_weighting is not None:
             combined = np.nansum(rewards * np.asarray(self._reward_weights, dtype=np.float32)[None, :], axis=1)
+            if self.token_advantages:  # a group no reward function scored still learns from its teacher: no variance to judge
+                unscored = np.isnan(rewards).all(axis=1).reshape(-1, self.num_generations).all(axis=1)
+                combined[np.repeat(unscored, self.num_generations)] = np.nan
             weights, excluded = scalerl_sample_weights(
                 combined.astype(np.float32), self.num_generations, lengths * kept, *self.sample_weighting,
             )
@@ -1483,6 +1502,10 @@ class GRPOBatchPlan:
                     ),
                     visit, sequences, prompt_lengths, media, held=held,
                 )
+            token_advantages = None
+            if self._distillation is not None:
+                sampler = old if rollout is not None else None
+                token_advantages = self._distillation_advantages(visit, sequences, prompt_lengths, sampler, kept[order])
         finally:
             self._eager_generation = False
         return _Generation(
@@ -1490,7 +1513,41 @@ class GRPOBatchPlan:
             advantages=advantages[order], kept=kept[order].astype(np.int32), old=old, ref=ref,
             generation_tokens=int((lengths * kept).sum()), media=media, skipped=skipped,
             weights=None if weights is None else weights[order], eager=eager, features=self._features, vision_inputs=held,
+            token_advantages=token_advantages,
         )
+
+    def _distillation_advantages(self, visit, sequences, prompt_lengths, sampler=None, kept=None):
+        """Tinker's on-policy distillation term per sampled token, ``-coef * (log q - log p_teacher)``, zero over the
+        prompt and where either is not finite; q is the sampler's (sampler, else the policy at the scoring
+        temperature) and the teacher is scored untempered."""
+        coef, teacher_logps, terminal = self._distillation
+        temperature = self.score_temperature if self._vllm_params is None else vllm_temperature(self.score_temperature)
+        score = lambda scorer: self._score(  # noqa: E731
+            lambda batch, lengths, indices, prefix: scorer(batch, lengths, indices, prefix),
+            visit, sequences, prompt_lengths, None,
+        )
+        # Both sides are scored in eval mode, as the sampler ran (no dropout or NEFTune), and q through the teacher's
+        # own scorer (not CCE), so an identical teacher gives zero at temperature 1.
+        flags = generate_module._snapshot_training_flags([module for _, module in self._model.named_modules()])
+        try:
+            self._model.eval()
+            if sampler is None or terminal is not None:
+                scored = score(lambda batch, *_: grpo_terminal_logps(
+                    self._model, batch, temperature, terminal, excess=sampler is not None))
+                sampler = scored if sampler is None else [q + e for q, e in zip(sampler, scored)]
+            teacher = score(lambda batch, *_: teacher_logps(self._model, batch, terminal))
+        finally:
+            generate_module._restore_training_flags(flags)
+        rows, gap, count = [], 0.0, 0
+        for row, (q, p, prompt) in enumerate(zip(sampler, teacher, prompt_lengths)):
+            diff = np.asarray(q, np.float32) - np.asarray(p, np.float32)
+            diff[:int(prompt) - 1] = 0.0
+            diff[~np.isfinite(diff)] = 0.0
+            if kept is None or kept[row]:  # the metric skips rows the loss masks as truncated
+                gap, count = gap + float(diff.sum()), count + len(diff) - int(prompt) + 1
+            rows.append(-float(coef) * diff)
+        self._record("distillation/teacher_kl", gap / max(count, 1))
+        return rows
 
     def _rollout_logps(self, prompts, results, completion_ids):
         """Old log-probs as the rollout sampled each completion id, zero over the prompt, as scoring lays them out."""
@@ -1534,7 +1591,7 @@ class GRPOBatchPlan:
         # CCE indices are a function of the width, so they name no family of their own.
         family = (
             "grpo_tuple", ((rows, "sequence"), "int32"), ((rows, 2), "int32"),
-            ((2,), "float32"), ((rows,), "float32"), ((rows,), "int32"),
+            ((2,), "float32"), held if self.token_advantages else ((rows,), "float32"), ((rows,), "int32"),
             ((held, ((), "bool")) if self._first_pass_slots else held) if self.with_old_logps else None,
             held if self.with_reference else None,
         )
@@ -1581,6 +1638,9 @@ class GRPOBatchPlan:
                     raise RuntimeError("Unsloth MLX GRPO: a first pass's log-probs were not kept as the old ones.")
             return mx.array(table)
 
+        advantages = mx.array(generation.advantages[position:position + self.batch_size])
+        if generation.token_advantages is not None:
+            advantages = advantages[:, None] + held(generation.token_advantages)
         old = held(generation.old)
         if old is not None and self._first_pass_slots:
             old = (old, mx.array(generation.old[position] is not None))
@@ -1593,8 +1653,7 @@ class GRPOBatchPlan:
             self._inputs(batch, lengths, media, ids_only=prefix is not None, features=features,
                          held=generation.vision_inputs, key=(position, width)), mx.array(lengths),
             mx.array([self.steps_per_generation, generation.generation_tokens], dtype=mx.float32),
-            mx.array(generation.advantages[position:position + self.batch_size]),
-            mx.array(generation.kept[position:position + self.batch_size]),
+            advantages, mx.array(generation.kept[position:position + self.batch_size]),
             old, held(generation.ref),
         )
         if self._families is not None and phase is not None and self._family_drift is None and not generation.eager:
@@ -1700,7 +1759,7 @@ def create_grpo_batch_plan(
     shuffle=True, seed=None, num_batches=None, num_epochs=None, processor=None, model_config=None,
     group_by_length=False, skip_zero_advantage=False, sample_weighting=None, prefix_grouping=False,
     first_pass_old_logps=False,
-    rollout_logprobs_as_old=False,
+    rollout_logprobs_as_old=False, token_advantages=False,
 ):
     """Encode prompts once; TRL RepeatSampler schedule; batch_size counts completions;
     group_by_length sorts rows by length within each optimizer step; skip_zero_advantage puts
@@ -1763,7 +1822,7 @@ def create_grpo_batch_plan(
         processor=processor, model_config=model_config, vision=vision, rollout_old=rollout_old,
         group_by_length=group_by_length, layout_block=math.gcd(steps_per_generation, grad_accum),
         skip_zero_advantage=skip_zero_advantage, sample_weighting=sample_weighting, media_signatures=signatures,
-        prefix_grouping=prefix_grouping, first_pass_slots=first_pass,
+        prefix_grouping=prefix_grouping, first_pass_slots=first_pass, token_advantages=token_advantages,
     )
 
 
@@ -1772,6 +1831,7 @@ def create_grpo_eval_plan(
     dataset, tokenizer, *, num_generations, batch_size, sampling, max_seq_length,
     score_temperature=None, scale_rewards="group", mask_truncated_completions=False,
     with_reference=False, max_prompt_length=None, seed=None, processor=None, model_config=None, sample_weighting=None,
+    token_advantages=False,
 ):
     """TRL's eval RepeatSampler order, one generation per batch_size completions (last batch may be short), on its own
     seed stream without advancing num_input_tokens_seen; sample_weighting is training's, so eval_loss scores it."""
@@ -1793,7 +1853,7 @@ def create_grpo_eval_plan(
         scale_rewards=scale_rewards, mask_truncated_completions=mask_truncated_completions,
         with_old_logps=False, with_reference=with_reference, max_seq_length=max_seq_length,
         seed=_derived_seed(seed, 1), counts_tokens=False, sample_weighting=sample_weighting,
-        processor=processor, model_config=model_config, vision=vision,
+        processor=processor, model_config=model_config, vision=vision, token_advantages=token_advantages,
     )
 
 _GENERATION_KWARGS = (
@@ -2176,6 +2236,7 @@ def resolve_grpo_config(config):
         )
     _resolve_scalerl_options(config)
     _resolve_prefix_grouper(config)
+    grpo_distillation_coef(config)
     grpo_objective(config)
     grpo_sampling(config)
 
@@ -2192,3 +2253,110 @@ def format_completions(sample, step, limit=None):
             f"{sample['advantage'][row]:.2f}",
         )))
     return "\n".join(lines)
+
+
+def grpo_distillation_coef(config):
+    """unsloth_distillation_coef, validated as on CUDA Unsloth; 0 switches on-policy distillation off."""
+    coef = float(getattr(config, "unsloth_distillation_coef", 0.0) or 0.0)
+    if not (0.0 <= coef < float("inf")):
+        raise ValueError(f"Unsloth: unsloth_distillation_coef must be a finite float >= 0, not {coef!r}.")
+    return coef
+
+
+# SamplingParams fields that decide where a completion stops or how it is returned, never its tokens' odds.
+_VLLM_ODDS_NEUTRAL = frozenset((
+    "n", "seed", "max_tokens", "stop", "stop_token_ids", "ignore_eos", "include_stop_str_in_output", "detokenize",
+    "skip_special_tokens", "spaces_between_special_tokens", "output_kind", "stream_interval", "skip_clone",
+    "output_text_buffer_length", "logprobs", "flat_logprobs", "logprob_token_ids", "prompt_logprobs",
+    "prompt_logprob_token_ids", "prompt_logprob_start", "repetition_detection", "skip_reading_prefix_cache",
+    "routed_experts_prompt_start",
+    "top_k", "top_p", "min_p", "repetition_penalty", "temperature",  # checked against their defaults below
+))
+
+
+def grpo_distillation_sampler_problem(sampling, score_temperature, *, rollout_logps, vllm_params=None):
+    """Why rescoring the sampled tokens at the scoring temperature would not be their sampler, or None."""
+    if rollout_logps:
+        return None
+    # Under vLLM its merged SamplingParams are the sampler; otherwise the native sampling settings are.
+    source = vars(sampling) if vllm_params is None else vllm_params
+    used = {key for key, default in (("top_k", (None, 0, -1)), ("top_p", (None, 1, 1.0)), ("min_p", (None, 0, 0.0)),
+                                     ("repetition_penalty", (None, 1, 1.0))) if source.get(key) not in default}
+    if source.get("temperature") not in (None, score_temperature):
+        used.add("a temperature override")
+    # Any other vLLM field the run sets edits the odds (penalties, logit_bias, min_tokens, structured outputs, ...).
+    used |= {key for key, value in (vllm_params or {}).items() if key not in _VLLM_ODDS_NEUTRAL and value}
+    if not used:
+        return None
+    return (
+        "Unsloth: unsloth_distillation_coef rescores the sampled tokens over the full vocabulary at "
+        f"args.temperature when the rollout has no sampling logprobs, which does not reproduce the sampler under "
+        f"{', '.join(sorted(used))}. Leave those at their defaults."
+    )
+
+
+def grpo_terminal_logps(model, batch, temperature, terminal=None, excess=False):
+    """completion_logps, except that a target in terminal (token ids) scores the log of the set's summed probability;
+    with excess, only what that adds over the target's own log-prob (zero off the set)."""
+    if terminal is None:
+        return mx.stop_gradient(completion_logps(model, batch, temperature))
+    logits = _preference_logits(model, batch).astype(mx.float32)
+    if max(terminal) >= logits.shape[-1]:  # the logit width, which a config's (padded) vocab_size need not be
+        raise ValueError(f"Unsloth: unsloth_distillation_terminal_tokens id {max(terminal)} is past the model's "
+                         f"{logits.shape[-1]} logits.")
+    if temperature != 1.0:
+        logits = logits / temperature
+    targets = _preference_ids(batch)[:, 1:]
+    targets = mx.where((targets >= 0) & (targets < logits.shape[-1]), targets, 0)
+    token = -nn.losses.cross_entropy(logits, targets, reduction="none").reshape(targets.shape)
+    ids = mx.array(terminal, dtype=mx.int32)
+    stop = mx.logsumexp(logits[..., ids], axis=-1) - mx.logsumexp(logits, axis=-1)
+    in_set = (targets[..., None] == ids).any(axis=-1)
+    return mx.stop_gradient(mx.where(in_set, stop - token, 0.0) if excess else mx.where(in_set, stop, token))
+
+
+def grpo_distillation_teacher(teacher_model=None, teacher_policy=None):
+    """(model, batch, terminal) -> the teacher's untempered log-prob of each next token: teacher_model's, or the
+    policy's own under teacher_policy (the adapter-off base)."""
+
+    def logps(model, batch, terminal=None):
+        if teacher_policy is None:
+            return grpo_terminal_logps(teacher_model, batch, 1.0, terminal)
+        with teacher_policy.activate(model) as teacher:
+            return grpo_terminal_logps(teacher, batch, 1.0, terminal)
+
+    return logps
+
+
+def grpo_distillation_terminal_ids(config, tokenizer):
+    """unsloth_distillation_terminal_tokens (comma separated tokens, or a list of tokens or ids) as a tuple of ids."""
+    terminal = getattr(config, "unsloth_distillation_terminal_tokens", None)
+    if not terminal:
+        return None
+    if not grpo_distillation_coef(config):
+        raise ValueError("Unsloth: unsloth_distillation_terminal_tokens is set but unsloth_distillation_coef is 0.")
+    tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
+    ids = []
+    for item in terminal.split(",") if isinstance(terminal, str) else list(terminal):
+        if isinstance(item, str):
+            item = item.strip()
+            if not item:
+                continue
+            token_id = tokenizer.convert_tokens_to_ids(item)
+            unk = getattr(tokenizer, "unk_token_id", None)
+            if not isinstance(token_id, int) or (
+                unk is not None and token_id == unk and item != getattr(tokenizer, "unk_token", None)
+            ):
+                raise ValueError(f"Unsloth: unsloth_distillation_terminal_tokens: {item!r} is not a single token of this tokenizer.")
+        else:
+            token_id = item
+        if isinstance(token_id, bool) or not isinstance(token_id, int) or token_id < 0:
+            raise ValueError(f"Unsloth: unsloth_distillation_terminal_tokens: {item!r} is not a token id of this model.")
+        if token_id not in ids:
+            ids.append(token_id)
+    if len(ids) < 2:
+        raise ValueError(
+            "Unsloth: unsloth_distillation_terminal_tokens needs at least two distinct tokens, for example "
+            "'<|im_end|>,<|endoftext|>'."
+        )
+    return tuple(ids)
