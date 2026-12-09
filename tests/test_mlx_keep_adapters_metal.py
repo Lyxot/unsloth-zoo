@@ -181,6 +181,17 @@ def test_kept_wrapper_bases_are_not_saved_modules():
         assert {k for k, _ in tree_flatten(model.trainable_parameters()) if "lora" not in k} == {"model.linear.weight", "model.linear.bias"}  # noqa: E501
 
 
+@pytest.mark.parametrize("bias,count", [("lora_only", 2), ("all", 8)])
+def test_kept_adapters_train_their_biases_again(bias, count):
+    model = llama.Model(llama.ModelArgs(**ARGS, attention_bias=True))
+    model.set_dtype(mx.float16)
+    for _ in range(2):  # attached, then kept after a freeze
+        model = _peft(model, target_modules=["q_proj"], bias=bias)
+        trained = {k: v.dtype for k, v in tree_flatten(model.trainable_parameters()) if "lora" not in k}
+        assert trained == dict.fromkeys(model._unsloth_lora_bias_keys, mx.float32) and len(trained) == count  # Adam's eps is 0 in float16  # noqa: E501
+        model.freeze()
+
+
 def test_kept_adapters_refuse_a_qat_scheme_their_base_cannot_simulate():
     model = llama.Model(llama.ModelArgs(**ARGS))
     nn.quantize(model, group_size=32, bits=4)
@@ -328,7 +339,7 @@ def test_kept_all_linear_adapters_accept_all_linear_again():
 
 @pytest.mark.parametrize("change", [
     dict(finetune_language_layers=False), dict(finetune_mlp_modules=False),
-    dict(target_modules=["q_proj"]), dict(modules_to_save=["embed_tokens"]), dict(finetune_last_n_layers=1),
+    dict(target_modules=["q_proj"]), dict(modules_to_save=["embed_tokens"]), dict(finetune_last_n_layers=1), dict(bias="all"),
 ])
 def test_kept_adapters_refuse_any_changed_request_from_the_same_session(change):
     model = _peft(llama.Model(llama.ModelArgs(**ARGS)))

@@ -494,3 +494,33 @@ def test_modules_to_save_trains_suffix_matches_in_full_and_exports_peft_layout()
     for marker in ({"_unsloth_full_state_modules": {"model.norm": "modules_to_save"}}, {"_unsloth_reloaded_parameter_keys": {"model.norm.weight"}}):  # noqa: E501
         assert "model.norm.weight" in trained(marker, target_modules=["q_proj"])[1]
     assert "model.norm.weight" not in trained({}, target_modules=["q_proj"])[1]
+
+
+def test_lora_bias_trains_and_exports_peft_layout():
+    """Never a quantized layer's affine "biases". Biases save with the adapter, even once frozen, in PEFT's layout."""
+    from unsloth_zoo.mlx.loader import _mlx_save_lora_adapters
+
+    pytest.raises(ValueError, _peft, _NormedCore(), target_modules=["q_proj"], bias="lora").match("bias must be")
+    wrapped = {"model.layers.0.self_attn.q_proj.linear.bias"}
+    unwrapped = {f"model.layers.0.{k}" for k in ("self_attn.dt_bias", "self_attn.k_proj.bias", "input_layernorm.bias", "bias_values.weight")}  # noqa: E501
+    for bias, expected in (("lora_only", wrapped), ("all", wrapped | unwrapped)):
+        m, d = _NormedCore(), tempfile.mkdtemp()
+        attn = m.model.layers[0].self_attn
+        attn.q_proj, attn.dt_bias = nn.Linear(32, 32), mx.zeros((4,))
+        attn.k_proj, m.model.layers[0].bias_values = nn.QuantizedLinear(32, 32, bias=True, group_size=32, bits=4), nn.Embedding(4, 2)  # noqa: E501
+        _peft(m, target_modules=["q_proj"], bias=bias)
+        assert {k for k, _ in mu.tree_flatten(m.trainable_parameters()) if "lora" not in k} == expected
+        m.freeze()  # as for inference after training
+        _mlx_save_lora_adapters(m, os.path.join(d, "mlx"))
+        _mlx_save_lora_adapters(m, os.path.join(d, "peft"), adapter_format="peft")
+        assert expected <= set(mx.load(os.path.join(d, "mlx", "adapters.safetensors")))
+        peft_keys = {k for k in mx.load(os.path.join(d, "peft", "adapter_model.safetensors")) if "lora" not in k}
+        assert peft_keys == {f"base_model.model.{k.replace('.linear.', '.base_layer.')}" for k in expected}
+        assert json.load(open(os.path.join(d, "peft", "adapter_config.json")))["bias"] == bias
+    from unsloth_zoo.mlx.vllm_utils import plain_lora
+    assert not plain_lora(m)  # frozen, yet its trained biases keep vLLM's LoRA-only path off
+    with pytest.raises(ValueError, match="already trains biases with bias='all'"):
+        _peft(m, target_modules=["v_proj"])
+    m.model_type = "gpt_oss"  # transformers packs its expert biases differently
+    with pytest.raises(ValueError, match="only verified"):
+        _mlx_save_lora_adapters(m, os.path.join(d, "unverified"), adapter_format="peft")

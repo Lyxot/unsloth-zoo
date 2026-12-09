@@ -2690,6 +2690,19 @@ def _warn_resume_adapter_mismatch(model, adapter_file):
 
     uncovered = sorted(name for name in live
                        if not (covered(name, "lora_a") and covered(name, "lora_b")))
+    try:
+        with open(os.path.join(os.path.dirname(adapter_file), "adapter_config.json")) as f:
+            saved_biases = set(json.load(f).get("unsloth_lora_bias_keys") or ())
+    except (OSError, ValueError):
+        saved_biases = set()
+    dropped = sorted(saved_biases - set(getattr(model, "_unsloth_lora_bias_keys", None) or ()))
+    if dropped:
+        warnings.warn(
+            f"Unsloth: resuming from {adapter_file!r}, which trained {len(dropped)} biases this model does not train "
+            f"(for example {dropped[:3]!r}); they load frozen and the next save drops them. Pass the bias= the "
+            "checkpoint was trained with to resume exactly.",
+            stacklevel=2,
+        )
     if not uncovered:
         return
     warnings.warn(

@@ -15075,6 +15075,15 @@ def _inherit_target_permissions(tmp_file, target):
         pass  # Filesystem that will not take a chmod.
 
 
+def _trained_bias_tensors(model):
+    """Recorded trained biases, read from all parameters so a model frozen after training still saves them."""
+    keys = getattr(model, "_unsloth_lora_bias_keys", None)
+    if not keys:
+        return {}
+    params = dict(mlx.utils.tree_flatten(model.parameters()))
+    return {key: params[key] for key in sorted(keys) if key in params}
+
+
 def _save_adapter_artifacts(model, path, tensors, adapter_config=None):
     # Refuse to write adapter_config.json without adapters.safetensors beside it; mlx-lm reload chokes on the missing weights file.
     if not tensors:
@@ -15083,6 +15092,7 @@ def _save_adapter_artifacts(model, path, tensors, adapter_config=None):
             "tensors; use save_lora_adapters() or "
             "save_trainable_adapters() at the public entry point."
         )
+    tensors = {**_trained_bias_tensors(model), **tensors}
     _fs_map = dict(getattr(model, "_unsloth_full_state_modules", None) or {})
     if _fs_map:
         _by_name = dict(model.named_modules())
@@ -16356,6 +16366,14 @@ def _enrich_mlx_adapter_config(model, adapter_config):
     else:
         adapter_config.pop("full_state_modules", None)
         adapter_config.pop("full_state_trainable", None)
+
+    _bias_mode = getattr(model, "_unsloth_lora_bias", "none")
+    if _bias_mode != "none":
+        adapter_config["bias"] = _bias_mode
+        adapter_config["unsloth_lora_bias_keys"] = sorted(_trained_bias_tensors(model))
+    else:
+        adapter_config.pop("bias", None)
+        adapter_config.pop("unsloth_lora_bias_keys", None)
 
     if getattr(model, "_unsloth_peft_converted", False):
         adapter_config["unsloth_peft_converted"] = True

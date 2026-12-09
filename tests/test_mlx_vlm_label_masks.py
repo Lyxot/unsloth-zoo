@@ -1494,7 +1494,7 @@ def test_released_vision_saves_lora_adapters(tmp_path):
     assert (tmp_path / "via_merged" / "adapters.safetensors").exists()
 
 
-@pytest.mark.parametrize("state", ["vision LoRA", "frozen reloaded projector", "trained projector"])
+@pytest.mark.parametrize("state", ["vision LoRA", "frozen reloaded projector", "frozen trained bias", "trained projector"])
 def test_released_adapter_state_refuses_an_adapter_save(tmp_path, state):
     from mlx_lm.tuner.lora import LoRALinear
     from unsloth_zoo.mlx import loader, utils
@@ -1504,6 +1504,9 @@ def test_released_adapter_state_refuses_an_adapter_save(tmp_path, state):
         model.vision_tower[0] = LoRALinear.from_base(model.vision_tower[0], r=2)
     elif state == "frozen reloaded projector":
         model._unsloth_reloaded_parameter_keys = {"multi_modal_projector.weight"}
+        model.freeze()
+    elif state == "frozen trained bias":  # bias="all" trained it; the model was then frozen for inference
+        model._unsloth_lora_bias_keys = {"multi_modal_projector.bias"}
         model.freeze()
     else:
         from mlx_lm.tuner.lora import LoRAEmbedding

@@ -287,3 +287,12 @@ def test_load_lora_builds_path_requests_and_releases_live_snapshots(monkeypatch,
     assert model.vllm_engine.removed == [live.lora_int_id] and not os.path.exists(live.lora_path)
     vllm_utils.release_lora(model, first)
     assert saved.exists()
+    (biased := tmp_path / "biased").mkdir()  # vLLM refuses trained biases only at the first generation
+    (biased / "adapters.safetensors").write_text("")  # an MLX adapter is refused before a PEFT copy is staged
+    (biased / "adapter_config.json").write_text('{"unsloth_lora_bias_keys": ["q_proj.bias"]}')  # PEFT conversion infers the mode
+    with pytest.raises(ValueError, match="trained biases"):
+        vllm_utils.load_lora(model, biased)
+    model._unsloth_lora_bias, staged = "lora_only", set(os.listdir(vllm_utils._scratch_root))
+    with pytest.raises(ValueError, match="trained biases"):
+        vllm_utils.load_lora(model, load_tensors=True)
+    assert converted == [str(mlx_dir)] and set(os.listdir(vllm_utils._scratch_root)) == staged

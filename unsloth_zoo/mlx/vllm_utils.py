@@ -20,6 +20,7 @@ import atexit
 import contextlib
 import importlib.util
 import itertools
+import json
 import os
 import shutil
 import tempfile
@@ -318,7 +319,9 @@ def plain_lora(model):
 
     modules = list(iter_mlx_lora_modules(model))
     trainable = (name.rsplit(".", 1)[-1] for name, _ in tree_flatten(model.trainable_parameters()))
-    return bool(modules) and all(type(m) is LoRALinear for _, m in modules) and all(n in ("lora_a", "lora_b") for n in trainable)
+    # Trained biases and full modules count even once the model is frozen for inference.
+    trained = any(getattr(model, k, None) for k in ("_unsloth_intentional_trainable_keys", "_unsloth_reloaded_parameter_keys", "_unsloth_lora_bias_keys"))  # noqa: E501
+    return bool(modules) and all(type(m) is LoRALinear for _, m in modules) and all(n in ("lora_a", "lora_b") for n in trainable) and not trained  # noqa: E501
 
 
 def _live_adapter(model):
@@ -395,6 +398,20 @@ def load_lora(model, save_directory=None, load_tensors=False, lora_request_id=No
     from vllm.lora.request import LoRARequest
 
     adapter = _live_adapter(model) if load_tensors and getattr(model.vllm_engine, "_unsloth_in_memory_lora", False) else None
+    if adapter is None:  # before staging a PEFT copy
+        bias = getattr(model, "_unsloth_lora_bias", "none") if load_tensors else "none"
+        config_path = os.path.join(os.fspath(save_directory), "adapter_config.json") if save_directory else ""
+        if not load_tensors and os.path.exists(config_path):
+            with open(config_path) as f:
+                config = json.load(f)
+            bias = config.get("bias", "none") if isinstance(config, dict) else "none"
+            if bias in (None, "none") and isinstance(config, dict) and config.get("unsloth_lora_bias_keys"):
+                bias = "lora_only"
+        if bias not in (None, "none"):  # vLLM would refuse only at the first generation
+            raise ValueError(
+                f"Unsloth MLX: vLLM cannot serve a LoRA adapter with trained biases (bias={bias!r}); "
+                "generate with MLX (fast_inference=False) or merge the adapter first."
+            )
     if adapter is not None:
         # One live adapter per engine: vllm-metal keeps every request it served, so each unreleased snapshot would stay.
         if getattr(model.vllm_engine, "_unsloth_live_lora", None) is not None:

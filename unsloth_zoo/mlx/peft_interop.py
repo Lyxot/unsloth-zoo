@@ -787,6 +787,7 @@ def convert_mlx_dir_to_peft(src, dst, module_types=None, model_type=None):
     peft_names = {}
     rejected = {}
     full_state_out = {}
+    biases, bias_keys = {}, set(cfg.get("unsloth_lora_bias_keys") or ())
     for key, tensor in tensors.items():
         fsm = re.match(r"^(.+)\.(weight|bias)$", key)
         if fsm is not None:
@@ -808,6 +809,9 @@ def convert_mlx_dir_to_peft(src, dst, module_types=None, model_type=None):
                     )
                 _slot[fsm.group(2)] = tensor
                 continue
+        if key in bias_keys:
+            biases[tuple(key.rsplit(".", 1))] = tensor
+            continue
         magm = re.match(r"^(.+)\.m$", key)
         if magm is not None and str(cfg.get("fine_tune_type", "")).lower() == "dora":
             pairs.setdefault(magm.group(1), {})["m_vec"] = tensor
@@ -826,6 +830,15 @@ def convert_mlx_dir_to_peft(src, dst, module_types=None, model_type=None):
             continue
         peft_names[path] = peft_path
         pairs.setdefault(path, {})[m.group(2)] = tensor
+    bias_out = {}
+    for (owner, leaf), tensor in sorted(biases.items()):
+        wrapped = owner.rpartition(".")[0]
+        if model_type not in PEFT_EXPORT_VERIFIED_FAMILIES:
+            rejected[f"{owner}.{leaf}"] = _unverified_family_reason(model_type)
+        elif leaf == "bias" and wrapped in peft_names:
+            bias_out[f"{_PEFT_PREFIX}{peft_names[wrapped]}.base_layer.bias"] = tensor
+        else:
+            bias_out[f"{_PEFT_PREFIX}{_peft_full_state_path(owner, model_type)}.{leaf}"] = tensor
     for path, pair in list(pairs.items()):
         if "a" not in pair or "b" not in pair:
             rejected[f"{path}.lora_*"] = "incomplete lora_a/lora_b pair"
@@ -889,7 +902,11 @@ def convert_mlx_dir_to_peft(src, dst, module_types=None, model_type=None):
         "r": ref_rank,
         "lora_alpha": ref_alpha,
         "lora_dropout": dropout,
-        "bias": "none",
+        "bias": (
+            cfg["bias"] if cfg.get("bias") in ("lora_only", "all")
+            else "none" if not bias_out
+            else "lora_only" if all(".base_layer." in k for k in bias_out) else "all"
+        ),
         "use_rslora": False,
         "use_dora": _ft == "dora",
         "target_modules": sorted(ranks),
@@ -922,6 +939,7 @@ def convert_mlx_dir_to_peft(src, dst, module_types=None, model_type=None):
         peft_cfg["modules_to_save"] = [
             _peft_full_state_path(p, model_type) for p in _m2s_list
         ]
+    out.update(bias_out)
     for _p, _entries in sorted(full_state_out.items()):
         _wrapped = _p in pairs
         _hp = _peft_full_state_path(_p, model_type)

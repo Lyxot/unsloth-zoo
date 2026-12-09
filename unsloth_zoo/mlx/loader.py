@@ -4756,9 +4756,12 @@ def _settle_detached_vision(model, released, target_dtype=None, model_type="") -
     for path in (path for path, spec in predicted.items() if spec is None):
         released_map.pop(_canonical_mlx_quantization_path(path), None)
     model._unsloth_released_quantization_map = released_map
-    # Saving the rest would silently drop adapter state on them: LoRA, tensors an adapter reload restored (frozen or
-    # not), or, once the model carries adapters (so the base is frozen), anything left trainable.
-    restored = getattr(model, "_unsloth_reloaded_parameter_keys", None) or ()
+    # Saving the rest would silently drop adapter state on them: LoRA, tensors an adapter reload restored or
+    # get_peft_model trained on purpose (frozen or not), or, once the model carries adapters, anything left trainable.
+    restored = {
+        key for attr in ("_unsloth_reloaded_parameter_keys", "_unsloth_intentional_trainable_keys", "_unsloth_lora_bias_keys")
+        for key in getattr(model, attr, None) or ()
+    }
     adapted = restored or any(True for _ in iter_mlx_lora_modules(model))
     model._unsloth_released_adapter_state = (
         any(True for _ in iter_mlx_lora_modules(holder))
@@ -6223,6 +6226,13 @@ def _unfreeze_saved_mlx_non_adapter_parameters(model, adapter_weights_file):
             break
     model._unsloth_reloaded_parameter_keys = restored
     _rebuild_cpt_full_module_weight_keys(model, restored)
+    try:
+        with open(os.path.join(os.path.dirname(adapter_weights_file), "adapter_config.json")) as f:
+            config = json.load(f)
+    except (OSError, ValueError):
+        return
+    model._unsloth_lora_bias = config.get("bias", "none")
+    model._unsloth_lora_bias_keys = set(config.get("unsloth_lora_bias_keys") or ()) & restored
 
 
 def _takes_embedding_lr(module, head):
@@ -8387,7 +8397,7 @@ def _mlx_save_lora_adapters(self, path, adapter_config=None, adapter_format="mlx
     from .utils import (
         save_lora_adapters, save_trainable_adapters,
         collect_mlx_lora_adapter_tensors, iter_mlx_lora_modules,
-        _is_base_tensor_inside_lora_module,
+        _is_base_tensor_inside_lora_module, _trained_bias_tensors,
     )
     # CPT trains full modules (embed_tokens / lm_head weight) that the LoRA-only writer would drop, so a trainable
     # non-LoRA tensor in a selectively frozen tree switches to the trainable-tensor writer.
@@ -8411,9 +8421,10 @@ def _mlx_save_lora_adapters(self, path, adapter_config=None, adapter_format="mlx
         return _full_state_owner(key.rsplit(".", 1)[0], _fs_paths) is not None
     # A tree nothing froze reports every parameter trainable, which is not CPT evidence, so keep the LoRA-only writer;
     # the wrapped-base filter matches MLXTrainer.save_model, so a reload-leaked q_proj.weight does not count.
+    _biases = _trained_bias_tensors(self)
     _full_keys = [
         k for k in _trainable
-        if k not in _lora
+        if k not in _lora and k not in _biases
         and not _is_base_tensor_inside_lora_module(k, _lora_prefixes, _root_lora)
         and not _is_adapter_full_state(k)
     ]
@@ -9940,6 +9951,33 @@ def _full_module_weight_keys(model, full_specs, weights_only=True):
         for leaf, _value in _mu.tree_flatten(module.parameters()):
             if not weights_only or leaf == "weight" or leaf.endswith(".weight"):
                 keys.add(f"{name}.{leaf}")
+    return keys
+
+
+def _unfreeze_lora_biases(model, bias):
+    """PEFT bias: "lora_only" trains the bias of every LoRA-wrapped layer, "all" every parameter whose name contains
+    "bias" (dt_bias, bias_values.weight); returns their keys."""
+    import mlx.core as mx
+    from .utils import is_mlx_norm_parameter_path, iter_mlx_lora_modules
+
+    if bias == "none":
+        return set()
+    wrapped = {name for name, _ in iter_mlx_lora_modules(model)}
+    keys = set()
+    for path, module in model.named_modules():
+        for leaf, value in module.items():
+            key = f"{path}.{leaf}" if path else leaf
+            # A quantized layer trains only its bias: "weight" is packed and "biases" are affine offsets.
+            if not isinstance(value, mx.array) or "bias" not in key or leaf in ("lora_a", "lora_b", "m") or (
+                "scales" in module and leaf != "bias"
+            ):
+                continue
+            if bias == "lora_only" and (leaf != "bias" or path.rpartition(".")[0] not in wrapped):
+                continue
+            if value.dtype == mx.float16 and not is_mlx_norm_parameter_path(key):
+                module[leaf] = value.astype(mx.float32)  # as _upcast_float16_full_module
+            module.unfreeze(keys=[leaf], recurse=False)
+            keys.add(key)
     return keys
 
 
@@ -11655,10 +11693,19 @@ class FastMLXModel:
             validate_mlx_qat_request(
                 model, qat_scheme, lora_dropout=lora_dropout, use_dora=use_dora,
             )
-        if bias not in (None, False, "none"):
-            print(
-                "Unsloth: bias is not supported for MLX LoRA yet - "
-                "ignoring bias={!r}.".format(bias)
+        if bias in (None, False):
+            bias = "none"
+        if bias not in ("none", "lora_only", "all"):
+            raise ValueError(
+                "Unsloth: bias must be 'none', 'lora_only' or 'all' (PEFT "
+                f"LoraConfig.bias), not {bias!r}."
+            )
+        _recorded_bias = getattr(model, "_unsloth_lora_bias", "none")
+        if _recorded_bias != "none" and bias != _recorded_bias:
+            # Its trained biases would otherwise freeze or retrain under a mode its saves cannot describe.
+            raise ValueError(
+                f"Unsloth: this model already trains biases with bias={_recorded_bias!r}; "
+                f"call get_peft_model with the same bias, not {bias!r}."
             )
         if type(use_rslora) is not bool:
             raise TypeError("Unsloth: use_rslora must be True or False.")
@@ -11871,6 +11918,7 @@ class FastMLXModel:
         peft_request = {
             "target_modules": None if targets_defaulted else _leaves(_requested_target_modules),
             "modules_to_save": _leaves(modules_to_save),
+            "bias": bias,
             "finetune_language_layers": bool(finetune_language_layers),
             "finetune_attention_modules": bool(finetune_attention_modules),
             "finetune_mlp_modules": bool(finetune_mlp_modules),
@@ -12255,9 +12303,12 @@ class FastMLXModel:
             # Instance attribute, not a module-tree child: a dict assigned normally joins the parameter tree.
             object.__setattr__(model, "_unsloth_mlx_peft_request", peft_request)
         # Trained in full on purpose, so MLXTrainer's stray-norm freeze leaves them alone.
-        model._unsloth_intentional_trainable_keys = kept_intentional | _full_module_weight_keys(
+        _bias_keys = _unfreeze_lora_biases(model, bias)
+        model._unsloth_intentional_trainable_keys = kept_intentional | _bias_keys | _full_module_weight_keys(
             model, _cpt_full_specs, weights_only=False,
         )
+        # Recorded in the adapter config, so every save and a PEFT export keep the mode and its tensors.
+        model._unsloth_lora_bias, model._unsloth_lora_bias_keys = bias, _bias_keys
         # Adapters are invisible to a cached weight fusion.
         _disable_fused_input_projections(model)
 
