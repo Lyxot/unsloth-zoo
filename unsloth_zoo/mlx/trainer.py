@@ -66,7 +66,7 @@ import numpy as np
 
 _PAD_MULTIPLE = 32
 SUPPORTED_MLX_OPTIMIZERS = (
-    "adafactor", "adamw", "adam", "sgd", "muon", "lion",
+    "adafactor", "adamw", "adam", "sgd", "muon", "lion", "ademamix",
     # First moment only; see unsloth_zoo/mlx/optimizers_quantized.py.
     "adamw_8bit", "adam_8bit",
     # Coupled (non-decoupled) L2 weight decay; see _build_optimizer.
@@ -864,13 +864,34 @@ def _text_assistant_only_loss_arg(args):
     return bool(getattr(args, "assistant_only_loss", False))
 
 
-def _normalize_mlx_optimizer_name(name):
+# CUDA optimizer names MLX runs natively, without their bitsandbytes / Unsloth 8-bit state.
+_FULL_PRECISION_STATE_NAMES = {
+    "lion_8bit": "lion", "paged_lion_8bit": "lion", "lion_32bit": "lion", "paged_lion_32bit": "lion",
+    "ademamix_8bit": "ademamix", "paged_ademamix_8bit": "ademamix", "paged_ademamix_32bit": "ademamix",
+}
+_ANNOUNCED_FULL_PRECISION_STATE = set()
+
+
+def _announce_full_precision_state(requested, resolved, enabled=True):
+    if not enabled or requested in _ANNOUNCED_FULL_PRECISION_STATE:
+        return
+    _ANNOUNCED_FULL_PRECISION_STATE.add(requested)
+    print(f"Unsloth: {requested} runs as {resolved} on MLX with full-precision optimizer state.")
+
+
+def _requested_mlx_optimizer_name(name):
     if hasattr(name, "value"):
         name = name.value
-    opt_name = str(name or "adamw").strip().lower()
-    opt_name = opt_name.rsplit(".", 1)[-1].replace("-", "_")
-    # *_8bit names route to a real 8-bit optimizer; paged_* and *_bnb_* stay collapsed since they promise CPU offload or a library MLX does not use.
-    if opt_name in (
+    return str(name or "adamw").strip().lower().rsplit(".", 1)[-1].replace("-", "_")
+
+
+def _normalize_mlx_optimizer_name(name):
+    opt_name = _requested_mlx_optimizer_name(name)
+    # adamw_8bit and adam_8bit route to a real 8-bit optimizer; the other *_8bit names run full-precision state (see
+    # _FULL_PRECISION_STATE_NAMES); paged_* and *_bnb_* collapse since they promise CPU offload or a library MLX does not use.
+    if opt_name in _FULL_PRECISION_STATE_NAMES:
+        opt_name = _FULL_PRECISION_STATE_NAMES[opt_name]
+    elif opt_name in (
         "paged_adamw_8bit",
         "adamw_bnb_8bit",
         "paged_adamw_32bit",
@@ -4362,6 +4383,9 @@ class MLXTrainer:
         self._manual_weight_decay = 0.0
         self._coupled_weight_decay = 0.0
         opt_name = _normalize_mlx_optimizer_name(self.args.optim)
+        requested = _requested_mlx_optimizer_name(self.args.optim)
+        if requested in _FULL_PRECISION_STATE_NAMES:
+            _announce_full_precision_state(requested, opt_name, enabled=self.is_main_process)
         if opt_name == "adafactor":
             unsupported = self._adafactor_unsupported_parameters(self.model)
             if unsupported:
@@ -4458,6 +4482,24 @@ class MLXTrainer:
             optimizer = optim.Lion(
                 learning_rate=initial_lr, weight_decay=0.0, **lion_kwargs,
             )
+        elif opt_name == "ademamix":
+            from .optimizers_ademamix import AdEMAMix
+            self._manual_weight_decay = float(wd or 0.0)
+            # As HF builds bitsandbytes' AdEMAMix: optim_args first, then the Adam arguments.
+            extra = _hf_optim_args(self.args, ("beta1", "beta2", "beta3", "alpha", "eps", "t_alpha", "t_beta3"), {})
+            adam_epsilon = getattr(self.args, "adam_epsilon", None)
+            optimizer = AdEMAMix(
+                learning_rate=initial_lr,
+                betas=(
+                    extra.get("beta1", 0.9 if adam_beta1 is None else float(adam_beta1)),
+                    extra.get("beta2", 0.999 if adam_beta2 is None else float(adam_beta2)),
+                    extra.get("beta3", 0.9999),
+                ),
+                alpha=extra.get("alpha", 5.0),
+                eps=extra.get("eps", 1e-8 if adam_epsilon is None else _resolve_adam_epsilon(adam_epsilon)),
+                t_alpha=int(extra["t_alpha"]) if "t_alpha" in extra else None,
+                t_beta3=int(extra["t_beta3"]) if "t_beta3" in extra else None,
+            )
         elif opt_name == "rmsprop":
             # Coupled L2 decay (grad += wd * param), matching torch.
             extra = _hf_optim_args(
@@ -4512,7 +4554,7 @@ class MLXTrainer:
         )
 
     def _apply_manual_weight_decay(self, model, optimizer, grad):
-        """Decoupled decay on trainable non-bias/non-norm leaves; AdamW, Adafactor, Muon and Lion are built with
+        """Decoupled decay on trainable non-bias/non-norm leaves; AdamW, Adafactor, Muon, Lion and AdEMAMix are built with
         weight_decay=0.0 so this owns the decay, as HF's param_groups do; SGD and Adam use coupled decay."""
         wd = float(getattr(self, "_manual_weight_decay", 0.0) or 0.0)
         if wd <= 0:

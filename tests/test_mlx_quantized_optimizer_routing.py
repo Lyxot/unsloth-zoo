@@ -103,3 +103,9 @@ def test_non_main_processes_stay_quiet(capsys):
     assert oq.announce_quantized_optimizer("adam_8bit", enabled=False) is False
     assert capsys.readouterr().out == ""
     assert "adam_8bit" not in oq._ANNOUNCED, "a silenced rank must not consume the slot"
+
+
+@pytest.mark.parametrize("name,expected", [("lion_8bit", "lion"), ("paged_lion_8bit", "lion"), ("lion_32bit", "lion"),
+                                           ("ademamix_8bit", "ademamix"), ("paged_ademamix_32bit", "ademamix")])
+def test_cuda_lion_ademamix_names_reach_their_native_optimizer(name, expected):
+    assert _normalize(name) == expected

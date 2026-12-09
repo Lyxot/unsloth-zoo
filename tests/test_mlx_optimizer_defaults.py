@@ -17,6 +17,7 @@
 """Real-mlx optimizer defaults vs installed torch; the shim cannot answer these."""
 
 import inspect
+import math
 
 import numpy as np
 import pytest
@@ -28,6 +29,8 @@ optim = pytest.importorskip("mlx.optimizers", reason=_SKIP)
 # Another module may have installed the shim first; its **kw signatures lie.
 if "mlx_simulation" in (getattr(mx, "__file__", "") or ""):
     pytest.skip(_SKIP, allow_module_level=True)
+
+from unsloth_zoo.mlx.optimizers_ademamix import AdEMAMix
 
 
 @pytest.fixture(autouse=True)
@@ -194,3 +197,48 @@ def test_adagrad_step_stays_bounded_by_the_learning_rate():
             f"gradient scale {scale} moved the weight {moved} past the "
             f"{3 * lr} bound Adagrad's own denominator guarantees"
         )
+
+
+def _bnb_ademamix(p, grads, lr, betas, alpha, eps, t_alpha, t_beta3):
+    (b1, b2, b3_max), p = betas, p.astype(np.float64)
+    m1, m2, nu = np.zeros_like(p), np.zeros_like(p), np.zeros_like(p)
+    for t, g in enumerate(grads, start=1):
+        a, b3 = (alpha if not t_alpha else min(t * alpha / t_alpha, alpha)), b3_max
+        if t_beta3:
+            l1, l3, s = math.log(b1), math.log(b3_max), t / t_beta3
+            b3 = min(math.exp(l1 * l3 / ((1 - s) * l3 + s * l1)), b3_max)
+        m1, m2, nu = b1 * m1 + (1 - b1) * g, b3 * m2 + (1 - b3) * g, b2 * nu + (1 - b2) * g * g
+        p = p - lr * (m1 / (1 - b1**t) + a * m2) / (np.sqrt(nu) / math.sqrt(1 - b2**t) + eps)
+    return p
+
+
+@pytest.mark.parametrize("t_alpha,t_beta3", [(None, None), (7, 11), (0, 0)])
+def test_ademamix_matches_bitsandbytes_reference(t_alpha, t_beta3):
+    param, *grads = np.random.default_rng(0).standard_normal((21, 4, 6)).astype(np.float32)
+    kwargs = dict(betas=(0.9, 0.999, 0.9999), alpha=5.0, eps=1e-8, t_alpha=t_alpha, t_beta3=t_beta3)
+    optimizer, weights = AdEMAMix(learning_rate=1e-3, **kwargs), {"w": mx.array(param)}
+    # Compiled, as the trainer runs it: the warmups must stay on the step array.
+    update = mx.compile(lambda w, g: optimizer.apply_gradients(g, w), inputs=optimizer.state, outputs=optimizer.state)
+    for grad in grads:
+        weights = update(weights, {"w": mx.array(grad)})
+        mx.eval(weights, optimizer.state)
+    np.testing.assert_allclose(np.array(weights["w"]), _bnb_ademamix(param, grads, 1e-3, **kwargs), rtol=0, atol=2e-6)
+
+
+def test_ademamix_beta3_warmup_moves_the_slow_moment_of_bfloat16_weights():
+    # The step-1 warmup beta3 is ~0.999, which bfloat16 rounds to 1.
+    optimizer = AdEMAMix(learning_rate=1e-3, t_beta3=10)
+    optimizer.apply_gradients({"w": mx.ones((2, 3), dtype=mx.bfloat16)}, {"w": mx.zeros((2, 3), dtype=mx.bfloat16)})
+    expected = 1 - math.exp(math.log(0.9) * math.log(0.9999) / (0.9 * math.log(0.9999) + 0.1 * math.log(0.9)))
+    np.testing.assert_allclose(np.array(optimizer.state["w"]["m2"].astype(mx.float32)), expected, rtol=0.01)
+
+
+def test_trainer_builds_ademamix_for_the_cuda_names():
+    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
+
+    trainer = MLXTrainer.__new__(MLXTrainer)
+    trainer.model = None
+    trainer.args = MLXTrainingConfig(optim="paged_ademamix_8bit", weight_decay=0.1, optim_args="alpha=8,beta3=0.999,t_alpha=5")
+    optimizer = trainer._build_optimizer(total_steps=4)
+    assert isinstance(optimizer, AdEMAMix) and (optimizer.alpha, optimizer.betas[2], optimizer.t_alpha) == (8.0, 0.999, 5)
+    assert trainer._manual_weight_decay == pytest.approx(0.1)
