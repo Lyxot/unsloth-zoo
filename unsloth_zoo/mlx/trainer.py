@@ -662,6 +662,7 @@ from .grpo import (
     make_grpo_cce_loss_fn,
     make_grpo_eval_fn,
     make_grpo_loss_fn,
+    release_routes,
     replay_installed,
     resolve_grpo_config,
     uninstall_routing_replay,
@@ -4732,6 +4733,7 @@ class MLXTrainer:
             if should_stop:
                 break
 
+        release_routes(self.model, eval_batches)
         return all_losses, ntokens, stats
 
     def _create_text_eval_batches(
