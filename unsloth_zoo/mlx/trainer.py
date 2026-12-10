@@ -4715,6 +4715,7 @@ class MLXTrainer:
             if should_stop:
                 break
 
+        routing_replay.release_routes(self.model, eval_batches)
         return all_losses, ntokens, stats
 
     def _create_text_eval_batches(

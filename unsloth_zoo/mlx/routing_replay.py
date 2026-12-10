@@ -17,12 +17,14 @@
 """MoE routing replay for MLX GRPO, with the switches of the torch `unsloth_zoo.routing_replay`.
 
 UNSLOTH_GRPO_ROUTING_REPLAY=1 (R3) forces the experts the rollout routed each token to in the trainer's forwards of that
-row (old, reference and policy log-probs, and the gradient checkpointing recompute). UNSLOTH_GRPO_ROUTING_REPLAY_R2=1
-records the first trainer forward of a row without an exact rollout capture and replays it in later ones.
+row (old and policy log-probs, and the gradient checkpointing recompute; the reference routes naturally, as on torch).
+UNSLOTH_GRPO_ROUTING_REPLAY_R2=1 records the first trainer forward of a row without an exact rollout capture and replays
+it in later ones.
 
 MLX MoE routers pick experts with `mx.argpartition`, in their `__call__` or a helper it calls. Each router runs a copy
 of that code whose `argpartition` returns the forced ids, so the family's own code recomputes the routing weights and
-the router's gradient from the trainer's scores (rollout weights are not replayed). Rows are matched by their tokens,
+the router's gradient from the trainer's scores. Rollout weights are not replayed: the rollout ran this same model in
+process, while torch replays those of vLLM, a separate engine. Rows are matched by their tokens,
 and a binding applies only to a model call whose token ids are those rows; media rows and tokens without routes route
 naturally. Routes are bound per forward in Python, which a compiled trace
 would freeze, so GRPO trains and scores eagerly while replay is on. Only mlx-lm text rollouts are captured for R3.
@@ -143,17 +145,22 @@ def _copy_function(fn, namespace):
     return copy
 
 
-def _loop_passes(config):
+def _loop_visits(config):
+    """(passes, core layer range or None) of a looped model (Inkling 2); (1, None) otherwise."""
     for sub in (config, getattr(config, "text_config", None)):
         if sub is None:
             continue
         get = sub.get if isinstance(sub, dict) else lambda name, default=None, sub=sub: getattr(sub, name, default)
         loop = get("loop_config")
-        for value in (get("loop_num_passes"), get("num_loop_passes"),
-                      loop.get("num_passes") if isinstance(loop, dict) else getattr(loop, "num_passes", None)):
+        field = loop.get if isinstance(loop, dict) else lambda name, loop=loop: getattr(loop, name, None)
+        for value in (get("loop_num_passes"), get("num_loop_passes"), field("num_passes")):
             if isinstance(value, int) and not isinstance(value, bool):
-                return max(value, 1)
-    return 1
+                start, end = get("loop_layer_index_start"), get("loop_layer_index_end")
+                if start is None or end is None:
+                    start, end = field("core_start"), field("core_end")
+                core = range(start, end) if isinstance(start, int) and isinstance(end, int) else None
+                return max(value, 1), core
+    return 1, None
 
 
 def _agreed(a, b):
@@ -164,30 +171,81 @@ def _agreed(a, b):
     return np.where(same, a, -1).astype(a.dtype)
 
 
+def _padded(arrays, length, fill, dtype):
+    """Per-slot [tokens, k] arrays (k may differ per slot) as one [length, slots, max k] array."""
+    k = max((a.shape[-1] for a in arrays if a is not None), default=1)
+    out = np.full((length, len(arrays), k), fill, dtype)
+    for slot, a in enumerate(arrays):
+        if a is not None:
+            n = min(len(a), length)
+            out[:n, slot, :a.shape[-1]] = a[:n]
+    return out
+
+
+def _tokens_replayed(routes):
+    return int((routes[..., 0] >= 0).any(-1).sum())
+
+
+class _Binding:
+    """The routes forced in the forwards over `sequences` (padded to `width`), per slot; `record` asks R2 to store
+    the routes of rows `wanted` for `owner`."""
+
+    def __init__(self, owner, sequences, width, forced, valid, active, wanted):
+        self.owner, self.sequences, self.width, self.rows = owner, sequences, width, len(sequences)
+        self.forced, self.valid, self.active = forced, valid, active
+        self.wanted, self.records = wanted, {}
+
+    def columns(self, lead):
+        tokens = int(np.prod(lead))
+        return self.width if tokens == self.rows * self.width else \
+            self.width - 1 if tokens == self.rows * (self.width - 1) else None
+
+    def per_token(self, values, slot, columns, lead):
+        return values[slot][:, :columns].reshape(*lead, values[slot].shape[-1])
+
+
+@mx.custom_function
+def _finite_gradient(x, rows):
+    return x
+
+
+@_finite_gradient.vjp
+def _finite_gradient_vjp(primals, cotangent, output):
+    return mx.where(primals[1] & ~mx.isfinite(cotangent), 0, cotangent).astype(cotangent.dtype), \
+        mx.zeros_like(primals[1])
+
+
 class _Replay:
-    def __init__(self, layers, experts, top_k, r3, r2, model, stack):
+    def __init__(self, layers, experts, top_k, passes, r3, r2, model, stack):
         self.model, self.stack = model, stack  # ids of the model and of its decoder stack
         self.layers = layers            # MoE index -> decoder layer index
         self.experts = experts          # MoE index -> expert count, which tells expert picks from group picks
         self.top_k = top_k              # MoE index -> experts per token, None when the router does not name it
+        self.passes = passes            # MoE index -> visits per forward (a looped model's core runs several)
+        self.offsets = np.cumsum([0, *passes]).tolist()  # MoE index -> its first slot; a slot is one visit
+        self.slot_layer = [layer for layer, n in enumerate(passes) for _ in range(n)]
         self.r3, self.r2 = r3, r2
-        self.layer = None               # MoE index of the router running now
-        self.recorded_call = False
-        self.binding = None             # (rows, width, forced, valid, record rows, records, sequences)
-        self.bound = None               # the owner of the binding
+        self.layer = self.slot = None   # MoE index and slot of the router running now
+        self.recorded_call = self.recomputing = False
+        self.calls, self.recomputes = [0] * len(layers), [0] * len(layers)
+        self.paused = 0                 # reference scoring routes naturally, as on torch
+        self.masked = None              # experts a group limit masked in this router call
+        self.forced = None              # (tokens whose experts this call forced, k), for the weight gather after it
+        self.binding = self.bound = None
         self.live = False               # the forward running now is over the bound rows
         self.checked = None             # the token ids `live` was decided from
-        self.capture = None             # uid -> [tokens, [routes per MoE layer]]
+        self.capture = None             # uid -> [tokens, [ids per slot]]
         self.capture_broken = False
-        self.capture_layer = None       # the first MoE layer that picks experts (DeepSeek-V4 hashes its first layers)
-        self.rollouts = {}              # owner -> {tokens: routes} of its latest rollout
-        self.r2_tables = {}             # owner -> {tokens: routes}
+        self.capture_slot = None        # the first slot that picks experts (DeepSeek-V4 hashes its first layers)
+        self.rollouts = {}              # owner -> {tokens: ids} of its latest rollout
+        self.r2_tables = {}             # owner -> {tokens: ids}
         self.owners = set()             # owners whose tables are dropped when they are collected
         self.changed = []
         self.warned = set()
         self.stats = dict(
             recorded=0, forwards=0, replayed_tokens=0, unmatched_tokens=0, router_calls_replayed=0,
-            router_calls_natural=0, r2_recorded=0, r2_replayed_tokens=0, missing_captures=0,
+            router_calls_natural=0, router_calls_recomputed=0, r2_recorded=0, r2_replayed_tokens=0,
+            missing_captures=0,
         )
 
     def warn(self, key, message):
@@ -195,12 +253,26 @@ class _Replay:
             self.warned.add(key)
             warnings.warn(message, stacklevel=3)
 
+    def reset_visits(self):
+        self.calls, self.recomputes = [0] * len(self.layers), [0] * len(self.layers)
+
+    def enter(self, layer):
+        self.layer, self.recorded_call, self.masked, self.forced = layer, False, None, None
+        if self.capture is None:
+            self.refresh()
+        # A looped model visits its core layers several times per forward; a recompute revisits them backwards.
+        recompute = self.recomputing and self.capture is None
+        passes, counter = self.passes[layer], self.recomputes if recompute else self.calls
+        visit = counter[layer] % passes
+        counter[layer] += 1
+        self.slot = self.offsets[layer] + (passes - 1 - visit if recompute else visit)
+
     def argpartition(self, a, kth, axis=-1):
         natural = mx.argpartition(a, kth=kth, axis=axis)
-        size = a.shape[-1]
+        size, self.forced = a.shape[-1], None
         # Groups hold two or more experts; MiniMax M3 stacks a shared expert and LongCat routes to zero experts.
-        group = 2 * size <= self.experts[self.layer] if self.layer is not None else True
-        if self.layer is None or self.recorded_call or axis not in (-1, a.ndim - 1) or group:
+        if self.layer is None or self.paused or self.recorded_call or axis not in (-1, a.ndim - 1) \
+                or 2 * size <= self.experts[self.layer]:
             return natural
         # kth=-k keeps [-k:] and kth=k-1 keeps [:k]; DeepSeek-OCR's kth=E-k keeps [-k:], told apart by the top-k.
         top_k = self.top_k[self.layer]
@@ -211,34 +283,75 @@ class _Replay:
         if self.capture is not None:
             self._capture(picked)
             return natural
-        if self.binding is None or not self.live:
+        binding = self.binding
+        if binding is None or not self.live:
             return natural
-        rows, width, forced, valid, record, records, _ = self.binding
-        tokens = int(np.prod(a.shape[:-1]))
-        columns = width if tokens == rows * width else width - 1 if tokens == rows * (width - 1) else None
-        if columns is None or forced is not None and forced[self.layer].shape[-1] != k:
+        lead = a.shape[:-1]
+        columns = binding.columns(lead)
+        if columns is None or binding.forced is not None and binding.forced[self.slot].shape[-1] != k:
             self.stats["router_calls_natural"] += 1
             return natural
         chosen = picked
-        if forced is not None:
-            lead = a.shape[:-1]
-            f = forced[self.layer][:, :columns].reshape(*lead, k)
-            ok = valid[self.layer][:, :columns].reshape(*lead, 1)
-            chosen = mx.where(ok, f.astype(picked.dtype), picked)
-            moved = (mx.sort(chosen, -1) != mx.sort(picked, -1)).any(-1)
+        if binding.forced is not None and binding.active[self.slot]:
+            f = binding.per_token(binding.forced, self.slot, columns, lead)
+            valid = binding.per_token(binding.valid, self.slot, columns, lead)
+            base = picked
+            if self.masked is not None and self.masked[0].size == a.size:
+                masked, fill = self.masked  # the family's own mask value: a negated 0 is still 0
+                fill = mx.where(fill, 0.0, -mx.inf if upper else mx.inf).astype(a.dtype)
+                base = mx.argpartition(mx.where(masked.reshape(a.shape), fill, a), kth=kth, axis=axis)
+                base = base[..., -k:] if upper else base[..., :k]
+            chosen = mx.where(valid, f.astype(picked.dtype), base)
+            self.forced = (valid, k)
+            moved = (mx.sort(chosen, -1) != mx.sort(base, -1)).any(-1)
+            if self.masked is not None and self.masked[0].size != a.size:  # no native pick to compare
+                moved = moved & ~valid.reshape(moved.shape)
             self.changed.append(mx.stop_gradient(moved.sum()))
-            self.stats["router_calls_replayed"] += 1
-        if record is not None and self.layer not in records:
-            records[self.layer] = mx.stop_gradient(chosen).reshape(rows, columns, k)
-        if forced is None:
+            self.stats["router_calls_recomputed" if self.recomputing else "router_calls_replayed"] += 1
+        else:
+            self.stats["router_calls_natural"] += 1
+        if binding.wanted and self.slot not in binding.records:
+            binding.records[self.slot] = mx.stop_gradient(chosen).reshape(binding.rows, columns, k)
+        if chosen is picked:
             return natural
         return mx.concatenate([natural[..., :-k], chosen], -1) if upper \
             else mx.concatenate([chosen, natural[..., k:]], -1)
 
+    def take_along_axis(self, a, indices, axis):
+        """Forced experts with (almost) no mass make a renormalising router divide 0 by 0, or flush its squared sum
+        in the backward (torch recomputes the weights in fp32 from known formulas). Not knowing the router's formula,
+        lift only rows summing below the smallest normal, by at most that, and drop non-finite gradients only where
+        float16 flushes the squared sum: any other overflow must reach the float16 loss scaler."""
+        out = mx.take_along_axis(a, indices, axis=axis)
+        forced = self.forced
+        if forced is None or self.paused or out.shape[-1] != forced[1] or out.shape[:-1] != forced[0].shape[:-1] \
+                or not mx.issubdtype(out.dtype, mx.floating):
+            return out
+        tiny = mx.array(mx.finfo(out.dtype).smallest_normal, out.dtype)
+        total = out.sum(-1, keepdims=True)
+        light = forced[0] & (a >= 0).all(-1, keepdims=True) & (total < 2.0 ** -7)  # raw logits go negative
+        lift = mx.where(light & (total < tiny), mx.maximum(out, tiny) - out, 0)
+        return _finite_gradient(out + mx.stop_gradient(lift.astype(out.dtype)), light)
+
+    def put_along_axis(self, a, indices, values, axis):
+        """A group limit's mask: a replayed token keeps its scores unmasked, as torch weights it over all of them."""
+        out = mx.put_along_axis(a, indices, values, axis=axis)
+        binding = self.binding
+        if self.layer is None or self.paused or self.recorded_call or self.capture is not None or binding is None \
+                or not self.live or binding.forced is None or not binding.active[self.slot]:
+            return out
+        lead = a.shape[:axis % a.ndim]
+        columns = binding.columns(lead)
+        if columns is None:
+            return out
+        self.masked = (out != a, mx.array(values) == 0)
+        ok = binding.valid[self.slot][:, :columns].reshape(*lead, *[1] * (a.ndim - len(lead)))
+        return mx.where(ok, a, out)
+
     def refresh(self):
         """Decide `live` from the token ids the decoder stack (or the model) was called with. A gradient checkpointing
         recompute runs the layers with neither call above them and keeps the forward's decision."""
-        frame, seen = sys._getframe(2), False
+        frame, seen = sys._getframe(1), False
         while frame is not None:
             code = frame.f_code
             owner = frame.f_locals.get("self") if code.co_argcount > 1 else None
@@ -248,26 +361,27 @@ class _Replay:
                 if isinstance(ids, mx.array) and ids.ndim == 2 and mx.issubdtype(ids.dtype, mx.integer):
                     if ids is not self.checked:
                         self.checked, self.live = ids, self._bound(ids)
+                    self.recomputing = False
                     return
             frame = frame.f_back
+        self.recomputing = not seen
         if seen:
             self.checked, self.live = None, False
 
     def _bound(self, ids):
-        rows, width, *_, sequences = self.binding
-        if not isinstance(ids, mx.array) or ids.ndim != 2 or ids.shape[0] != rows \
-                or ids.shape[1] not in (width, width - 1):
+        binding = self.binding
+        if binding is None or not isinstance(ids, mx.array) or ids.ndim != 2 or ids.shape[0] != binding.rows \
+                or ids.shape[1] not in (binding.width, binding.width - 1):
             return False
         try:
             ids = np.array(ids)
         except Exception:  # a compiled trace
             return False
         return all(np.array_equal(ids[row, :len(s[:ids.shape[1]])], s[:ids.shape[1]])
-                   for row, s in enumerate(sequences))
+                   for row, s in enumerate(binding.sequences))
 
     def _capture(self, picked):
         """Rollout forward: attribute this router's picks to the rows mlx-lm is running."""
-        self.recorded_call = True
         if self.capture_broken:
             return
         found = _batch_frame()
@@ -278,82 +392,80 @@ class _Replay:
             return
         uids, chunk, real = found
         picked = np.array(picked.reshape(len(uids), chunk.shape[1], picked.shape[-1]).astype(mx.int16))
-        if self.capture_layer is None:
-            self.capture_layer = self.layer
-        first = self.layer == self.capture_layer
+        if self.capture_slot is None:
+            self.capture_slot = self.slot
+        first = self.slot == self.capture_slot
         for row, uid in enumerate(uids):
             columns = real[row]
-            stream = self.capture.setdefault(uid, [[], [[] for _ in self.layers]])
+            stream = self.capture.setdefault(uid, [[], [[] for _ in self.slot_layer]])
             if first:
                 stream[0].extend(int(t) for t in chunk[row, :columns])
-            stream[1][self.layer].extend(picked[row, :columns])
+            stream[1][self.slot].extend(picked[row, :columns])
 
     def flush(self):
         """Store the R2 routes the last bound forward recorded."""
         binding, self.binding, self.live, self.checked, self.bound = self.binding, None, False, None, None
+        self.forced = self.masked = None
         if self.changed:
             mx.eval(self.changed)
             total = int(sum(int(x.item()) for x in self.changed))
             self.stats["changed_selections"] = self.stats.get("changed_selections", 0) + total
             self.changed = []
-        if binding is None or binding[4] is None:
+        if binding is None or not binding.wanted or not binding.records:
             return
-        rows, width, forced, valid, (owner, sequences, wanted), records, _ = binding
-        if not records:
-            return
-        shape = next(iter(records.values())).shape
-        stacked = np.stack([np.array(records[i].astype(mx.int16)) if i in records else np.full(shape, -1, np.int16)
-                            for i in range(len(self.layers))], axis=2)
-        table = self.r2_tables.setdefault(owner, {})
-        for row in wanted:
-            sequence = sequences[row]
-            routes = np.full((len(sequence), len(self.layers), stacked.shape[-1]), -1, np.int16)
-            n = min(len(sequence), stacked.shape[1])
-            routes[:n] = stacked[row, :n]
+        records = [np.array(binding.records[slot].astype(mx.int16)) if slot in binding.records else None
+                   for slot in range(len(self.slot_layer))]
+        table = self.r2_tables.setdefault(binding.owner, {})
+        for row in binding.wanted:
+            sequence = binding.sequences[row]
+            routes = _padded([None if r is None else r[row] for r in records], len(sequence), -1, np.int16)
             if table.setdefault(sequence, routes) is routes:
                 self.stats["r2_recorded"] += 1
         while len(table) > _MAX_R2_ROWS:
             table.pop(next(iter(table)))
 
-    def forget(self, owner):
+    def drop(self, owner):
         self.rollouts.pop(owner, None)
         self.r2_tables.pop(owner, None)
-        self.owners.discard(owner)
         if self.bound == owner:
-            self.binding, self.live, self.checked = None, False, None
+            self.binding, self.live, self.checked, self.bound = None, False, None, None
+
+    def forget(self, owner):
+        self.drop(owner)
+        self.owners.discard(owner)
 
     def finish_capture(self, owner):
         streams, self.capture = self.capture, None
         if streams is None:
             return
-        broken, self.capture_broken, self.capture_layer = self.capture_broken, False, None
+        broken, self.capture_broken, self.capture_slot = self.capture_broken, False, None
         table = self.rollouts[owner] = {}
-        for tokens, layers in streams.values():
-            if broken or not tokens or any(len(routes) not in (0, len(tokens)) for routes in layers):
+        for tokens, ids in streams.values():
+            if broken or not tokens or any(len(routes) not in (0, len(tokens)) for routes in ids):
                 self.stats["missing_captures"] += 1
                 continue
-            k = next(len(routes[0]) for routes in layers if routes)
-            routes = np.stack([np.stack(routes) if routes else np.full((len(tokens), k), -1, np.int16)
-                               for routes in layers], axis=1).astype(np.int16)
+            routes = _padded([np.stack(r) if r else None for r in ids], len(tokens), -1, np.int16)
             key = tuple(tokens)
-            table[key] = _agreed(table[key], routes) if key in table else routes
+            table[key] = _agreed(routes, table[key]) if key in table else routes
             self.stats["recorded"] += 1
 
     def r3_match(self, owner, sequence):
-        """The latest rollout's longest capture sharing this row's start, and the tokens it covers (ties: the row's)."""
+        """(ids, tokens covered) of the latest rollout's longest capture sharing this row's start, its own first."""
         best, best_rank = None, (0, False)
-        for key, routes in self.rollouts.get(owner, {}).items():
+        for key, found in self.rollouts.get(owner, {}).items():
             n = min(len(key), len(sequence))
             rank = (n, len(key) <= len(sequence))
             if n == 0 or rank < best_rank or key[:n] != sequence[:n]:
                 continue
-            found = routes[:n]
+            found = found[:n]
             best = found if rank > best_rank or best is None else _agreed(best, found)
             best_rank = rank
-        best_len = best_rank[0]
-        if best is not None and best_len < len(sequence):
-            best = np.concatenate([best, np.full((len(sequence) - best_len, *best.shape[1:]), -1, np.int16)])
-        return best, best_len
+        if best is None:
+            return None, 0
+        routes, covered = best, best_rank[0]
+        if covered < len(sequence):
+            routes = np.concatenate([routes, np.full((len(sequence) - covered, *routes.shape[1:]), -1, np.int16)])
+        return routes, covered
 
 
 _STATES = {}
@@ -375,6 +487,15 @@ class _Mx:
     def argpartition(self, a, kth, axis=-1):
         state = self.state()
         return mx.argpartition(a, kth=kth, axis=axis) if state is None else state.argpartition(a, kth, axis)
+
+    def take_along_axis(self, a, indices, axis=None):
+        state = self.state()
+        return mx.take_along_axis(a, indices, axis=axis) if state is None else state.take_along_axis(a, indices, axis)
+
+    def put_along_axis(self, a, indices, values, axis=None):
+        state = self.state()
+        return mx.put_along_axis(a, indices, values, axis=axis) if state is None \
+            else state.put_along_axis(a, indices, values, axis)
 
     def __getattr__(self, name):
         return getattr(mx, name)
@@ -424,13 +545,11 @@ def _router_class(base, state, methods):
         state = state_ref()
         if state is None or state.capture is None and state.binding is None:
             return call(self, *args, **kwargs)
-        state.layer, state.recorded_call = self._unsloth_replay_layer, False
-        if state.capture is None:
-            state.refresh()
+        state.enter(self._unsloth_replay_layer)
         try:
             return replay_call(self, *args, **kwargs)
         finally:
-            if not state.recorded_call and (state.capture is not None or state.live):
+            if not state.recorded_call and not state.paused and (state.capture is not None or state.live):
                 state.warn(("unreached", base), f"Unsloth: a {base.__name__} layer picks its experts without "
                            "mx.argpartition (hashed routing or a fused kernel); MLX routing replay leaves it natural.")
             state.layer = None
@@ -459,16 +578,15 @@ def install_routing_replay(model):
     if not (r3 or r2):
         return 0
     if os.environ.get(ROUTING_REPLAY_WEIGHTS_ENV) == "1":
-        warnings.warn(f"Unsloth: {ROUTING_REPLAY_WEIGHTS_ENV}=1 has no MLX rollout weights to replay; the "
-                      "replayed experts' weights are recomputed from the trainer's router.", stacklevel=2)
+        warnings.warn(f"Unsloth: {ROUTING_REPLAY_WEIGHTS_ENV}=1: MLX rollouts run this model in process, so the "
+                      "replayed experts' weights are recomputed from the trainer's router: the rollout's own at the "
+                      "same policy, the current policy's after an update.", stacklevel=2)
     if os.environ.get(ROUTING_REPLAY_PROMPT_START_ENV) == "1":
-        warnings.warn(f"Unsloth: {ROUTING_REPLAY_PROMPT_START_ENV} is a vLLM option; MLX ignores it.", stacklevel=2)
+        warnings.warn(f"Unsloth: {ROUTING_REPLAY_PROMPT_START_ENV} is a vLLM option; MLX captures rollout routes "
+                      "in process and ignores it.", stacklevel=2)
     configs = [getattr(model, "config", None), getattr(getattr(model, "language_model", None), "config", None)]
-    passes = max(_loop_passes(c) for c in configs if c is not None) if any(configs) else 1
-    if passes > 1:
-        warnings.warn(f"Unsloth: MLX routing replay is off for this looped model (loop_num_passes = {passes}): "
-                      "every pass reruns the same routers.", stacklevel=2)
-        return 0
+    passes, core = max((_loop_visits(c) for c in configs if c is not None), key=lambda found: found[0],
+                       default=(1, None))
     modules = dict(model.named_modules())
     routers = {}
     for name, module in modules.items():
@@ -489,18 +607,9 @@ def install_routing_replay(model):
                       stacklevel=2)
         return 0
     layers = sorted(routers)
-    # DeepSeek-V2's group-limited router weights experts from scores it zeroed outside this forward's groups.
-    if any(getattr(routers[layer][0], "topk_method", None) == "group_limited_greedy"
-           and (getattr(routers[layer][0], "n_group", 1) or 1) > 1 for layer in layers):
-        warnings.warn("Unsloth: MLX routing replay is off for group-limited routing, which gives a replayed expert "
-                      "outside the current groups no weight.", stacklevel=2)
-        return 0
-    if len({routers[layer][3] for layer in layers} - {None}) > 1:
-        warnings.warn("Unsloth: MLX routing replay is off for a model whose layers pick different numbers of experts.",
-                      stacklevel=2)
-        return 0
-    state = _Replay(layers, [routers[layer][2] for layer in layers], [routers[layer][3] for layer in layers], r3, r2,
-                    id(model), id(modules.get(stack)))
+    visits = [passes if core is None or layer in core else 1 for layer in layers]
+    state = _Replay(layers, [routers[layer][2] for layer in layers], [routers[layer][3] for layer in layers], visits,
+                    r3, r2, id(model), id(modules.get(stack)))
     classes = {}
     for index, layer in enumerate(layers):
         module, methods, *_ = routers[layer]
@@ -512,7 +621,8 @@ def install_routing_replay(model):
     _STATES[id(model)] = state
     weakref.finalize(model, _STATES.pop, id(model), None)
     object.__setattr__(model, "_unsloth_routing_replay", tuple(found[0] for found in routers.values()))
-    kinds = (["rollout ids"] if r3 else []) + (["old-policy routes (R2)"] if r2 else [])
+    kinds = (["rollout routes (R3)"] if r3 else []) + \
+        (["old-policy routes (R2)"] if r2 else [])
     print(f"Unsloth: MLX MoE routing replay is on for {len(layers)} routers ({', '.join(kinds)}); "
           "GRPO trains and scores eagerly while it is on.")
     return len(layers)
@@ -524,6 +634,29 @@ def uninstall_routing_replay(model):
     _STATES.pop(id(model), None)
     if getattr(model, "_unsloth_routing_replay", None) is not None:
         object.__setattr__(model, "_unsloth_routing_replay", None)
+
+
+def release_routes(model, owner):
+    """Drop `owner`'s rollout and R2 routes once nothing will score its rows again (a finished evaluation)."""
+    state = _state(model)
+    if state is not None:
+        if state.bound == id(owner):
+            state.flush()
+        state.drop(id(owner))
+
+
+@contextmanager
+def natural_routes(model):
+    """Forwards inside route naturally and record nothing: a PEFT reference scores with its own routing, as on torch
+    (and as a separate reference model does)."""
+    state = _state(model)
+    if state is not None:
+        state.paused += 1
+    try:
+        yield
+    finally:
+        if state is not None:
+            state.paused -= 1
 
 
 @contextmanager
@@ -548,6 +681,7 @@ def rollout(model, owner, capture=True):
                                  "only; rollouts of vision models, with images or from vLLM route naturally.")
     if capturing:
         state.capture = {}
+        state.reset_visits()
     try:
         yield capturing
     finally:
@@ -562,7 +696,7 @@ def bind_rows(model, owner, sequences, width, natural=()):
     if state is None:
         return
     state.flush()
-    if sequences is None:
+    if sequences is None or state.paused:  # a paused forward routes naturally: nothing to bind or count
         return
     owner = id(owner)
     sequences = [tuple(int(t) for t in sequence) for sequence in sequences]
@@ -572,16 +706,19 @@ def bind_rows(model, owner, sequences, width, natural=()):
         routes = stored = None
         if row not in natural:
             stored = state.r2_tables.get(owner, {}).get(sequence) if state.r2 else None
-            routes, covered = state.r3_match(owner, sequence) if state.r3 and stored is None else (stored, 0)
+            covered = 0
+            if state.r3 and stored is None:
+                routes, covered = state.r3_match(owner, sequence)
+            routes = stored if stored is not None else routes
             # As on torch, R2 records over a prefix capture only; mlx-lm feeds every token, so exact covers the row.
             if state.r2 and stored is None and covered < len(sequence):
                 wanted.append(row)
         if stored is not None:
-            r2_replayed += int((stored >= 0).all(-1).any(-1).sum())
+            r2_replayed += _tokens_replayed(stored)
         if routes is None:
             unmatched += len(sequence)
         else:
-            replayed += int((routes >= 0).all(-1).any(-1).sum())
+            replayed += _tokens_replayed(routes)
         found.append(routes)
     state.stats["forwards"] += 1
     state.stats["replayed_tokens"] += replayed
@@ -590,18 +727,22 @@ def bind_rows(model, owner, sequences, width, natural=()):
     known = [routes for routes in found if routes is not None]
     if not known and not wanted:
         return
-    forced = valid = None
+    forced = valid = active = None
+    slots = len(state.slot_layer)
     if known:
-        table = np.full((len(sequences), width, *known[0].shape[1:]), -1, np.int32)
+        k = max(routes.shape[-1] for routes in known)
+        table = np.full((len(sequences), width, slots, k), -1, np.int32)
         for row, routes in enumerate(found):
-            if routes is not None and routes.shape[1:] == table.shape[2:]:
+            if routes is not None and routes.shape[1] == slots:
                 n = min(width, len(routes))
-                table[row, :n] = routes[:n]
-        forced = [mx.array(table[:, :, i]) for i in range(len(state.layers))]
-        valid = [mx.array((table[:, :, i] >= 0).all(-1, keepdims=True)) for i in range(len(state.layers))]
+                table[row, :n, :, :routes.shape[-1]] = routes[:n]
+        ks = [state.top_k[layer] or k for layer in state.slot_layer]
+        forced = [mx.array(table[:, :, slot, :ks[slot]]) for slot in range(slots)]
+        ok = [(table[:, :, slot, :ks[slot]] >= 0).all(-1, keepdims=True) for slot in range(slots)]
+        valid, active = [mx.array(v) for v in ok], [bool(v.any()) for v in ok]
+    state.reset_visits()
     state.bound = owner
-    state.binding = (len(sequences), width, forced, valid,
-                     (owner, sequences, wanted) if wanted else None, {}, sequences)
+    state.binding = _Binding(owner, sequences, width, forced, valid, active, wanted)
 
 
 def routing_replay_stats(model):

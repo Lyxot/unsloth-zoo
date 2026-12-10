@@ -15,6 +15,7 @@ import mlx.nn as nn
 import numpy as np
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models import deepseek_v3, qwen3_moe, switch_layers
+from mlx_lm.models.base import create_attention_mask
 
 from unsloth_zoo.mlx import routing_replay as rr
 from unsloth_zoo.mlx.utils import apply_gradient_checkpointing, remove_gradient_checkpointing
@@ -77,6 +78,23 @@ def _first_layer_hashed():
     return model
 
 
+class _TwiceStack(qwen3_moe.Qwen3MoeModel):
+    """A looped model's shape (Inkling 2): every decoder layer runs twice per forward."""
+
+    def __call__(self, inputs, cache=None, input_embeddings=None):
+        h = self.embed_tokens(inputs) if input_embeddings is None else input_embeddings
+        mask = create_attention_mask(h, None)
+        for layer in [*self.layers, *self.layers]:
+            h = layer(h, mask, None)
+        return self.norm(h)
+
+
+def _looped():
+    model = _qwen3_moe()
+    model.model.__class__, model.config = _TwiceStack, {"loop_num_passes": 2}
+    return model
+
+
 def _grouped_upper():
     model = _qwen3_moe()
     for layer in model.model.layers:
@@ -97,7 +115,7 @@ def experts_used(monkeypatch):
 def _move_routers(model):
     for layer in model.model.layers:
         gate = layer.mlp.gate
-        gate.weight = gate.weight + 2.0 * mx.random.normal(gate.weight.shape)
+        gate.weight = gate.weight + 0.3 * mx.random.normal(gate.weight.shape)  # moves picks, keeps their mass
 
 
 def _forward(model, sequences, owner=None, width=None):
@@ -161,13 +179,14 @@ def test_rollout_routes_are_replayed_after_the_router_moves(monkeypatch, experts
     assert type(model.model.layers[0].mlp) is qwen3_moe.Qwen3MoeSparseMoeBlock
 
 
-@pytest.mark.parametrize("family", [_qwen3_moe, _deepseek_v3, _grouped_upper, _first_layer_hashed])
+@pytest.mark.parametrize("family", [_qwen3_moe, _deepseek_v3, _grouped_upper, _first_layer_hashed, _looped])
 def test_old_policy_routes_replay_with_the_router_gradient(monkeypatch, experts_used, family):
     """R2 forces the first forward's experts (DeepSeek-V3 picks them in a compiled helper), the router keeps its
     gradient, and the gradient checkpointing recompute replays them too."""
     monkeypatch.setenv(rr.ROUTING_REPLAY_R2_ENV, "1")
     model, owner = family(), type("Plan", (), {})()
     assert rr.install_routing_replay(model) == 2
+    rr.release_routes(model, owner)
     sequences = [(3, 14, 15, 9, 26, 5), (35, 8, 9, 7, 9)]
     with rr.rollout(model, owner, capture=False):
         pass
@@ -190,6 +209,11 @@ def test_old_policy_routes_replay_with_the_router_gradient(monkeypatch, experts_
         mx.eval(model.model(None, input_embeddings=model.model.embed_tokens(batch[:, :-1])))
     _forward(model, [s[::-1] for s in sequences], width=width)  # other rows of the bound shape route naturally
     assert rr.routing_replay_stats(model)["router_calls_replayed"] == replayed
+    experts_used.clear()
+    with rr.natural_routes(model):  # a reference forward of the bound rows routes with the moved routers
+        mx.eval(loss())
+    assert rr.routing_replay_stats(model)["router_calls_replayed"] == replayed
+    assert not all(np.array_equal(a, b) for a, b in zip(first, experts_used))
 
     apply_gradient_checkpointing(model)
     try:
@@ -204,6 +228,8 @@ def test_old_policy_routes_replay_with_the_router_gradient(monkeypatch, experts_
     assert all(np.array_equal(a, b) for a, b in zip(experts_used[:len(first)] + recomputed, first * 2))
     flat = dict(nn.utils.tree_flatten(regrads))
     assert all(mx.allclose(v, flat[k], atol=1e-5).item() for k, v in nn.utils.tree_flatten(grads))
+    stats = rr.routing_replay_stats(model)
+    assert stats["router_calls_recomputed"] == stats["router_calls_replayed"] - replayed > 0
 
     state, other = weakref.ref(rr._state(model)), type("Plan", (), {})()
     with rr.rollout(model, other, capture=False):
@@ -212,27 +238,89 @@ def test_old_policy_routes_replay_with_the_router_gradient(monkeypatch, experts_
     _forward(model, sequences)  # the other plan records its routes, then replays them when it is collected
     rr.bind_rows(model, other, sequences, width)
     assert len(state().r2_tables) == 2
+    rr.release_routes(model, owner)  # a finished evaluation drops its own tables only, and stays registered
+    assert state().binding is not None and len(state().r2_tables) == 1 and id(owner) in state().owners
     del other
     gc.collect()
-    assert state().binding is None and len(state().r2_tables) == 1
+    assert state().binding is None and not state().r2_tables
     kept = type(model.model.layers[0].mlp)  # as the inference router cache keeps every class it saw
     rr.uninstall_routing_replay(model)  # the trainer keeps its plan alive; uninstalling frees the replay state
     gc.collect()
     assert state() is None and kept is not None
 
 
-def test_layers_picking_different_numbers_of_experts_are_refused(monkeypatch):
+def test_layers_picking_different_numbers_of_experts_replay_their_own(monkeypatch, experts_used):
     monkeypatch.setenv(rr.ROUTING_REPLAY_R2_ENV, "1")
-    model = _qwen3_moe()
+    model, owner, sequences = _qwen3_moe(), type("Plan", (), {})(), [(3, 14, 15, 9, 26, 5)]
     model.model.layers[1].mlp.top_k = 2  # HunYuan's per-layer moe_topk
-    with pytest.warns(UserWarning, match="different numbers of experts"):
-        assert rr.install_routing_replay(model) == 0
+    assert rr.install_routing_replay(model) == 2
+    width = _forward(model, sequences, owner)
+    first = experts_used[:]
+    _move_routers(model)
+    experts_used.clear()
+    _forward(model, sequences, owner, width)
+    assert [a.shape[-1] for a in first] == [4, 2] and all(map(np.array_equal, first, experts_used))
+    assert rr.routing_replay_stats(model)["router_calls_replayed"] == 2
+
+
+def test_replayed_tokens_see_their_scores_without_the_group_limit():
+    """DeepSeek-V2 zeroes the scores outside this forward's groups and weights the forced experts from them; the
+    trainer's own pick, and the change count, keep the limit."""
+    state = rr._Replay([0], [16], [2], [1], False, True, 0, 0)
+    proxy, scale = rr._Mx(weakref.ref(state)), mx.array([1.0, 2.0])
+
+    def bind(*valid):
+        state.flush()
+        forced = mx.array([[[7, 6], [7, 6]]], mx.int32)
+        state.binding = rr._Binding(1, [(1, 2)], 2, [forced], [mx.array([[[v] for v in valid]])], [True], [])
+        state.live, state.layer, state.slot, state.recorded_call, state.masked = True, 0, 0, False, None
+    bind(True, False)
+    probs = mx.softmax(mx.arange(16, dtype=mx.float32), -1).reshape(1, 1, 2, 8)
+    scores = proxy.put_along_axis(probs, mx.ones((1, 1, 1, 1), mx.int32), mx.array(0.0), axis=-2)
+    assert scores.min().item() > 0  # the forced token's second group stays unmasked
+    picked = proxy.argpartition(-scores.reshape(1, 1, 16), kth=1)[..., :2]
+    state.flush()
+    assert sorted(np.array(picked).ravel().tolist()) == [6, 7] and state.stats["changed_selections"] == 0
+    for dtype, rest in ((mx.float32, 1e-30), (mx.float32, 0.0), (mx.float16, 0.0), (mx.float16, 1e-5)):
+        starved = mx.where(mx.arange(16) >= 8, 0.7, rest).reshape(1, 1, 16).astype(dtype)  # sigmoid-like scores
+        bind(True, True)
+        ids = proxy.argpartition(-starved, kth=1)[..., :2]
+        def normalised(p):
+            proxy.take_along_axis(p - 1, ids, axis=-1)  # a ranking gather first, as Kolibri's
+            weights = proxy.take_along_axis(p, ids, axis=-1)
+            return (weights / weights.sum(-1, keepdims=True) * scale).sum()
+        value, grad = mx.value_and_grad(normalised)(starved)
+        assert sorted(np.array(ids).ravel().tolist()) == [6, 7] and value.item() == 1.5 and mx.isfinite(grad).all()
+        native, tiny = mx.take_along_axis(starved, ids, axis=-1), mx.finfo(dtype).smallest_normal
+        lifted = native if native.sum().item() >= tiny else mx.maximum(native, mx.array(tiny, dtype))
+        assert mx.array_equal(proxy.take_along_axis(starved, ids, axis=-1), lifted).item()  # by at most one floor
+        g = mx.grad(lambda p: (proxy.take_along_axis(p, ids, axis=-1) * scale).sum())(starved).reshape(-1)
+        assert g[7].item() == 1 and g[6].item() == 2 and g.sum().item() == 3  # finite gradients pass a lifted row
+    healthy = mx.where(mx.arange(16) < 8, 1e-3, 0.124).at[6].add(1e-3).reshape(1, 1, 16).astype(mx.float16)
+    for x in (healthy, healthy - 0.5):
+        for use in (lambda w: (mx.softmax(w, -1) * scale).sum(), lambda w: (w * scale).sum()):
+            hooked = mx.value_and_grad(lambda x: use(proxy.take_along_axis(x, ids, axis=-1)))(x)
+            native = mx.value_and_grad(lambda x: use(mx.take_along_axis(x, ids, axis=-1)))(x)
+            assert all(mx.array_equal(h, n).item() for h, n in zip(hooked, native))
+    scaled = lambda x: (proxy.take_along_axis(x, ids, axis=-1) * scale).sum().astype(mx.float32) * 1e6  # noqa: E731
+    for row in (healthy + 0.1, healthy.at[..., 0].add(-1.0)):  # enough mass, and raw logits summing to little
+        assert not mx.isfinite(mx.grad(scaled)(row)).all().item()  # an overflow the loss scaler must see
+    zeros = mx.zeros((1, 1, 16))
+    assert proxy.take_along_axis(zeros, ids, axis=-1).min().item() > 0
+    state.layer = None  # a pick outside a layer visit drops the forced mark
+    assert proxy.take_along_axis(zeros, proxy.argpartition(zeros, kth=1)[..., :2], axis=-1).sum().item() == 0
+    # DeepSeek-V3's biased scores may be negative, so a token that is not forced keeps the router's own pick of zeros.
+    bind(True, False)
+    biased = -1.0 - 0.1 * mx.arange(32, dtype=mx.float32).reshape(1, 2, 2, 8)
+    scores = proxy.put_along_axis(biased, mx.ones((1, 2, 1, 1), mx.int32), mx.array(0.0), axis=-2)
+    picked = np.array(proxy.argpartition(scores.reshape(1, 2, 16), kth=-2)[..., -2:])
+    assert sorted(picked[0, 0].tolist()) == [6, 7] and min(picked[0, 1].tolist()) >= 8
 
 
 def test_disagreeing_captures_of_one_sequence_route_naturally():
     a, b = np.array([[[1, 2]], [[3, 4]]], np.int16), np.array([[[2, 1]], [[3, 5]]], np.int16)
     assert rr._agreed(a, b).tolist() == [[[1, 2]], [[-1, -1]]]
-    state = rr._Replay([0], [16], [2], True, False, 0, 0)  # a row's own capture wins over a longer row's
+    state = rr._Replay([0], [16], [2], [1], True, False, 0, 0)  # a row's own capture beats a longer row's
     state.rollouts[1] = {(7, 8, 9): np.concatenate([b, b[:1]]), (7, 8): a}
     assert state.r3_match(1, (7, 8))[0].tolist() == a.tolist()
 
@@ -246,12 +334,12 @@ def test_r2_records_what_a_prefix_capture_misses_and_keeps_its_prefix(monkeypatc
     for capture, records in ((row, False), (row[:5], True)):  # only a capture short of the row is a prefix match
         state.rollouts[id(owner)] = {capture: captured[:len(capture)]}
         rr.bind_rows(model, owner, [row], len(row))
-        assert (state.binding[4] is not None) == records
+        assert bool(state.binding.wanted) == records
         model(mx.array([row]))
     rr.bind_rows(model, owner, [row], len(row))
     table = state.r2_tables[id(owner)][row]
-    assert (table[:5] == captured[:5]).all() and (table[5] >= 0).all() and state.binding[4] is None
-    assert np.array_equal(np.array(state.binding[2][0])[0], table[:, 0])  # the table, tail included, is replayed
+    assert (table[:5] == captured[:5]).all() and (table[5] >= 0).all() and not state.binding.wanted
+    assert np.array_equal(np.array(state.binding.forced[0])[0], table[:, 0])  # the table, tail included, replays
 
 
 def test_switches_match_the_torch_module():

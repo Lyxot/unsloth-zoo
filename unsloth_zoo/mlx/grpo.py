@@ -1263,7 +1263,7 @@ class GRPOBatchPlan:
                 values.extend([None] * len(chunk))
                 continue
             inputs, lengths, width, prefix = self._slot_inputs(visit, start, chunk, prompt_lengths, media, held)
-            self._bind_routes(chunk, width, prefix, None if media is None else media[start:start + self.batch_size])
+            self._bind_routes(chunk, width, None if media is None else media[start:start + self.batch_size])
             logps = np.array(
                 scorer(inputs, mx.array(lengths), self._cce_indices(lengths, width), prefix), dtype=np.float32,
             )
@@ -1280,11 +1280,10 @@ class GRPOBatchPlan:
             batch, lengths, media, ids_only=prefix is not None, features=features, held=held, key=(start, width),
         ), lengths, width, prefix
 
-    def _bind_routes(self, sequences, width, prefix, media):
-        """Replayed MoE routes for the next forwards over these rows; media rows and shared-prompt forwards keep theirs."""
+    def _bind_routes(self, sequences, width, media):
+        """Replayed MoE routes for the next forwards over these rows; media rows keep theirs."""
         natural = () if media is None else {row for row, item in enumerate(media) if len(item[1])}
-        model = getattr(self, "_model", None)
-        routing_replay.bind_rows(model, self, None if prefix is not None else sequences, width, natural)
+        routing_replay.bind_rows(getattr(self, "_model", None), self, sequences, width, natural)
 
     def _generation_family_drift(self, visit, sequences, prompt_lengths, media):
         """The first micro-batch of a generation whose vision family left its survey, found before any is scored."""
@@ -1491,13 +1490,14 @@ class GRPOBatchPlan:
                     visit, sequences, prompt_lengths, media, skipped, self._first_pass_slots, held,
                 )
             if self.with_reference:
-                ref = self._score(
-                    lambda batch, lengths, indices, prefix: self._reference_policy.forward(
-                        self._model, batch, lengths,
-                        response_scorer=lambda model, batch, lengths: self._reference_logps(model, batch, lengths, indices, prefix),
-                    ),
-                    visit, sequences, prompt_lengths, media, held=held,
-                )
+                with routing_replay.natural_routes(self._model):  # as on torch, the reference routes naturally
+                    ref = self._score(
+                        lambda batch, lengths, indices, prefix: self._reference_policy.forward(
+                            self._model, batch, lengths,
+                            response_scorer=lambda model, batch, lengths: self._reference_logps(model, batch, lengths, indices, prefix),
+                        ),
+                        visit, sequences, prompt_lengths, media, held=held,
+                    )
         finally:
             self._eager_generation = False
         return _Generation(
@@ -1604,7 +1604,7 @@ class GRPOBatchPlan:
         features = None if generation.features is None else generation.features[position:position + self.batch_size]
         # The shared prompt carries each group's images, so the rows' own batch skips the processor.
         prefix = self._prefix_ids(batch, lengths, media, features)
-        self._bind_routes(sequences, width, prefix, media)
+        self._bind_routes(sequences, width, media)
         materialized = (
             self._inputs(batch, lengths, media, ids_only=prefix is not None, features=features,
                          held=generation.vision_inputs, key=(position, width)), mx.array(lengths),

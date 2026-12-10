@@ -4070,17 +4070,22 @@ def test_grpo_binds_replayed_routes_to_every_forward_and_trains_them_eagerly(mon
     from contextlib import contextmanager
     from unsloth_zoo.mlx import routing_replay
     from unsloth_zoo.mlx.grpo import GRPOObjective
-    rollouts, binds = [], []
+    rollouts, binds, paused = [], [], []
     monkeypatch.setattr(routing_replay, "replay_installed", lambda model: True)
+    monkeypatch.setattr(routing_replay, "natural_routes", contextmanager(lambda model: (yield paused.append(True)) or paused.pop()))  # noqa: E501
     monkeypatch.setattr(routing_replay, "rollout", contextmanager(lambda model, owner, capture: (yield rollouts.append(capture))))  # noqa: E501
-    monkeypatch.setattr(routing_replay, "bind_rows", lambda model, owner, rows, width, natural: binds.append((rows, width)))  # noqa: E501
+    monkeypatch.setattr(routing_replay, "bind_rows", lambda model, owner, rows, width, natural: binds.append((rows, width, bool(paused))))  # noqa: E501
+    real, scored = _dense_scorer, []
+    monkeypatch.setattr(sys.modules[__name__], "_dense_scorer", lambda *a, **k: scored.append(bool(paused)) or real(*a, **k))  # noqa: E501
     batches, _, plan = _grpo_window(monkeypatch, GRPOObjective("dapo", 0.04, max_completion_length=60), [0.0, 1.0, 3.0, 1.0], iterations=2)  # noqa: E501
     assert rollouts == [True] and all(plan.runs_eager(index) for index in range(len(batches)))
-    # Old then reference scoring per chunk, then each micro-step's own rows.
+    # Old then reference scoring per chunk (the reference routes naturally), then each micro-step's rows.
+    assert [natural for *_, natural in binds] == [False, False, True, True] + [False] * len(batches)
+    assert scored == [False, False, True, True]  # each chunk's reference forward runs inside the pause too
     assert len(binds) == 4 + len(batches) and all(width == batch[0].shape[1] and [list(row) for row in rows] == [list(map(int, ids[:len(row)])) for ids, row in zip(batch[0].tolist(), rows)]  # noqa: E501
-               for (rows, width), batch in zip(binds[4:], batches))
+               for (rows, width, _), batch in zip(binds[4:], batches))
     rows = lambda chunks: [[tuple(map(int, row)) for row in chunk[0]] for chunk in chunks]  # noqa: E731
-    assert rows(binds[:2]) == rows(binds[2:4]) and [width for _, width in binds[:2]] == [width for _, width in binds[2:4]]  # noqa: E501
+    assert rows(binds[:2]) == rows(binds[2:4]) and [width for _, width, _ in binds[:2]] == [width for _, width, _ in binds[2:4]]  # noqa: E501
     assert sorted(sum(rows(binds[:2]), [])) == sorted(set(sum(rows(binds[4:]), [])))
 
 
@@ -4291,6 +4296,10 @@ def test_grpo_prefix_grouping_gates_layouts_and_models(monkeypatch, capsys):
     assert all(grpo_prefix_problem(m, scorer, 512) for m, scorer in ((model("qwen2"), None), (model("gemma3"), print), (model("qwen3_moe"), print), (model("llama", True, 256), print), (model("qwen2", keep=0.95), print), (model("llama", rope="DynamicNTKScalingRoPE"), print)))  # noqa: E501
     monkeypatch.setattr(grpo, "_make_preference_cce_scorer", lambda *_, **__: print)
     assert grpo_prefix_grouping(config(disable_dropout=True), model=model("qwen2", keep=0.95))
+    for name in ("UNSLOTH_GRPO_ROUTING_REPLAY", "UNSLOTH_GRPO_ROUTING_REPLAY_R2"):  # a dense model has nothing to replay
+        monkeypatch.setenv(name, "1")
+        assert grpo_prefix_grouping(config(disable_dropout=True), model=model("qwen2", keep=0.95))
+        monkeypatch.delenv(name)
     with pytest.warns(UserWarning, match="prefix_grouper is off, since model_type='gemma3'"):
         assert not grpo_prefix_grouping(config(), model=model("gemma3"))
     vlm = lambda kind, moe=False, rope="ProportionalRoPE": SimpleNamespace(model_type=kind, language_model=SimpleNamespace(model=SimpleNamespace(layers=[SimpleNamespace(enable_moe=moe)] * 2, named_modules=ropes("RoPE", rope))), vision_tower=None, named_modules=lambda: lora(1.0))  # noqa: E501, E731
