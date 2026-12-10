@@ -4953,9 +4953,9 @@ def test_grpo_reward_models_are_scored_as_trl_scores_them(monkeypatch):
     funcs[1](prompts=[chat[:1]], completions=[chat[1:]])
 
 
-def test_grpo_rewards_advantages_and_reward_inputs_follow_trl():
+def test_grpo_rewards_advantages_and_reward_inputs_follow_trl(monkeypatch):
     import numpy as np
-    from unsloth_zoo.mlx.grpo import GRPOObjective, calculate_rewards, cut_completion, grpo_eos_ids, group_advantages, reward_prompts_and_completions  # noqa: E501
+    from unsloth_zoo.mlx.grpo import GRPOObjective, GRPOSampling, calculate_rewards, create_grpo_batch_plan, cut_completion, grpo_eos_ids, group_advantages, reward_prompts_and_completions  # noqa: E501
 
     seen = {}
 
@@ -5004,6 +5004,15 @@ def test_grpo_rewards_advantages_and_reward_inputs_follow_trl():
     assert cut_completion([5, 4, 7], "length", eos_ids=(9, 4), pad_id=0) == ([5, 4], False)
     assert grpo_eos_ids(types.SimpleNamespace(eos_token_id=9, eos_token_ids={4, 9}), {"eos_token_id": [9, 7], "text_config": {"eos_token_id": 2}}) == (9, 7, 2, 4)  # noqa: E501
     assert [grpo_eos_ids(types.SimpleNamespace(eos_token_id=eos), {"eos_token_id": ids}) for eos, ids in ((9, [1, 8, 9]), (1, 3))] == [(1, 8, 9), (1, 3)]  # TRL's order  # noqa: E501
+    class TurnTokenizer(DecodingTokenizer):  # turns end in added "~" (43), the run's kwarg "|" (41), then a blank (13)
+        apply_chat_template = lambda self, messages, **kwargs: "".join(f"<{m['role']}>{m['content']}~{kwargs.get('end', '')}\n" for m in messages)  # noqa: E501, E731
+        decode = lambda self, ids, **kwargs: "".join(" " if token == 13 else "x" for token in ids)  # noqa: E731
+        get_added_vocab = lambda self: {"~": 43, "|": 41}  # noqa: E731
+    plan = lambda dataset: create_grpo_batch_plan(dataset, TurnTokenizer(), num_generations=2, batch_size=2, steps_per_generation=1, num_iterations=1, grad_accum=1, sampling=GRPOSampling(max_tokens=3), max_seq_length=64, shuffle=False, num_batches=1, chat_template_kwargs={"end": "|"}).eos_ids  # noqa: E501, E731
+    chat = [{"prompt": [{"role": "user", "content": "a"}]}] * 2
+    assert (plan(chat), plan([{"prompt": "a"}] * 2)) == ((2, 41), (2,))  # only conversational datasets add the end-of-turn stop  # noqa: E501
+    monkeypatch.setenv("UNSLOTH_RL_END_OF_TURN_STOP", "0")
+    assert plan(chat) == (2,)
     assert GRPOObjective(epsilon=0.3).epsilon_high == 0.3
     with pytest.raises(ValueError, match="CUDA Unsloth supports"):
         GRPOObjective(loss_type="gspo")
