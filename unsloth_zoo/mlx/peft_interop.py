@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import uuid
+import warnings
 
 PEFT_WEIGHTS_FILE = "adapter_model.safetensors"
 MLX_WEIGHTS_FILE = "adapters.safetensors"
@@ -154,10 +155,9 @@ def normalize_peft_adapter_config(cfg, adapter_dir=None):
             "imported; the MLX backend serves CAUSAL_LM only."
         )
     _reject_dora_dropout(cfg)
-    if cfg.get("bias") not in (None, "none"):
+    if cfg.get("bias") not in (None, "none", "lora_only", "all"):
         raise ValueError(
-            "Unsloth MLX: PEFT LoRA bias terms (bias="
-            f"{cfg.get('bias')!r}) are not supported on the MLX backend."
+            f"Unsloth MLX: PEFT bias={cfg.get('bias')!r} is not one of 'none', 'lora_only', 'all'."
         )
     for key, reason in _PEFT_REJECTED_KEYS.items():
         if not _is_empty(cfg.get(key)):
@@ -233,6 +233,21 @@ def group_peft_lora_pairs(tensors, cfg=None):
     pairs = {}
     full_state = {}
     rejected = {}
+
+    def _lora_bias(key):
+        name = key[len(_PEFT_PREFIX):]
+        if not key.startswith(_PEFT_PREFIX) or "bias" not in name or cfg.get("bias") not in ("lora_only", "all"):
+            return False
+        if re.search(r"\.(modules_to_save|original_module)\.", name):  # a wrapper's copy, not a trained target
+            return False
+        path, leaf = name.rsplit(".", 1)
+        path = path[: -len(".base_layer")] if path.endswith(".base_layer") else path
+        slot = full_state.setdefault(path, {})
+        slot[leaf] = tensor
+        if slot.get("__origin__") in (None, "embedding_auto"):  # a snapshot keeps its origin
+            slot["__origin__"] = "lora_bias"
+        return True
+
     for key, tensor in tensors.items():
         if re.match(
             rf"^{re.escape(_PEFT_PREFIX)}(.+)\.lora_embedding_(A|B)$", key
@@ -260,6 +275,8 @@ def group_peft_lora_pairs(tensors, cfg=None):
         )
         if fs is not None:
             fs_path, tname = fs.group(1), fs.group(2)
+            if tname == "bias" and _m2s_hit(fs_path) is None and not re.search(r"\.(modules_to_save|original_module)\b", fs_path) and _lora_bias(key):  # noqa: E501
+                continue  # a trained bias, the head's (Phi) too
             if fs_path.endswith(".base_layer"):
                 fs_path = fs_path[: -len(".base_layer")]
                 if not _is_auto_saved_module_path(fs_path):
@@ -269,12 +286,15 @@ def group_peft_lora_pairs(tensors, cfg=None):
                     )
                     continue
                 full_state.setdefault(fs_path, {})[tname] = tensor
-                full_state[fs_path]["__origin__"] = "embedding_auto"
+                full_state[fs_path].setdefault("__origin__", "embedding_auto")
                 continue
             for _marker in (".modules_to_save", ".original_module"):
                 _idx = fs_path.find(_marker)
                 if _idx > 0 and _m2s_hit(fs_path[:_idx]) is not None:
                     _rem = fs_path[_idx + len(_marker):].lstrip(".")
+                    if _rem and "." in _rem and tname == "bias" and (cfg or {}).get("bias") in ("lora_only", "all"):
+                        fs_path = None  # bias="all" also saves an inner copy's bias by name; the snapshot carries it
+                        break
                     if _rem and "." in _rem:
                         rejected[key] = (
                             "wrapper-internal duplicate of a composite "
@@ -315,8 +335,8 @@ def group_peft_lora_pairs(tensors, cfg=None):
                 full_state.setdefault(fs_path, {})[tname] = tensor
                 full_state[fs_path]["__origin__"] = "embedding_auto"
                 continue
-        rejected[key] = "not a recognized PEFT adapter key"
-        continue
+        if not _lora_bias(key):
+            rejected[key] = "not a recognized PEFT adapter key"
     has_mag = {p for p, v in pairs.items() if "M" in v}
     for path, pair in pairs.items():
         if "A" not in pair or "B" not in pair:
@@ -411,7 +431,7 @@ def convert_peft_dir_to_mlx(src, dst, base_config):
 
     out = {}
     ranks, scales = {}, {}
-    fs_origins = {}
+    fs_origins, bias_keys, unmapped = {}, [], []
     _base_ties = _config_ties_word_embeddings(base_config)
     if _base_ties:
         _m2s_emb = sorted(
@@ -446,7 +466,17 @@ def convert_peft_dir_to_mlx(src, dst, base_config):
             if _err:
                 raise ValueError(f"Unsloth MLX: {_err}.")
             continue
-        fs_origins[path] = entries["__origin__"]
+        _family = (base_config or {}).get("model_type")
+        _bias = entries["__origin__"] == "lora_bias"
+        # Without the model, new bias state needs a verified family; snapshots load as saved, as before.
+        if _bias and _family not in PEFT_EXPORT_VERIFIED_FAMILIES:
+            raise ValueError(f"Unsloth MLX: {path}: {_unverified_family_reason(_family)}.")
+        if not _bias and _family not in (None, *PEFT_EXPORT_VERIFIED_FAMILIES) and not _names_embedding_or_head(
+            path, entries.get("weight"), base_config
+        ):
+            unmapped.append(path)
+        if not _bias:
+            fs_origins[path] = entries["__origin__"]
         _kp = f"{path}.linear" if path in pairs else path
         for tname, tensor in entries.items():
             if tname == "__origin__":
@@ -458,6 +488,8 @@ def convert_peft_dir_to_mlx(src, dst, base_config):
                     "the artifact cannot restore as module state."
                 )
             out[f"{_kp}.{tname}"] = tensor
+            if _bias:
+                bias_keys.append(f"{_kp}.{tname}")
     for path in sorted(pairs):
         a, b = pairs[path]["A"], pairs[path]["B"]
         rank = _lora_pair_rank(path, a, b, 0)
@@ -499,8 +531,12 @@ def convert_peft_dir_to_mlx(src, dst, base_config):
     if cfg.get("base_model_revision"):
         mlx_cfg["base_model_revision"] = cfg["base_model_revision"]
     mlx_cfg["unsloth_peft_converted"] = True
+    if unmapped:
+        _warn_unmapped_import(unmapped, (base_config or {}).get("model_type"))
     if fs_origins:
         mlx_cfg["full_state_modules"] = fs_origins
+    if cfg.get("bias") in ("lora_only", "all"):  # even with no tensor saved
+        mlx_cfg["bias"], mlx_cfg["unsloth_lora_bias_keys"] = cfg["bias"], sorted(bias_keys)
     if not (uniform_rank and uniform_scale):
         mlx_cfg["unsloth_mlx_lora_module_ranks"] = ranks
         mlx_cfg["unsloth_mlx_lora_module_scales"] = scales
@@ -739,21 +775,35 @@ def _peft_full_state_path(path, model_type=None):
     return path
 
 
-# Checked against torch PEFT; other families' mlx-lm loaders may rewrite weights at load (norm +1, multipliers).
+# Families whose loaders keep these weights as transformers holds them.
 PEFT_EXPORT_VERIFIED_FAMILIES = ("llama", "qwen2")
+# MLX ports that apply these config multipliers unlike transformers once they are not 1 (mlx-lm's Falcon-H1).
+PEFT_EXPORT_MISMATCHED_FAMILIES = {"falcon_h1": "multiplier"}
+
+
+def _warn_unmapped_import(paths, model_type):
+    warnings.warn(
+        f"Unsloth MLX: {', '.join(paths[:5])} loaded as saved. Without the model's Hugging Face checkpoint the MLX "
+        f"loader's rewrites cannot be applied: exact for {', '.join(PEFT_EXPORT_VERIFIED_FAMILIES)} models, unverified "
+        f"for {model_type}, and wrong where the loader rewrites them (qwen3_next and qwen3_5 norms shift by one, "
+        "falcon_h1 folds multipliers).", stacklevel=3,
+    )
 
 
 def _unverified_family_reason(model_type):
     return (
-        f"PEFT export of this state is only verified for {', '.join(PEFT_EXPORT_VERIFIED_FAMILIES)} models, not "
-        f"{model_type or 'this model'}: its MLX loader may hold these weights in a form transformers reads "
-        "differently. Export the MLX adapter instead"
+        f"without the model's Hugging Face checkpoint, carrying this state through PEFT is only verified for "
+        f"{', '.join(PEFT_EXPORT_VERIFIED_FAMILIES)} models, not {model_type or 'this model'}: its MLX loader may "
+        "hold these weights in a form transformers reads differently. Load the Hugging Face checkpoint rather than "
+        "an MLX-converted one and save again, or export the MLX adapter"
     )
 
 
-def convert_mlx_dir_to_peft(src, dst, module_types=None, model_type=None):
+def convert_mlx_dir_to_peft(src, dst, module_types=None, model_type=None, source_values=None, source_names=None):
     """Convert an mlx-lm / mlx-vlm adapter directory to a PEFT LoRA directory; model_type maps an mlx-vlm text
-    decoder (`language_model.model.layers.N`) to the transformers module path of the same family."""
+    decoder (`language_model.model.layers.N`) to the transformers module path of the same family. source_values and
+    source_names hold the Hugging Face values and checkpoint names of non-LoRA tensors, measured against the source
+    checkpoint."""
     for _path, _kind in (module_types or {}).items():
         if _kind != "linear":
             raise ValueError(
@@ -788,6 +838,19 @@ def convert_mlx_dir_to_peft(src, dst, module_types=None, model_type=None):
     rejected = {}
     full_state_out = {}
     biases, bias_keys = {}, set(cfg.get("unsloth_lora_bias_keys") or ())
+    hf_paths = {}
+
+    def _hf_module(path, key):
+        if not path.startswith(_NON_TEXT_TOWER_PREFIXES):
+            return _peft_full_state_path(path, model_type)
+        name, prefix = (source_names or {}).get(key), _vlm_text_decoder_prefix(model_type)
+        if name is None or prefix is None:
+            rejected[key] = "vision/audio tower or projector state, whose transformers name needs the source checkpoint"
+            return None
+        name = re.sub(r"^(model\.)?language_model\.", "", name.rsplit(".", 1)[0])
+        # Families with a model.language_model text decoder nest every tower under model., as transformers does.
+        return name if prefix != "model.language_model." or name.startswith("model.") else "model." + name
+
     for key, tensor in tensors.items():
         fsm = re.match(r"^(.+)\.(weight|bias)$", key)
         if fsm is not None:
@@ -799,6 +862,11 @@ def convert_mlx_dir_to_peft(src, dst, module_types=None, model_type=None):
                         f"({getattr(tensor, 'dtype', '?')}) full-module "
                         "state; dequantize before exporting to PEFT format."
                     )
+                if source_values is not None:
+                    tensor = source_values[key]
+                elif model_type not in (None, *PEFT_EXPORT_VERIFIED_FAMILIES) and not _names_embedding_or_head(_fs_path):
+                    rejected[key] = _unverified_family_reason(model_type)
+                hf_paths[_fs_path] = _hf_module(_fs_path, key)
                 _slot = full_state_out.setdefault(_fs_path, {})
                 _prev = _slot.get(fsm.group(2))
                 if _prev is not None and not _tensors_equal(_prev, tensor):
@@ -810,7 +878,7 @@ def convert_mlx_dir_to_peft(src, dst, module_types=None, model_type=None):
                 _slot[fsm.group(2)] = tensor
                 continue
         if key in bias_keys:
-            biases[tuple(key.rsplit(".", 1))] = tensor
+            biases[tuple(key.rsplit(".", 1))] = tensor if source_values is None else source_values[key]
             continue
         magm = re.match(r"^(.+)\.m$", key)
         if magm is not None and str(cfg.get("fine_tune_type", "")).lower() == "dora":
@@ -833,12 +901,12 @@ def convert_mlx_dir_to_peft(src, dst, module_types=None, model_type=None):
     bias_out = {}
     for (owner, leaf), tensor in sorted(biases.items()):
         wrapped = owner.rpartition(".")[0]
-        if model_type not in PEFT_EXPORT_VERIFIED_FAMILIES:
+        if source_values is None and model_type not in PEFT_EXPORT_VERIFIED_FAMILIES:
             rejected[f"{owner}.{leaf}"] = _unverified_family_reason(model_type)
         elif leaf == "bias" and wrapped in peft_names:
             bias_out[f"{_PEFT_PREFIX}{peft_names[wrapped]}.base_layer.bias"] = tensor
-        else:
-            bias_out[f"{_PEFT_PREFIX}{_peft_full_state_path(owner, model_type)}.{leaf}"] = tensor
+        elif (hf_owner := _hf_module(owner, f"{owner}.{leaf}")) is not None:
+            bias_out[f"{_PEFT_PREFIX}{hf_owner}.{leaf}"] = tensor
     for path, pair in list(pairs.items()):
         if "a" not in pair or "b" not in pair:
             rejected[f"{path}.lora_*"] = "incomplete lora_a/lora_b pair"
@@ -936,13 +1004,11 @@ def convert_mlx_dir_to_peft(src, dst, module_types=None, model_type=None):
         p for p, origin in fs_origins.items() if origin == "modules_to_save"
     )
     if _m2s_list:
-        peft_cfg["modules_to_save"] = [
-            _peft_full_state_path(p, model_type) for p in _m2s_list
-        ]
+        peft_cfg["modules_to_save"] = [hf_paths[p] for p in _m2s_list]
     out.update(bias_out)
     for _p, _entries in sorted(full_state_out.items()):
         _wrapped = _p in pairs
-        _hp = _peft_full_state_path(_p, model_type)
+        _hp = hf_paths[_p]
         for _tname, _tensor in sorted(_entries.items()):
             if _wrapped:
                 out[f"{_PEFT_PREFIX}{_hp}.base_layer.{_tname}"] = _tensor

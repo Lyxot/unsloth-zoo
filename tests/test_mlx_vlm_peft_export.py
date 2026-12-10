@@ -233,3 +233,33 @@ def test_vlm_modules_to_save_follow_transformers_paths(tmp_path, model_type, hea
     out = safetensors_torch.load_file(os.path.join(dst, "adapter_model.safetensors"))
     assert f"base_model.model.{head}.weight" in out
     assert f"base_model.model.{text}embed_tokens.weight" in out
+
+
+@pytest.mark.parametrize("source", ["visual.blocks.0.attn.proj", "model.visual.blocks.0.attn.proj", "model.language_model.visual.blocks.0.attn.proj", None])  # noqa: E501
+def test_saved_tower_state_takes_its_source_checkpoint_name(tmp_path, source):
+    mx = pytest.importorskip("mlx.core")
+    key = "vision_tower.blocks.0.attn.proj.weight"
+    src, dst = str(tmp_path / "mlx"), str(tmp_path / "peft")
+    _write_mlx_adapter(src, {"language_model.model.layers.0.self_attn.q_proj.lora_a": torch.zeros(8, RANK), "language_model.model.layers.0.self_attn.q_proj.lora_b": torch.zeros(RANK, 8), key: torch.ones(8, 8)})  # noqa: E501
+    cfg = json.load(open(os.path.join(src, "adapter_config.json")))
+    json.dump({**cfg, "full_state_modules": {key[:-len(".weight")]: "modules_to_save"}}, open(os.path.join(src, "adapter_config.json"), "w"))  # noqa: E501
+    kwargs = dict(model_type="qwen3_5", source_values={key: mx.ones((8, 8))}, source_names={key: f"{source}.weight"} if source else {})  # noqa: E501
+    if source is None:
+        return pytest.raises(ValueError, convert_mlx_dir_to_peft, src, dst, **kwargs).match("needs the source checkpoint")
+    convert_mlx_dir_to_peft(src, dst, **kwargs)
+    assert json.load(open(os.path.join(dst, "adapter_config.json")))["modules_to_save"] == ["model.visual.blocks.0.attn.proj"]  # noqa: E501
+    assert "base_model.model.model.visual.blocks.0.attn.proj.weight" in safetensors_torch.load_file(os.path.join(dst, "adapter_model.safetensors"))  # noqa: E501
+
+
+def test_source_names_and_trained_head_biases():
+    from unsloth_zoo.mlx.peft_interop import group_peft_lora_pairs
+    from unsloth_zoo.mlx.utils import _mlx_source_name_candidates
+    gemma4 = "vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight"  # Gemma 4 checkpoints keep the .linear
+    assert f"model.{gemma4}" in _mlx_source_name_candidates(gemma4) and "model.multi_modal_projector.linear_1.weight" in _mlx_source_name_candidates("multi_modal_projector.linear_1.weight") and "model.vision_tower.transformer.layers.0.attention.q_proj.weight" in _mlx_source_name_candidates("vision_tower.vision_model.transformer.layers.0.attention.q_proj.weight")  # noqa: E501
+    lora = "base_model.model.model.layers.0.self_attn.q_proj"
+    tensors = {f"{lora}.lora_A.weight": torch.zeros(RANK, 8), f"{lora}.lora_B.weight": torch.zeros(8, RANK), "base_model.model.lm_head.bias": torch.ones(16), "base_model.model.model.layers.0.linear_attn.dt_bias": torch.ones(4), "base_model.model.model.visual.blocks.0.attn.qkv.bias": torch.ones(4), "base_model.model.model.visual.blocks.0.attn.modules_to_save.default.qkv.bias": torch.zeros(4)}  # noqa: E501
+    _, full_state, rejected = group_peft_lora_pairs(tensors, {"bias": "all", "modules_to_save": ["model.visual.blocks.0.attn"]})  # noqa: E501  # Phi's head bias; Qwen3-Next's dt_bias
+    assert "base_model.model.mlp.gate.original_module.e_score_correction_bias" in group_peft_lora_pairs({"base_model.model.mlp.gate.original_module.e_score_correction_bias": torch.ones(2)}, {"bias": "all", "modules_to_save": ["mlp.gate"]})[2]  # noqa: E501
+    head = {f"base_model.model.lm_head.base_layer.{t}": torch.ones(2) for t in ("weight", "bias")}  # Phi: LoRA on a biased head
+    assert all(group_peft_lora_pairs(dict(order), {"bias": "all"})[1]["lm_head"]["__origin__"] == "lora_bias" for order in (head.items(), reversed(head.items())))  # noqa: E501
+    assert not rejected and full_state["lm_head"]["__origin__"] == full_state["model.layers.0.linear_attn"]["__origin__"] == "lora_bias" and full_state["model.visual.blocks.0.attn.qkv"]["bias"].sum() == 4 and not any("modules_to_save" in p for p in full_state)  # noqa: E501

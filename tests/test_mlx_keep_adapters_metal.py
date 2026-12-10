@@ -33,7 +33,8 @@ pytestmark = pytest.mark.skipif(
 
 from mlx.utils import tree_flatten, tree_unflatten
 
-from unsloth_zoo.mlx.loader import FastMLXModel
+from unsloth_zoo.mlx.loader import FastMLXModel, _mlx_save_lora_adapters
+from unsloth_zoo.mlx.utils import _mark_full_state_modules
 
 ARGS = dict(
     model_type="llama", hidden_size=32, num_hidden_layers=2, intermediate_size=64,
@@ -190,6 +191,16 @@ def test_kept_adapters_train_their_biases_again(bias, count):
         trained = {k: v.dtype for k, v in tree_flatten(model.trainable_parameters()) if "lora" not in k}
         assert trained == dict.fromkeys(model._unsloth_lora_bias_keys, mx.float32) and len(trained) == count  # Adam's eps is 0 in float16  # noqa: E501
         model.freeze()
+
+
+def test_kept_trained_head_bias_leaves_an_auto_saved_head_weight_frozen(tmp_path):
+    model = llama.Model(llama.ModelArgs(**ARGS))
+    model.lm_head, model._unsloth_full_state_modules = nn.Linear(32, 16), {"lm_head": "embedding_auto"}  # an imported Phi head
+    model = _peft(_peft(model, target_modules=["q_proj"], bias="all"), target_modules=["q_proj"], bias="all"); _mlx_save_lora_adapters(model, str(tmp_path))
+    _mark_full_state_modules(model, {"lm_head": "embedding_auto"}, str(tmp_path / "adapters.safetensors"), trainable_paths=json.loads((tmp_path / "adapter_config.json").read_text()).get("full_state_trainable"))  # as a reload does  # noqa: E501
+    assert {k for k, _ in tree_flatten(model.trainable_parameters()) if "lm_head" in k} == {"lm_head.bias"}
+    model._unsloth_lora_bias_keys = set(); _mlx_save_lora_adapters(model, str(tmp_path))  # unfrozen by hand, so no bias mode records it
+    assert json.loads((tmp_path / "adapter_config.json").read_text())["full_state_trainable"] == ["lm_head"]
 
 
 def test_kept_adapters_refuse_a_qat_scheme_their_base_cannot_simulate():

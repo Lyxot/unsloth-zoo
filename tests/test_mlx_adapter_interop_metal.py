@@ -51,12 +51,15 @@ IDS = [1, 5, 9, 13]
 
 @pytest.fixture(scope="module")
 def base_dir(tmp_path_factory):
-    path = tmp_path_factory.mktemp("tiny-llama-base")
+    return _write_base(tmp_path_factory.mktemp("tiny-llama-base"))
+
+
+def _write_base(path, attention_bias=False):
     config = transformers.LlamaConfig(
         vocab_size=VOCAB, hidden_size=HIDDEN, intermediate_size=128,
         num_hidden_layers=LAYERS, num_attention_heads=4,
         num_key_value_heads=2, max_position_embeddings=128,
-        tie_word_embeddings=False,
+        tie_word_embeddings=False, attention_bias=attention_bias,
     )
     torch.manual_seed(0)
     transformers.LlamaForCausalLM(config).to(torch.float32).save_pretrained(
@@ -227,7 +230,7 @@ def test_tied_output_head_snapshot_folds_or_refuses(tmp_path, tied_base_dir):
 @pytest.mark.parametrize("field,value,match", [
     ("target_parameters", ["experts.gate_up_proj"], "expert-parameter"),
     ("alora_invocation_tokens", [1, 2], "aLoRA"),
-    ("bias", "all", "bias"),
+    ("bias", "everything", "bias"),
     ("corda_config", {"x": 1}, "corda_config"),
     ("layer_replication", [[0, 1], [0, 1]], "layer_replication"),
     ("use_qalora", True, "QALoRA"),
@@ -984,3 +987,38 @@ def test_import_accepts_a_live_peft_config():
         task_type="CAUSAL_LM", r=4, lora_alpha=8, target_modules=["q_proj"],
     ).to_dict()
     normalize_peft_adapter_config(cfg)
+
+
+def test_bias_adapters_import_with_their_mode(tmp_path, tmp_path_factory):
+    from unsloth_zoo.mlx.loader import FastMLXModel
+    biased = _write_base(tmp_path_factory.mktemp("tiny-llama-biased"), attention_bias=True)
+    for bias, trained in (("lora_only", {"q_proj.linear", "v_proj.linear"}), ("all", {"q_proj.linear", "v_proj.linear", "k_proj", "o_proj"})):  # noqa: E501
+        def _mutate(pm):
+            for name, param in pm.named_parameters():
+                param += 0.1 if "bias" in name and param.requires_grad else 0
+        _make_peft_adapter(biased, str(tmp_path / bias), bias=bias, mutate=_mutate)
+        model, _ = FastMLXModel.from_pretrained(str(tmp_path / bias), load_in_4bit=False, max_seq_length=64)
+        # Against PEFT's own load: its bias="lora_only" save keeps no bias, so the trained values do not travel.
+        reloaded = peft.PeftModel.from_pretrained(transformers.LlamaForCausalLM.from_pretrained(biased), str(tmp_path / bias))  # noqa: E501
+        np.testing.assert_allclose(_mlx_logits(model), _peft_logits(reloaded), atol=5e-3)
+        from mlx.utils import tree_flatten
+        keys = {k for k, _ in tree_flatten(model.trainable_parameters()) if "lora" not in k}
+        assert model._unsloth_lora_bias == bias and keys == model._unsloth_lora_bias_keys == {f"model.layers.{i}.self_attn.{p}.bias" for i in range(LAYERS) for p in trained}  # noqa: E501
+        convert_peft_dir_to_mlx(str(tmp_path / bias), str(tmp_path / f"{bias}_mlx"), json.load(open(os.path.join(biased, "config.json"))))  # noqa: E501
+        assert json.load(open(tmp_path / f"{bias}_mlx" / "adapter_config.json"))["bias"] == bias  # lora_only: no tensor saved, mode kept  # noqa: E501
+        assert FastMLXModel.from_pretrained(str(tmp_path / f"{bias}_mlx"), load_in_4bit=False, max_seq_length=64)[0]._unsloth_lora_bias_keys == keys  # noqa: E501
+    saved, live = mx.load(str(tmp_path / "all" / "adapter_model.safetensors")), dict(tree_flatten(FastMLXModel.from_pretrained(str(tmp_path / "all"), load_in_4bit=False, max_seq_length=64, dtype="float16")[0].parameters()))  # noqa: E501
+    assert all(mx.array_equal(live[k], saved[f"base_model.model.{k}".replace(".linear.", ".base_layer.")]) for k in keys)  # float32, not rounded  # noqa: E501
+    cfg = json.load(open(tmp_path / "all_mlx" / "adapter_config.json")); cfg.pop("bias"); json.dump(cfg, open(tmp_path / "all_mlx" / "adapter_config.json", "w"))  # noqa: E501
+    assert FastMLXModel.from_pretrained(str(tmp_path / "all_mlx"), load_in_4bit=False, max_seq_length=64)[0]._unsloth_lora_bias_keys == keys  # keys only  # noqa: E501
+    pytest.raises(ValueError, convert_peft_dir_to_mlx, str(tmp_path / "all"), str(tmp_path / "all_unknown"), {"num_hidden_layers": LAYERS}).match("not this model")  # an unknown family cannot vouch for new bias state  # noqa: E501
+
+
+def test_peft_module_paths_map_back_onto_an_mlx_vlm():
+    from unsloth_zoo.mlx.utils import _mlx_paths_of_peft_modules
+    m, lm = nn.Module(), nn.Module()
+    m.language_model, m.vision_tower, m.model_type = lm, nn.Module(), "qwen2_vl"
+    lm.model, lm.model.norm, lm.lm_head, m.vision_tower.proj = nn.Module(), nn.RMSNorm(4), nn.Linear(4, 4), nn.Linear(4, 4)
+    path = _mlx_paths_of_peft_modules(m, dict(m.named_modules()))
+    assert [path(p) for p in ("model.language_model.norm", "lm_head", "model.visual.proj", "vision_tower.proj", "model.visual")] == [  # noqa: E501
+        "language_model.model.norm", "language_model.lm_head", "vision_tower.proj", "vision_tower.proj", "vision_tower"]

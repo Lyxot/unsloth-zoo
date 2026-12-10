@@ -15883,12 +15883,17 @@ def save_lora_adapters(model, path, adapter_config=None, adapter_format="mlx"):
         _save_adapter_artifacts(
             model, scratch_dir, adapter_tensors, adapter_config=adapter_config
         )
+        _saved, _names = mx.load(os.path.join(scratch_dir, "adapters.safetensors")), {}
         convert_mlx_dir_to_peft(
             scratch_dir, path, module_types=module_types,
             model_type=(
                 _config_get(getattr(model, "config", None), "model_type")
                 or getattr(model, "model_type", None)
             ),
+            source_values=_mlx_load_mapped(model, {
+                k: v for k, v in _saved.items() if not re.search(r"\.(lora_[ab](\.weight)?|m)$", k)
+            }, source_names=_names),
+            source_names=_names,
         )
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -16039,6 +16044,9 @@ def _mark_full_state_modules(model, fs_map, adapter_weights_file,
             target.unfreeze()
         else:
             target.freeze()
+            # Its trained bias still trains.
+            if {f"{p}.bias", f"{p}.linear.bias"} & set(getattr(model, "_unsloth_lora_bias_keys", None) or ()):
+                target.unfreeze(keys=["bias"], recurse=False)
     _cpt_keys = getattr(model, "_unsloth_cpt_full_module_weight_keys", None)
     if _cpt_keys:
         _m2s = frozenset(
@@ -16352,12 +16360,14 @@ def _enrich_mlx_adapter_config(model, adapter_config):
         adapter_config["full_state_modules"] = _fs_map
         _by_name = dict(model.named_modules())
         _trainable_fs = []
+        _bias_keys = set(getattr(model, "_unsloth_lora_bias_keys", None) or ())
         for _p in sorted(_fs_map):
             _module = _by_name.get(_p)
             if _module is None:
                 continue
             _base = _full_state_base_module(_module)
-            if dict(mlx.utils.tree_flatten(_base.trainable_parameters())):
+            # A bias trained by the LoRA bias mode is recorded as bias state, not as a trained module.
+            if any(not {f"{_p}.{k}", f"{_p}.linear.{k}"} & _bias_keys for k, _ in mlx.utils.tree_flatten(_base.trainable_parameters())):
                 _trainable_fs.append(_p)
         if _trainable_fs:
             adapter_config["full_state_trainable"] = _trainable_fs
@@ -17063,6 +17073,7 @@ def _mlx_sanitize_probe(model, weights):
 
     probe = copy.copy(model)
     probe._unsloth_measuring_norm_offsets = True
+    probe.pop = lambda key, *default: dict.pop(probe, key, *(default or (None,)))  # gemma3_text's tied lm_head is already popped
     return probe.sanitize(_qwen4_layout_for_norm_offsets(probe, weights))
 
 
@@ -17087,6 +17098,139 @@ def _mlx_sanitizer_norm_offsets(model):
     except Exception as exc:
         print(f"Unsloth: Could not measure MLX norm offsets ({exc}); continuing.")
         return None
+
+
+def _mlx_load_sanitize_steps(model):
+    """The sanitizers loading ran, as mlx_vlm's load_model runs them; live towers, as building one draws random state."""
+    steps = [lambda weights: _mlx_sanitize_probe(model, weights)] if callable(getattr(model, "sanitize", None)) else []
+    if _is_vlm_model(model) or getattr(model, "_unsloth_text_only_vlm", False):
+        package = sys.modules.get(type(model).__module__.rpartition(".")[0])
+        config = getattr(model, "config", None)
+        for cls_name, section in (("VisionModel", "vision_config"), ("LanguageModel", "text_config"), ("AudioModel", "audio_config")):  # noqa: E501
+            cls, sub = getattr(package, cls_name, None), getattr(config, section, None)
+            if cls is not None and sub is not None and hasattr(cls, "sanitize"):
+                live = next((m for _, m in model.named_modules() if type(m) is cls), None)
+                steps.append((live if live is not None else cls(sub)).sanitize)
+    return steps
+
+
+def _mlx_source_name_candidates(key):
+    base = key.replace(".linear.", ".")  # LoRA wraps after load; Gemma 4 towers keep .linear.
+    tower = base.replace("vision_tower.vision_model.", "vision_tower.")  # mlx-vlm nests some towers (Mistral3)
+    names = [key, base, *_vlm_gguf_name_candidates(key), *_vlm_gguf_name_candidates(base), f"model.{base}", tower, f"model.{tower}"]  # noqa: E501
+    if base.startswith("language_model."):
+        names.append(base[len("language_model."):])
+    return dict.fromkeys(names)
+
+
+_MLX_MAP_CHUNK = 1 << 22
+
+
+def _mlx_load_mapped(model, tensors, to_source=True, source_names=None):
+    """Map live tensors to their source-checkpoint values (to_source) or back, by the per-element affine map that
+    replaying the load-time sanitizers on probes measures. None for a verified family or without an unconverted
+    source; raises for a tensor the replay cannot map, or on export from a mismatched family (None on import)."""
+    from unsloth_zoo.mlx.peft_interop import PEFT_EXPORT_MISMATCHED_FAMILIES, PEFT_EXPORT_VERIFIED_FAMILIES
+    files = _mlx_source_files(model)
+    family = _config_get(getattr(model, "config", None), "model_type") or getattr(model, "model_type", None)
+    marker, off = PEFT_EXPORT_MISMATCHED_FAMILIES.get(family), []
+    if marker and tensors:
+        args = getattr(model, "args", None)  # MLX's loaded values, defaults filled in
+        used = vars(args) if hasattr(args, "__dict__") else (_get_model_config(model) or {})
+        off = sorted(
+            k for k, v in used.items()
+            if marker in k and any(x not in (None, 1) for x in (v if isinstance(v, (list, tuple)) else [v]))
+        )
+    if off:
+        if to_source:
+            raise ValueError(f"Unsloth MLX: this {family} model sets {', '.join(off)}, which its MLX implementation applies differently from transformers, so PEFT cannot carry its trained state. Use the MLX adapter format.")  # noqa: E501
+        return None
+    if not files or not tensors or family in PEFT_EXPORT_VERIFIED_FAMILIES:
+        return None
+    source = {}
+    for file in files:
+        loaded, metadata = mx.load(str(file), return_metadata=True)
+        if (metadata or {}).get("format") == "mlx":
+            return None
+        source.update(loaded)
+    names = {
+        key: next((n for n in _mlx_source_name_candidates(key) if getattr(source.get(n), "shape", None) == value.shape and mx.issubdtype(source[n].dtype, mx.floating)), None)  # FP8 codes are not values  # noqa: E501
+        for key, value in tensors.items()
+    }
+    if source_names is not None:
+        source_names.update((k, n) for k, n in names.items() if n is not None)
+    steps = _mlx_load_sanitize_steps(model)
+
+    def replay(fill):
+        weights = dict(source)
+        weights.update({name: fill(key, source[name]) for key, name in names.items() if name is not None})
+        try:
+            for step in steps:
+                weights = step(weights)
+        except Exception as exc:
+            raise ValueError(f"Unsloth MLX: replaying this model's load-time sanitizer for PEFT failed ({exc}).")
+        return weights
+
+    def probe(shape, dtype, seed):  # rows at different scales: renormalizing rows is not affine
+        rows = mx.random.uniform(0.5, 3.0, shape[:1] + (1,) * (len(shape) - 1), key=mx.random.key(2 * seed))
+        return mx.random.normal(shape, dtype=dtype, key=mx.random.key(2 * seed + 1)) * rows.astype(dtype)
+
+    unresolved = {key: "no source tensor of its shape" for key, name in names.items() if name is None}
+    zero, one = replay(lambda _k, s: mx.zeros(s.shape, s.dtype)), replay(lambda _k, s: mx.ones(s.shape, s.dtype))
+    # Seeded per tensor, so a sanitizer that swaps two same-shape tensors is not affine on them.
+    probes = {key: probe(source[name].shape, source[name].dtype, i) for i, (key, name) in enumerate(names.items()) if name is not None}  # noqa: E501
+    third, mapped = replay(lambda k, s: mx.array(probes[k])), {}  # a copy: sanitizers update in place (Qwen3.5 value += 1.0)
+    loaded = {key: key if key in zero else key.replace(".linear.", ".") for key in tensors}
+    for key, value in tensors.items():
+        # Popped as used: one tensor's replay outputs at a time.
+        b, a, r = (out.pop(loaded[key], None) for out in (zero, one, third))
+        probe_in = probes.pop(key, None)
+        if key in unresolved or any(getattr(t, "shape", None) != value.shape for t in (a, b, r)):
+            unresolved.setdefault(key, "loading does not map it from the source")
+            continue
+        if mx.array_equal(r, probe_in).item():
+            mapped[key] = value  # untouched by loading (most embeddings and heads): no float32 copies
+            continue
+        tol = 1e-5 if r.dtype == mx.float32 else 2e-2
+        atol = tol * (mx.abs(b).max().astype(mx.float32) + 1e-6)
+        parts = []
+        flat = [t.reshape(-1) for t in (b, a, r, probe_in, value)]
+        for i in range(0, value.size, _MLX_MAP_CHUNK):  # float32 work a chunk at a time: a rewritten head is large
+            bb, aa, rr, pp, vv = (t[i : i + _MLX_MAP_CHUNK].astype(mx.float32) for t in flat)
+            aa = aa - bb
+            if not mx.all(mx.isfinite(aa) & (aa != 0) & mx.isfinite(bb)).item() or not mx.allclose(
+                rr, aa * pp + bb, rtol=tol, atol=atol
+            ).item():
+                unresolved[key] = "loading does not map it element by element affinely"
+                break
+            parts.append((vv - bb) / aa if to_source else aa * vv + bb)
+            mx.eval(parts[-1])
+        if key in unresolved:
+            continue
+        # Kept in float32: an offset form (w - 1 of a +1 norm) may not fit the dtype.
+        mapped[key] = mx.concatenate(parts).reshape(value.shape)
+        mx.eval(mapped[key])
+    if unresolved:
+        raise ValueError(
+            "Unsloth MLX: cannot map "
+            + "; ".join(f"{k} ({why})" for k, why in sorted(unresolved.items())[:5])
+            + " between the MLX model and its Hugging Face checkpoint, so PEFT cannot carry it. Use the MLX adapter "
+            "format, or merge the model and export the merged weights."
+        )
+    return mapped
+
+
+def _mlx_source_files(model):
+    src = _get_src_path(model)  # mlx-lm reads model*.safetensors, beside which some repos keep other formats
+    return (sorted(Path(src).glob("model*.safetensors")) or sorted(Path(src).glob("*.safetensors"))) if src else []
+
+
+def _mlx_source_is_converted(model):
+    files = _mlx_source_files(model)
+    try:
+        return bool(files) and (mx.load(str(files[0]), return_metadata=True)[1] or {}).get("format") == "mlx"
+    except Exception:
+        return False
 
 
 def _mlx_measure_norm_offsets(replay, weights):
@@ -20628,6 +20772,25 @@ def normalize_peft_adapter_config(cfg, adapter_dir=None):
     return _impl(cfg, adapter_dir=adapter_dir)
 
 
+def _mlx_paths_of_peft_modules(model, by_name):
+    """Map a PEFT (transformers) module path to the live MLX one: mlx-vlm nests a text decoder as language_model.model
+    and renames towers, so each live tensor is reachable under every name PEFT export gives it."""
+    from unsloth_zoo.mlx.peft_interop import _peft_full_state_path
+    model_type = _config_get(getattr(model, "config", None), "model_type") or getattr(model, "model_type", None)
+    aliases = {}
+    for key, _ in mlx.utils.tree_flatten(model.parameters()):
+        owner = key.rsplit(".", 1)[0]
+        for name in (_peft_full_state_path(owner, model_type), *(n.rsplit(".", 1)[0] for n in _mlx_source_name_candidates(key))):
+            live = owner
+            while name and live:  # ancestors too, for a composite modules_to_save
+                aliases.setdefault(name, live)
+                aliases.setdefault(f"model.{name}", live)
+                if name.rpartition(".")[2] != live.rpartition(".")[2]:
+                    break
+                name, live = name.rpartition(".")[0], live.rpartition(".")[0]
+    return lambda path: path if path in by_name else aliases.get(path, path)
+
+
 def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
     """Attach PEFT LoRA onto a live MLX model; all-or-nothing, never partially applied."""
     from unsloth_zoo.mlx.peft_interop import (
@@ -20663,6 +20826,10 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
             f"Unsloth MLX: {adapter_dir!r} has no LoRA tensor pairs."
         )
     by_name = dict(model.named_modules())
+    mlx_path = _mlx_paths_of_peft_modules(model, by_name)
+    peft_path = {mlx_path(p): p for p in pairs}
+    pairs = {mlx_path(p): v for p, v in pairs.items()}
+    full_state = {mlx_path(p): v for p, v in full_state.items()}
     linear_types = (nn.Linear, nn.QuantizedLinear)
     dropout = float(cfg.get("lora_dropout") or 0.0)
     unmatched = []
@@ -20689,7 +20856,7 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
                 "unsupported linear variant)"
             )
             continue
-        scale = _effective_scale(cfg, path, rank)
+        scale = _effective_scale(cfg, peft_path[path], rank)
         mag = pairs[path].get("M")
         if use_dora and mag is None:
             unmatched.append(f"{path} (use_dora set but magnitude missing)")
@@ -20776,7 +20943,7 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
             else:
                 unmatched.append(f"{path} (full-state target missing)")
             continue
-        if isinstance(module, (nn.QuantizedLinear, nn.QuantizedEmbedding)):
+        if (origin != "lora_bias" or "weight" in entries) and isinstance(module, (nn.QuantizedLinear, nn.QuantizedEmbedding)):  # noqa: E501
             unmatched.append(
                 f"{path} (a quantized base cannot verify or accept a "
                 "full-module snapshot; exclude the module from "
@@ -20810,21 +20977,12 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
                     "restore as module state)"
                 )
                 continue
-            # modules_to_save trains in float32, so a float16 model must not round its snapshot.
-            keep32 = (
-                origin == "modules_to_save" and live.dtype == mx.float16
-                and not is_mlx_norm_parameter_path(f"{path}.{tname}")
-            )
-            tensor = tensor.astype(mx.float32 if keep32 else live.dtype)
-            if bool(mx.array_equal(live, tensor)):
-                continue
-            fs_plan.append((module, tname, tensor))
-            applied_full_state[path] = origin
-        if origin == "modules_to_save" and path not in applied_full_state:
+            fs_plan.append((path, module, tname, tensor, origin))
+        if origin == "modules_to_save":
             applied_full_state[path] = origin
     # peft replaces the ENTIRE module, so a truncated snapshot keeps base state.
     from mlx.utils import tree_flatten as _tree_flatten
-    for _name in sorted(set(cfg.get("modules_to_save") or [])):
+    for _name in sorted({mlx_path(n) for n in cfg.get("modules_to_save") or []}):
         for _parent_path, _parent in by_name.items():
             # Raw endswith, matching peft's selection (["head"] wraps lm_head).
             if not _parent_path.endswith(_name):
@@ -20852,8 +21010,34 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
         )
     from .loader import _has_float16_parameters, _restore_float16_full_module
     float16_model = _has_float16_parameters(model)
+    fs_values = {f"{path}.{tname}": tensor for path, _m, tname, tensor, _o in fs_plan}
+    mapped = _mlx_load_mapped(model, fs_values, to_source=False) or fs_values
+    if mapped is fs_values:
+        from unsloth_zoo.mlx.peft_interop import (
+            PEFT_EXPORT_VERIFIED_FAMILIES, _names_embedding_or_head, _unverified_family_reason, _warn_unmapped_import,
+        )
+        family = _config_get(getattr(model, "config", None), "model_type") or getattr(model, "model_type", None)
+        biases = [p for p, *_, o in fs_plan if o == "lora_bias"]
+        if biases and family not in PEFT_EXPORT_VERIFIED_FAMILIES:
+            raise ValueError(f"Unsloth MLX: {', '.join(biases[:5])}: {_unverified_family_reason(family)}.")
+        unverified = [p for p, *_ in fs_plan if not _names_embedding_or_head(p)]
+        if unverified and family not in PEFT_EXPORT_VERIFIED_FAMILIES:
+            _warn_unmapped_import(unverified, family)
+    lora_paths = {p for p, _ in staged}
+    def _import_dtype(path, tname, live, origin):
+        # modules_to_save and trained biases train in float32, so a float16 model must not round their snapshot.
+        bias_trains = cfg.get("bias") == "all" or cfg.get("bias") == "lora_only" and path in lora_paths
+        trained = origin == "modules_to_save" or bias_trains and "bias" in f"{path}.{tname}"
+        keep32 = trained and live.dtype == mx.float16 and not is_mlx_norm_parameter_path(f"{path}.{tname}")
+        return mx.float32 if keep32 else live.dtype
+
+    # Unchanged state is left alone, compared once mapped into the live model's space.
+    mapped = {f"{p}.{t}": mapped[f"{p}.{t}"].astype(_import_dtype(p, t, getattr(m, t), o)) for p, m, t, _v, o in fs_plan}
+    fs_plan = [(p, m, t, mapped[f"{p}.{t}"], o) for p, m, t, _v, o in fs_plan if not mx.array_equal(getattr(m, t), mapped[f"{p}.{t}"])]  # noqa: E501
+    for p, _m, t, _v, o in fs_plan:  # a changed head weight PEFT auto-saved beside a trained head bias stays full state
+        applied_full_state[p] = "embedding_auto" if o == "lora_bias" and t == "weight" else applied_full_state.get(p, o)
     model.freeze()
-    for module, tname, tensor in fs_plan:
+    for path, module, tname, tensor, _o in fs_plan:
         setattr(module, tname, tensor)
     from mlx.utils import tree_unflatten
     model.update_modules(tree_unflatten(
@@ -20864,7 +21048,12 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
         if origin == "modules_to_save":
             _restore_float16_full_module(by_name[path], path, float16_model)
             by_name[path].unfreeze()
-    model._unsloth_full_state_modules = dict(applied_full_state)
+    if cfg.get("bias") in ("lora_only", "all"):
+        from unsloth_zoo.mlx.loader import _unfreeze_lora_biases
+        keys = _unfreeze_lora_biases(model, cfg["bias"])
+        model._unsloth_lora_bias, model._unsloth_lora_bias_keys = cfg["bias"], keys
+        model._unsloth_intentional_trainable_keys = set(getattr(model, "_unsloth_intentional_trainable_keys", None) or ()) | keys  # noqa: E501
+    model._unsloth_full_state_modules = {p: o for p, o in applied_full_state.items() if o != "lora_bias"}
     model._unsloth_peft_converted = True
     mx.eval(model.parameters())
     model._unsloth_lora_module_scales = dict(module_scales)

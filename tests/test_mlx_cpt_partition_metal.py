@@ -524,3 +524,58 @@ def test_lora_bias_trains_and_exports_peft_layout():
     m.model_type = "gpt_oss"  # transformers packs its expert biases differently
     with pytest.raises(ValueError, match="only verified"):
         _mlx_save_lora_adapters(m, os.path.join(d, "unverified"), adapter_format="peft")
+
+
+class _Shifting(_NormedCore):
+    def sanitize(s, weights):  # as mlx-lm's qwen3_next shifts norms and falcon_h1 folds multipliers in
+        s.pop("lm_head_tied")  # as gemma3_text pops a tied head, which loading already removed
+        return {k: v + 1 if k.endswith("norm.weight") else v * 4 if k == "lm_head.weight" else v for k, v in weights.items()}  # noqa: E501
+
+
+def test_peft_maps_saved_modules_and_biases_through_the_measured_load_time_sanitizer(monkeypatch):
+    from unsloth_zoo.mlx.loader import _mlx_save_lora_adapters
+    from unsloth_zoo.mlx.utils import _mlx_load_mapped, attach_and_bind_peft_adapter
+    monkeypatch.setattr("unsloth_zoo.mlx.utils._MLX_MAP_CHUNK", 7)  # every mapped tensor spans several chunks
+    m, d = _Shifting(), tempfile.mkdtemp()
+    m.model_type, m._src_path, m.model.layers[0].self_attn.q_proj = "qwen3_next", d, nn.Linear(32, 32)
+    base = dict(mu.tree_flatten(m.parameters()))
+    source = {k: v - 1 if k.endswith("norm.weight") else v / 4 if k == "lm_head.weight" else v for k, v in base.items()}  # noqa: E501
+    mx.save_safetensors(os.path.join(d, "model.safetensors"), source, metadata={"format": "pt"})
+    _peft(m, target_modules=["q_proj"], modules_to_save=["norm", "lm_head"], bias="lora_only")
+    m.model.norm.weight = m.model.norm.weight + 1  # trained to a value whose source form equals the live base
+    m.model.layers[0].input_layernorm.weight = mx.full((32,), 1 / 512, mx.bfloat16)  # 1/512 - 1 does not fit bfloat16
+    _mlx_save_lora_adapters(m, os.path.join(d, "peft"), adapter_format="peft")
+    saved = {k[len("base_model.model."):]: v for k, v in mx.load(os.path.join(d, "peft", "adapter_model.safetensors")).items()}  # noqa: E501
+    for key, expected in (("model.norm.weight", source["model.norm.weight"] + 1), ("lm_head.weight", source["lm_head.weight"]), ("model.layers.0.input_layernorm.weight", mx.full((32,), 1 / 512 - 1)), ("model.layers.0.self_attn.q_proj.base_layer.bias", source["model.layers.0.self_attn.q_proj.bias"])):  # noqa: E501
+        assert mx.allclose(saved[key], expected, atol=1e-6), key
+    assert mx.allclose(_mlx_load_mapped(m, {"model.norm.weight": saved["model.norm.weight"], "model.layers.0.self_attn.q_proj.linear.bias": saved["model.layers.0.self_attn.q_proj.base_layer.bias"]}, to_source=False)["model.norm.weight"], m.model.norm.weight, atol=1e-6)  # noqa: E501
+    v = m.model.layers[0].self_attn.v_proj.weight
+    assert _mlx_load_mapped(m, {"model.layers.0.self_attn.v_proj.weight": v})["model.layers.0.self_attn.v_proj.weight"] is v  # untouched: passed through  # noqa: E501
+    n = _Shifting(); n.model.layers[0].self_attn.q_proj = nn.Linear(32, 32); n.update(mu.tree_unflatten(list(base.items()))); n.model_type, n._src_path = "qwen3_next", d  # noqa: E501
+    attach_and_bind_peft_adapter(n, os.path.join(d, "peft"), json.load(open(os.path.join(d, "peft", "adapter_config.json"))))  # noqa: E501
+    assert mx.allclose(n.model.norm.weight, m.model.norm.weight, atol=1e-6) and mx.allclose(n.lm_head.weight, m.lm_head.weight, atol=1e-6)  # noqa: E501
+    m.lm_head.weight = (0.95 * m.lm_head.weight / mx.linalg.norm(m.lm_head.weight, axis=-1, keepdims=True)).astype(mx.bfloat16)  # 5% off unit rows  # noqa: E501
+    m.sanitize = lambda w: {**w, "model.norm.weight": mx.zeros_like(w["model.norm.weight"])}  # overwritten: slope 0
+    pytest.raises(ValueError, _mlx_load_mapped, m, {"model.norm.weight": m.model.norm.weight}).match("element by element")
+    m.sanitize = lambda w: {k: mx.concatenate([v[:1], v[1:] / (mx.linalg.norm(v[1:], axis=-1, keepdims=True) + 1e-7)]) if k == "lm_head.weight" else v for k, v in w.items()}  # row 0 kept: caught past the first chunk  # noqa: E501
+    pytest.raises(ValueError, _mlx_save_lora_adapters, m, f"{d}/normalized", adapter_format="peft").match(r"cannot map lm_head.weight \(loading does not map it element")  # noqa: E501
+    with pytest.warns(UserWarning, match="PEFT export of this run will refuse"):  # said at train time already
+        n = _Shifting(); n.model_type, n._src_path, n.sanitize = "qwen3_next", d, m.sanitize; _peft(n, target_modules=["q_proj"], modules_to_save=["lm_head"])  # noqa: E501
+    m.sanitize = lambda w: {**w, "model.norm.weight": w["model.layers.0.input_layernorm.weight"], "model.layers.0.input_layernorm.weight": w["model.norm.weight"]}  # noqa: E501
+    pytest.raises(ValueError, _mlx_save_lora_adapters, m, f"{d}/swapped", adapter_format="peft").match(r"cannot map model.layers.0.input_layernorm.weight \(loading does not map it element")  # noqa: E501
+    m.sanitize = lambda w: {**w, "lm_head.weight": w["lm_head.weight"] / mx.linalg.norm(w["lm_head.weight"], axis=-1, keepdims=True)}  # not affine  # noqa: E501
+    m.model_type = "llama"; _mlx_save_lora_adapters(m, os.path.join(d, "verified"), adapter_format="peft"); m.model_type = "qwen3_next"  # stored as loaded  # noqa: E501
+    for cfg, why in (({"key_multiplier": 0.39, "mlp_multipliers": [1, 1]}, "sets key_multiplier, which"), ({"mlp_multipliers": [1.0, 1.0]}, "does not map it element")):  # unit multipliers map as usual  # noqa: E501
+        m.model_type, m.config = "falcon_h1", cfg; pytest.raises(ValueError, _mlx_save_lora_adapters, m, os.path.join(d, "falcon"), adapter_format="peft").match(why); m.model_type = "qwen3_next"; del m.config  # noqa: E501
+    mx.save_safetensors(os.path.join(d, "model.safetensors"), {**source, "lm_head.weight": source["lm_head.weight"].astype(mx.uint8)}, metadata={"format": "pt"})  # noqa: E501
+    pytest.raises(ValueError, _mlx_load_mapped, m, {"lm_head.weight": m.lm_head.weight}).match("no source tensor")  # FP8 codes
+    mx.save_safetensors(os.path.join(d, "model.safetensors"), source, metadata={"format": "mlx"})  # converted: unmeasurable
+    pytest.raises(ValueError, _mlx_save_lora_adapters, m, f"{d}/converted", adapter_format="peft").match("only verified for llama, qwen2 models, not qwen3_next")  # noqa: E501
+    peft, cfg = os.path.join(d, "peft"), json.load(open(os.path.join(d, "peft", "adapter_config.json")))
+    for raises in (True, False):  # onto a converted base: new bias state refused, a snapshot loads as saved as before
+        n = _Shifting(); n.model_type, n._src_path, n.model.layers[0].self_attn.q_proj = "qwen3_next", d, nn.Linear(32, 32)  # noqa: E501
+        with pytest.raises(ValueError, match="q_proj.*without the model's Hugging Face") if raises else pytest.warns(UserWarning, match="model.norm loaded as saved"):  # noqa: E501
+            attach_and_bind_peft_adapter(n, peft, cfg)
+        mx.save_safetensors(f"{peft}/adapter_model.safetensors", {k: v for k, v in mx.load(f"{peft}/adapter_model.safetensors").items() if "base_layer.bias" not in k})  # noqa: E501
+    with pytest.warns(UserWarning, match="MLX-converted qwen3_next checkpoint"):
+        n = _Shifting(); n.model_type, n._src_path = "qwen3_next", d; _peft(n, target_modules=["q_proj"], modules_to_save=["norm"])  # noqa: E501

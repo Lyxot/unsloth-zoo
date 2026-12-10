@@ -6232,7 +6232,8 @@ def _unfreeze_saved_mlx_non_adapter_parameters(model, adapter_weights_file):
     except (OSError, ValueError):
         return
     model._unsloth_lora_bias = config.get("bias", "none")
-    model._unsloth_lora_bias_keys = set(config.get("unsloth_lora_bias_keys") or ()) & restored
+    # Unfrozen per the mode, as get_peft_model does; a config recording only the keys keeps them.
+    model._unsloth_lora_bias_keys = _unfreeze_lora_biases(model, model._unsloth_lora_bias) if model._unsloth_lora_bias in ("lora_only", "all") else set(config.get("unsloth_lora_bias_keys") or ()) & restored  # noqa: E501
 
 
 def _takes_embedding_lr(module, head):
@@ -8372,18 +8373,34 @@ def _mlx_push_to_hub_gguf(self, repo_id, tokenizer=None,
                      quantization_method=quantization_method, **kwargs)
 
 
-def _refuse_unverified_peft_state(model, module_paths):
-    from .peft_interop import PEFT_EXPORT_VERIFIED_FAMILIES, _unverified_family_reason
-    from .utils import _config_get, describe_output_head
+def _warn_unexportable_peft_state(model, paths):
+    """Says at train time when PEFT export of the trained non-LoRA state will refuse; MLX and merged saves keep it."""
+    from mlx.utils import tree_flatten
+    from .peft_interop import PEFT_EXPORT_VERIFIED_FAMILIES, _names_embedding_or_head
+    from .utils import _config_get, _mlx_load_mapped, _mlx_source_is_converted
     family = _config_get(getattr(model, "config", None), "model_type") or getattr(model, "model_type", None)
+    paths = [p for p in paths if not _names_embedding_or_head(p)]
+    if paths and family not in PEFT_EXPORT_VERIFIED_FAMILIES and _mlx_source_is_converted(model):
+        warnings.warn(
+            f"Unsloth: {', '.join(paths[:3])} train from an MLX-converted {family} checkpoint, whose load-time weight "
+            "rewrites cannot be measured, so PEFT export of them will refuse; the MLX adapter and merged saves keep "
+            "them. Load the Hugging Face checkpoint to export a PEFT adapter.",
+            stacklevel=3,
+        )
+        return
     if family in PEFT_EXPORT_VERIFIED_FAMILIES:
         return
-    # The token embedding and output head exported to PEFT before; keep them as they were.
-    legacy = (describe_output_head(model).module, _resolve_embedding_module(model)[0])
-    modules = dict(model.named_modules())
-    unverified = sorted(p for p in module_paths if not any(modules.get(p) is m for m in legacy))
-    if unverified:
-        raise ValueError(f"Unsloth MLX: {', '.join(unverified[:5])}: {_unverified_family_reason(family)}.")
+    # Small tensors only: training start never copies an embedding; export checks the rest.
+    trained = {
+        k: v for k, v in tree_flatten(model.trainable_parameters())
+        if not re.search(r"\.(lora_[ab]|m)$", k) and v.size <= 1 << 24
+    }
+    try:
+        _mlx_load_mapped(model, trained)
+    except ValueError as exc:
+        warnings.warn(f"{exc} PEFT export of this run will refuse; the MLX adapter and merged saves keep it.", stacklevel=3)
+    except Exception:
+        pass
 
 
 def _mlx_save_lora_adapters(self, path, adapter_config=None, adapter_format="mlx"):
@@ -8433,7 +8450,6 @@ def _mlx_save_lora_adapters(self, path, adapter_config=None, adapter_format="mlx
         if adapter_format == "peft":
             # PEFT stores a fully trained module (embed_tokens, lm_head, any modules_to_save) as modules_to_save.
             _modules = {k.rsplit(".", 1)[0] for k in _full_keys if k.endswith(".weight")}
-            _refuse_unverified_peft_state(self, _modules)
             _stray = sorted(k for k in _full_keys if k.rsplit(".", 1)[0] not in _modules)
             if _stray:
                 raise ValueError(
@@ -12081,6 +12097,7 @@ class FastMLXModel:
             _fix_missing_no_grad(model)
             import mlx.utils
             trained_before = {k for k, _v in mlx.utils.tree_flatten(model.trainable_parameters())}
+            recorded_biases = set(getattr(model, "_unsloth_lora_bias_keys", None) or ())
             model.freeze()
             # Every group flag off trains no adapter, as a fresh text-only call adds none.
             if finetune_language_layers or train_vision or train_projector or _cpt_lm_head_keys:
@@ -12117,7 +12134,8 @@ class FastMLXModel:
                     continue
                 target = module if origin == "modules_to_save" else _full_state_base_module(module)
                 prefix = f"{names.get(id(target), path)}."
-                if origin == "modules_to_save" or any(k.startswith(prefix) for k in trained_before):
+                # A trained bias alone (bias="lora_only"/"all") does not mean its module's weight trained.
+                if origin == "modules_to_save" or any(k.startswith(prefix) for k in trained_before - recorded_biases):
                     # Float32 master with a float16 output, as on reload: Adam's eps is 0 in float16.
                     _restore_float16_full_module(target, path, float16_model, trainable=True)
                     target.unfreeze()
@@ -12309,6 +12327,7 @@ class FastMLXModel:
         )
         # Recorded in the adapter config, so every save and a PEFT export keep the mode and its tensors.
         model._unsloth_lora_bias, model._unsloth_lora_bias_keys = bias, _bias_keys
+        _warn_unexportable_peft_state(model, [p for p, _ in _cpt_full_specs] + sorted(_bias_keys))
         # Adapters are invisible to a cached weight fusion.
         _disable_fused_input_projections(model)
 
