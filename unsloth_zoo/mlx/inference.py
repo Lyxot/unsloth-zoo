@@ -13680,7 +13680,8 @@ def _exact_forwards(model, forwards, modules):
                                             plan.share(shared)
                         owners.append(module)
         # The scopes bound a generation: a prefill that raised before its finish leaves no tap request past them.
-        with layer_tap_requests():
+        # Kept scopes outlive their generations, which inference_scopes bounds instead.
+        with nullcontext() if _KEPT_ENTRY.get() else layer_tap_requests():
             yield model
     finally:
         with _VERIFY_LOCK:
@@ -14732,6 +14733,7 @@ def pin_fast_verify(model, fast_verify = None) -> bool:
         pinned = _fast_verify_decision(model, fast_verify)
         if fast_verify is not None and bool(fast_verify) != pinned:
             raise ValueError(f"an open scope decided fast_verify = {pinned}; build the drafter outside it")
+        invalidate_inference_scopes(model)
         if pinned:
             _hold_fast_verify(model, True)
             try:
@@ -18042,21 +18044,54 @@ def inference_scopes(model, call = None, *, int8_prefill = None, ane_prefill = N
     while it holds them, each refusing the opposite request; an explicit `pin_fast_verify(model, False)` retires the
     `UNSLOTH_MLX_FAST_VERIFY` default for that model.
     `fast_verify_available(model)` says whether it takes effect here.
+
+    A model marked by `serve_inference_only` keeps the scopes entered between calls (see there).
     """
     if call is not None:
         call = frozenset((call,) if isinstance(call, str) else call)
-    modules = tuple(_fusion_modules(model, _modules))
     decided = _fast_verify_decision(model, fast_verify)
-    if fast_verify is not None and not fast_verify and not decided and repack.holds_repacked(model, modules):
+    if fast_verify is not None and not fast_verify and not decided and repack.holds_repacked(model, _modules):
         raise ValueError("this model was packed for fast_verify = True. "
                          "Call pin_fast_verify(model, False) or reload the model to change that")
-    with ExitStack() as stack:
+    resident = getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES)
+    if resident is None:
+        with ExitStack() as stack:
+            _enter_scopes(stack, model, call, int8_prefill, ane_prefill, decided, on_error, _modules)
+            yield model
+        return
+    with resident.lock:
+        if resident.evaluated != resident.version() and not getattr(model, "training", True) and callable(getattr(model, "eval", None)):
+            # Modules installed since an invalidation may be training: evaluated once, as serve_inference_only did.
+            model.eval()
+            resident.evaluated = resident.version()
+    int8_prefill = resident.int8_prefill if int8_prefill is None else int8_prefill
+    ane_prefill = resident.ane_prefill if ane_prefill is None else ane_prefill
+    key = (tuple(_admitted(call, decided)), int8_prefill, ane_prefill, decided, str(mx.default_device()),
+           tuple(sorted(item for item in os.environ.items() if item[0].startswith("UNSLOTH_MLX"))))
+    # Held per generation, not by the kept scopes: between generations the next one decides afresh.
+    _hold_fast_verify(model, decided)
+    try:
+        with layer_tap_requests(), resident.serving(key, functools.partial(
+                _enter_scopes, model = model, call = call, int8_prefill = int8_prefill, ane_prefill = ane_prefill,
+                decided = decided, on_error = on_error, modules = _modules, hold = False)):
+            yield model
+    finally:
+        _release_fast_verify(model)
+
+
+def _admitted(call, decided):
+    return (scope for scope in INFERENCE_SCOPES if scope.admits(call) and not (scope.fast_verify and not decided))
+
+
+def _enter_scopes(stack, model, call, int8_prefill, ane_prefill, decided, on_error, modules, hold = True):
+    modules = tuple(_fusion_modules(model, modules))
+    if hold:
         # Held before any scope enters, so a scope that steps aside for it sees it.
         _hold_fast_verify(model, decided)
         stack.callback(_release_fast_verify, model)
-        for scope in INFERENCE_SCOPES:
-            if not scope.admits(call) or (scope.fast_verify and not decided):
-                continue
+    kept = None if hold else _KEPT_ENTRY.set(True)
+    try:
+        for scope in _admitted(call, decided):
             args = (int8_prefill,) if scope.int8_prefill else (ane_prefill,) if scope.ane_prefill else ()
             try:
                 stack.enter_context(scope.enter(model, *args, _modules = modules))
@@ -18064,7 +18099,154 @@ def inference_scopes(model, call = None, *, int8_prefill = None, ane_prefill = N
                 if on_error is None:
                     raise
                 on_error(scope.name, error)
-        yield model
+    finally:
+        if kept is not None:
+            _KEPT_ENTRY.reset(kept)
+
+
+_RESIDENT_SCOPES = "_unsloth_resident_scopes"
+# Set while kept scopes enter: what they set lasts across generations, and per-generation guards go around each instead.
+_KEPT_ENTRY = contextvars.ContextVar("unsloth_kept_scope_entry", default = False)
+
+
+class _ResidentScopes:
+    def __init__(self, int8_prefill, ane_prefill):
+        self.lock = RLock()
+        self.int8_prefill, self.ane_prefill = int8_prefill, ane_prefill
+        self.stamp, self.depth, self.key, self.stack, self.context, self.held = 0, 0, None, None, None, ()
+        self.model_bytes = None   # (version, bytes) for `_sized_wired_limit`
+        self.evaluated = self.version()   # serve_inference_only puts the model in eval mode first
+
+    def version(self):
+        # Converting, casting or restoring any repacked projection bumps repack's epoch.
+        return self.stamp, repack._live_epoch[0]
+
+    def _leave(self):
+        stack, self.stack, self.key = self.stack, None, None
+        if stack is not None:
+            self.context.run(stack.close)
+
+    def invalidate(self):
+        with self.lock:
+            self.stamp += 1
+            if not self.depth:
+                self._leave()
+
+    @contextmanager
+    def serving(self, key, enter):
+        with self.lock:
+            resident = self.stack is not None and self.key == (key, self.version())
+            if not resident and not self.depth:
+                self._leave()
+                # Entered and left in an empty context of their own, so any thread may leave them and nothing a
+                # caller's scope set is inherited; what the scopes set there, each generation sets in its own context.
+                stack, context = ExitStack(), contextvars.Context()
+                try:
+                    context.run(enter, stack)
+                except BaseException:
+                    context.run(stack.close)
+                    raise
+                self.stack, self.context, self.key, resident = stack, context, (key, self.version()), True
+                self.held = tuple(context.items())
+            self.depth += resident
+            held = self.held if resident else ()
+        tokens = [var.set(value) for var, value in held]
+        if not resident:
+            # Nested in a generation holding other scopes: entered and left as on a model that is not inference-only.
+            with ExitStack() as stack:
+                enter(stack)
+                yield
+            return
+        try:
+            yield
+        except BaseException:
+            with self.lock:
+                self.stamp += 1   # a failed generation leaves its scopes, as one on another model does
+            raise
+        finally:
+            try:
+                for (var, _), token in reversed(tuple(zip(held, tokens))):
+                    var.reset(token)
+            finally:
+                with self.lock:
+                    self.depth -= 1
+                    if not self.depth and self.key is not None and self.key[1] != self.version():
+                        self._leave()
+
+
+_WIRED_LIMIT_BODY = "1ee89cc349d103a9"   # mlx_vlm.generate.common.wired_limit
+
+
+def _sized_wired_limit(wired_limit, model, streams):
+    """mlx-vlm's `wired_limit` sizing an inference-only model once per change, not per call; else None."""
+    resident = getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES)
+    try:
+        if resident is None or _ast_fingerprint(wired_limit.__wrapped__) != _WIRED_LIMIT_BODY:
+            return None
+    except (AttributeError, OSError, TypeError, SyntaxError):
+        return None
+    with resident.lock:
+        if resident.model_bytes is None or resident.model_bytes[0] != resident.version():
+            from mlx.utils import tree_reduce
+
+            resident.model_bytes = (resident.version(), tree_reduce(
+                lambda acc, x: acc + x.nbytes if isinstance(x, mx.array) else acc, model, 0))
+        model_bytes = resident.model_bytes[1]
+    return _wired_limit_of(model_bytes, streams)
+
+
+@contextmanager
+def _wired_limit_of(model_bytes, streams):
+    if not mx.metal.is_available():
+        yield
+        return
+    max_rec_size = mx.device_info()["max_recommended_working_set_size"]
+    if model_bytes > 0.9 * max_rec_size:
+        print(f"[WARNING] Generating with a model that requires {model_bytes // 2**20} MB "
+              f"which is close to the maximum recommended size of {max_rec_size // 2**20} "
+              "MB. This can be slow. See the documentation for possible work-arounds: "
+              "https://github.com/ml-explore/mlx-lm/tree/main#large-models")
+    old_limit = mx.set_wired_limit(max_rec_size)
+    try:
+        yield
+    finally:
+        if streams is not None:
+            for stream in streams:
+                mx.synchronize(stream)
+        else:
+            mx.synchronize()
+        mx.set_wired_limit(old_limit)
+
+
+def serve_inference_only(model, *, int8_prefill = None, ane_prefill = None):
+    """Put `model` in eval mode and mark it as serving generations only, until `release_inference_only(model)`;
+    marking it again replaces the earlier mark. Nothing may change its weights, modules, training mode or routing
+    decisions between generations except after `invalidate_inference_scopes(model)` (zoo's repacking, restores,
+    `pin_fast_verify` and `release_ane_prefill` do so themselves). Generations then keep their scopes entered, and the
+    next one entering the same scopes reuses them; fusions keep their call-time checks. A first generation entered inside
+    a scope held directly on the model (such as `nax_quantized_linear`) keeps that scope's decisions.
+    `int8_prefill` / `ane_prefill` decide Int8 and Neural Engine Prefill for generations that leave them None."""
+    if not hasattr(model, "__dict__"):
+        raise TypeError("serve_inference_only needs a module")
+    release_inference_only(model)
+    model.eval()
+    model.__dict__[_RESIDENT_SCOPES] = _ResidentScopes(int8_prefill, ane_prefill)
+
+
+def invalidate_inference_scopes(model):
+    """Exit the scopes an inference-only model keeps entered (at once, or as the generation holding them ends),
+    so the next generation enters afresh. Call before changing the model outside a generation."""
+    resident = getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES)
+    if resident is not None:
+        resident.invalidate()
+
+
+def release_inference_only(model):
+    """Undo `serve_inference_only`: exit the kept scopes and enter them per generation again."""
+    resident = getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES)
+    if resident is not None:
+        resident.invalidate()
+        model.__dict__.pop(_RESIDENT_SCOPES, None)
 
 
 _WARM_PROMPT = 64  # reaches MoE's sorted route (64 routes) and Int8 Prefill (17 rows)
@@ -18122,6 +18304,20 @@ def warm_inference(model, int8_prefill = None, ane_prefill = None, fast_verify =
                    verify_batch_size = 1, verify_max_width = None):
     """Prepare the target's packed readers and generate two greedy tokens to warm the inference scopes.
     Partial occupancy can still run first-use checks."""
+    # Warmed as a model that is not inference-only, so its checks between generations see the modules' own classes.
+    resident = getattr(model, "__dict__", {}).pop(_RESIDENT_SCOPES, None)
+    if resident is not None:
+        int8_prefill = resident.int8_prefill if int8_prefill is None else int8_prefill
+        ane_prefill = resident.ane_prefill if ane_prefill is None else ane_prefill
+        resident.invalidate()
+    try:
+        _warm_inference(model, int8_prefill, ane_prefill, fast_verify, verify_batch_size, verify_max_width)
+    finally:
+        if resident is not None:
+            model.__dict__[_RESIDENT_SCOPES] = resident
+
+
+def _warm_inference(model, int8_prefill, ane_prefill, fast_verify, verify_batch_size, verify_max_width):
     speculates = getattr(model, "_unsloth_speculates", False)   # set by building a drafter for it
     if _fast_verify_decision(model, fast_verify):
         _hold_fast_verify(model, True)
