@@ -772,6 +772,22 @@ def test_offloaded_rows_are_read_uncached_once_then_from_the_row_cache(tmp_path,
     assert fd not in zoo_offload._UNCACHED
 
 
+def test_prefetched_rows_are_looked_up_from_the_row_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(zoo_offload.sys, "platform", "darwin")
+    name, module = _table("sharded_quantized")
+    model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
+    offload_ple(model, str(tmp_path), 1.0)
+    table, reads, read = _site(model, name), [], zoo_offload.read_ranges
+    monkeypatch.setattr(zoo_offload, "read_ranges", lambda jobs, alongside = (): (reads.append(len(jobs)), read(jobs, alongside)))
+    monkeypatch.setattr(zoo_offload, "_ADVISED_READS", 0)
+    ids = mx.array([[11, 401, 999, 11, 150]])
+    table.prefetch(np.asarray(ids).reshape(-1).tolist() + [-1, 10 ** 9])  # out-of-table ids are skipped
+    assert sum(reads) > 0
+    reads.clear()
+    np.testing.assert_array_equal(_bits(table(ids)), _bits(module(ids)))
+    assert sum(reads) == 0
+
+
 def test_offloaded_rows_are_never_loaded(tmp_path):
     rows, dims = 8192, 2048  # 64 MiB of float32
     model = _lazy_copy(lambda: _holder("embed_tokens_per_layer", nn.Embedding(rows, dims)), str(tmp_path))
