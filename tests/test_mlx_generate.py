@@ -2691,6 +2691,184 @@ def test_inference_scopes_pass_int8_prefill_only_where_registered_and_report_or_
     assert entered == [("first", (None,)), ("exit first", ())]
 
 
+def _inference_only(monkeypatch, entered):
+    from unsloth_zoo.mlx import inference
+
+    compose = _recording_scopes(monkeypatch, entered, ("every", {}), ("drafted", {"serves": frozenset({"speculative"})}),
+                                ("int8", {"int8_prefill": True}))
+    model = types.SimpleNamespace(training = False, eval = lambda: None, named_modules = lambda: [])
+    inference.serve_inference_only(model, int8_prefill = True)
+    with compose(model, ("batch", "speculative")):
+        pass
+    return inference, compose, model
+
+
+def test_an_inference_only_model_keeps_its_scopes_until_a_generation_needs_others(monkeypatch):
+    entered = []
+    inference, compose, model = _inference_only(monkeypatch, entered)
+    with compose(model, ("vision", "speculative")):   # the same scopes serve it
+        with compose(model, "speculative"):
+            pass
+    assert entered == [("every", ()), ("drafted", ()), ("int8", (True,))]
+    with compose(model, "batch"):
+        with compose(model, "speculative"):   # nested under other scopes: entered and left as usual
+            pass
+    names = ["exit int8", "exit drafted", "exit every", "every", "int8",
+             "every", "drafted", "int8", "exit int8", "exit drafted", "exit every"]
+    assert [name for name, _ in entered[3:]] == names
+    inference.serve_inference_only(model, int8_prefill = True)   # marking again exits the scopes the first mark kept
+    assert [name for name, _ in entered[14:]] == ["exit int8", "exit every"]
+    with compose(model, "batch"):
+        pass
+    assert [name for name, _ in entered[16:]] == ["every", "int8"]
+
+
+@pytest.mark.parametrize("change", ["invalidate", "repack_target", "release_ane_prefill", "pin_fast_verify",
+                                    "failed generation", "switch", "repack epoch"])
+def test_an_inference_only_model_enters_afresh_after_each_change(monkeypatch, change):
+    from unsloth_zoo.mlx import repack
+
+    entered = []
+    inference, compose, model = _inference_only(monkeypatch, entered)
+    if change == "invalidate":
+        inference.invalidate_inference_scopes(model)
+    elif change == "release_ane_prefill":
+        from unsloth_zoo.mlx import ane
+
+        ane.release_ane_prefill(model)
+    elif change == "repack epoch":   # bumped by converting, casting or restoring any repacked projection
+        monkeypatch.setattr(repack, "_live_epoch", [repack._live_epoch[0] + 1])
+    elif change == "repack_target":
+        monkeypatch.setattr(repack, "_target_repackable", lambda model: True)
+        monkeypatch.setattr(inference, "_release_kept_moe_plans", lambda model: None)
+        monkeypatch.setattr(inference, "_lane_coverage", lambda model, modules: (None, None, [], []))
+        repack.repack_target(model)
+    elif change == "pin_fast_verify":
+        inference.pin_fast_verify(model, True)   # the kept scopes were entered with it off
+    elif change == "failed generation":
+        with pytest.raises(KeyError), compose(model, "speculative"):
+            raise KeyError
+    else:
+        monkeypatch.setenv("UNSLOTH_MLX_TEST_SCOPE", "1")
+    assert len(entered) == (3 if change in ("switch", "repack epoch") else 6)   # read by the next generation
+    with compose(model, ("batch", "speculative")):
+        pass
+    assert [name for name, _ in entered[3:]] == ["exit int8", "exit drafted", "exit every", "every", "drafted", "int8"]
+
+
+def test_an_inference_only_model_decides_fast_verify_per_generation(monkeypatch):
+    entered = []
+    inference, compose, model = _inference_only(monkeypatch, entered)   # decided off
+    assert inference._FAST_VERIFY_SCOPE not in vars(model)   # the kept scopes do not hold the last decision
+    with compose(model, ("batch", "speculative"), fast_verify = True):
+        assert inference._fast_verify_held(model)
+    assert [name for name, _ in entered[3:]] == ["exit int8", "exit drafted", "exit every", "every", "drafted", "int8"]
+
+
+def test_an_inference_only_model_sets_its_scopes_context_in_each_generation_on_any_thread(monkeypatch):
+    import contextvars
+    import threading
+
+    from unsloth_zoo.mlx import inference
+
+    checks, seen = contextvars.ContextVar("checks", default = None), []
+
+    @contextlib.contextmanager
+    def enter(model, *args, _modules):
+        token = checks.set(True)
+        try:
+            yield model
+        finally:
+            checks.reset(token)   # raises if left from another context
+            seen.append("exit")
+
+    monkeypatch.setattr(inference, "INFERENCE_SCOPES", [inference.InferenceScope(enter)])
+    model = types.SimpleNamespace(training = False, eval = lambda: None, named_modules = lambda: [])
+    inference.serve_inference_only(model)
+
+    def generate():
+        with inference.inference_scopes(model, "batch"):
+            seen.append(checks.get())
+        seen.append(checks.get())
+
+    generate()
+    worker = threading.Thread(target = generate)
+    worker.start()
+    worker.join()
+    worker = threading.Thread(target = inference.release_inference_only, args = (model,))
+    worker.start()
+    worker.join()
+    assert seen == [True, None, True, None, "exit"] and model.__dict__.get(inference._RESIDENT_SCOPES) is None
+    inference.serve_inference_only(model)
+    generation = inference.inference_scopes(model, "batch")
+    contextvars.copy_context().run(generation.__enter__)
+    with pytest.raises(ValueError):   # a generation left from a context it was not entered in
+        contextvars.copy_context().run(generation.__exit__, None, None, None)
+    inference.release_inference_only(model)   # still exits the kept scopes
+    assert seen[-1] == "exit" and len(seen) == 6
+
+
+def test_warm_inference_warms_an_inference_only_model_as_one_that_is_not(monkeypatch):
+    entered = []
+    inference, compose, model = _inference_only(monkeypatch, entered)
+    resident = model.__dict__[inference._RESIDENT_SCOPES]
+
+    def unserved(*args, **kwargs):
+        assert inference._RESIDENT_SCOPES not in model.__dict__
+        with compose(model, "batch"):
+            pass
+
+    monkeypatch.setattr(inference, "_warm_inference", unserved)
+    inference.warm_inference(model)
+    # The kept scopes are left first; the warm-up's own generation enters and leaves its scopes.
+    assert [name for name, _ in entered[3:]] == ["exit int8", "exit drafted", "exit every", "every", "int8",
+                                                 "exit int8", "exit every"]
+    assert model.__dict__[inference._RESIDENT_SCOPES] is resident
+
+
+def test_an_inference_only_model_is_sized_for_the_wired_limit_once_per_change(monkeypatch):
+    from mlx_simulation import mlx_is_simulated
+
+    if mlx_is_simulated():
+        pytest.skip("needs real mlx.nn.Module and mlx-vlm")
+    import mlx.nn as nn
+    import mlx.utils
+
+    common = pytest.importorskip("mlx_vlm.generate.common")
+    from unsloth_zoo.mlx import inference
+
+    model = nn.Linear(4, 4)
+    assert inference._sized_wired_limit(common.wired_limit, model, None) is None   # not inference-only
+    inference.serve_inference_only(model)
+    sized = []
+    monkeypatch.setattr(mlx.utils, "tree_reduce", lambda *args: sized.append(1) or 64)
+    for change in (None, None, inference.invalidate_inference_scopes):
+        if change is not None:
+            change(model)
+        with inference._sized_wired_limit(common.wired_limit, model, None):
+            pass
+    assert len(sized) == 2
+
+
+def test_generation_mode_leaves_an_inference_only_model_in_eval_mode_unwalked(monkeypatch):
+    from unsloth_zoo.mlx import generate as generate_module
+
+    entered = []
+    inference, compose, model = _inference_only(monkeypatch, entered)
+    walks, modes = [], []
+    model.named_modules = lambda: walks.append(1) or [("", model)]
+    model.eval = lambda: modes.append("eval") or setattr(model, "training", False)
+    model.train = lambda mode = True: modes.append(("train", mode)) or setattr(model, "training", mode)
+    model.training = True   # a model taken out of eval mode is switched back and restored, as any model
+    with generate_module.generation_mode(model, call = ("batch", "speculative")):
+        assert model.training is False
+    assert model.training is True
+    model.training = False
+    with generate_module.generation_mode(model, call = ("batch", "speculative")):
+        pass
+    assert len(walks) == 1 and len(entered) == 3 and modes.count("eval") == 1
+
+
 @pytest.mark.parametrize("int8_prefill,ane_prefill", [(None, None), (True, False)])
 def test_warm_inference_generates_greedily_under_the_prefill_decisions(monkeypatch, int8_prefill, ane_prefill):
     import gc
