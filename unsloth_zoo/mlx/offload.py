@@ -332,7 +332,7 @@ def _knob(name, value):
 class _Field:
     """One checkpoint tensor read by its leading index (a table row or an expert), or one tensor per expert for experts the checkpoint stores apart."""
 
-    __slots__ = ("name", "fd", "offset", "row_bytes", "transport", "dtype", "shape", "cast", "map", "file", "apart")
+    __slots__ = ("name", "fd", "offset", "row_bytes", "transport", "dtype", "shape", "cast", "map", "base", "file", "apart")
 
     def __init__(self, store, name, tensor, cast, mapped = False):
         tensors = tensor if isinstance(tensor, list) else [tensor]
@@ -341,11 +341,12 @@ class _Field:
         self.name, self.fd, self.offset, self.cast = name, store.fd(path), offset, cast
         self.shape = tuple(shape[1:]) if tensor is tensors[0] else tuple(shape)
         self.row_bytes = int(np.prod(self.shape)) * np.dtype(self.transport).itemsize
-        self.map = self.file = None
+        self.map = self.base = self.file = None
         if mapped:
             # A plain view of the file's one mapping: np.memmap's subclass hooks make each fancy-indexed gather cost a third more.
             self.file = store.map(path)
             self.map = self.file[offset:offset + shape[0] * self.row_bytes].reshape(shape[0], self.row_bytes)
+            self.base = self.map.ctypes.data  # read per advised row; `ctypes.data` builds an object each time
         self.apart = None
         if tensor is not tensors[0]:
             self.apart = [(store.fd(store.specs[t][0]), store.specs[t][3]) for t in tensors]
@@ -400,8 +401,8 @@ _MAPPED_READS = 128
 _CALIBRATION_ROWS, _CALIBRATION_WARM, _CALIBRATION_REPEATS, _CALIBRATION_GAP, _CALIBRATION_MARGIN = (64, 112), 16, 3, 0.01, 0.85
 
 
-def _advise(mapped, row, row_bytes):
-    """Start the kernel reading ``row`` of ``mapped``; ``False`` without ``madvise`` or when it fails."""
+def _advise(base, row, row_bytes):
+    """Start the kernel reading ``row`` of the mapping at address ``base``; ``False`` without ``madvise`` or when it fails."""
     global _madvise
     if _madvise is None:
         try:
@@ -412,8 +413,8 @@ def _advise(mapped, row, row_bytes):
             _madvise = False
     if not _madvise:
         return False
-    start = mapped.ctypes.data + row * row_bytes
-    first = start // mmap.PAGESIZE * mmap.PAGESIZE
+    start = base + row * row_bytes
+    first = start - start % mmap.PAGESIZE
     return _madvise(first, start + row_bytes - first, mmap.MADV_WILLNEED) == 0
 
 
@@ -443,7 +444,7 @@ def _prefers_advised(tables):
             read_ranges([(field.fd, field.offset + row * field.row_bytes, memoryview(buffer[position]))
                          for position, (field, row) in enumerate(rows)])
             return True
-        if not all(_advise(field.map, row, field.row_bytes) for field, row in rows):
+        if not all(_advise(field.base, row, field.row_bytes) for field, row in rows):
             return False
         for position, (field, row) in enumerate(rows):
             buffer[position] = field.map[row]
@@ -673,7 +674,7 @@ class DiskEmbedding(nn.Module):
                 and _in_core(first[1].map, int(rows[0]), first[1].row_bytes))
         found = list(zip(miss.tolist(), shards.tolist(), rows.tolist()))
         if 0 < len(found) <= (_MAPPED_READS if decode and self._advised_decode else _ADVISED_READS) and all(
-                _advise(field.map, row, field.row_bytes)
+                _advise(field.base, row, field.row_bytes)
                 for _, index, row in found for field in self._tables[index].fields[:1 if here else None]):
             for position, index, row in found:
                 for field, view in zip(self._tables[index].fields, views):
