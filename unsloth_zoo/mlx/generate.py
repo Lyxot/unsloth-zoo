@@ -563,6 +563,12 @@ def vlm_batch_adds_special_tokens(model, processor) -> bool:
     """Whether a batched prompt is tokenized with special tokens; Gemma with a chat template writes
     <bos> itself, so this is False; when True, a caller whose prompt opens with BOS strips it."""
     model_type = getattr(getattr(model, "config", None), "model_type", None)
+    try:   # mlx-vlm's own rule, which its single-prompt generation applies
+        from mlx_vlm.utils import should_add_special_tokens
+    except ImportError:
+        should_add_special_tokens = None
+    if should_add_special_tokens is not None:
+        return should_add_special_tokens(model_type, processor)
     if model_type in ("gemma3", "gemma3n", "gemma4", "gemma4_unified"):
         tokenizer = getattr(processor, "tokenizer", None)
         return (getattr(processor, "chat_template", None) or getattr(tokenizer, "chat_template", None)) is None
