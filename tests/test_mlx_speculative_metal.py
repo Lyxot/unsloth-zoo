@@ -3303,6 +3303,11 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
             patch.setattr(lm, "_unsloth_lane_verify_scopes", 0)
             patch.setattr(inference, "_verify_gdn_tree_kernel", spy)
             assert not inference.tree_verify_matches(engine, 8) and built and not any(built)
+        gathered, original = [], inference._GDNConvWindow.gather
+        def gather(window, order):
+            gathered.append((result := original(window, order), order))
+            return result
+        monkeypatch.setattr(inference._GDNConvWindow, "gather", gather)
         for width, parents in QWEN4_TREES.items():
             assert inference.tree_verify_matches(engine, width), width
             (block, paths), tokens = _tree_block(parents), [*ids[1][:width]]
@@ -3337,6 +3342,7 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
             for path in (kept, kept[:2]):
                 run, chain = _clone(cache), _clone(cache)
                 inference.tree_commit(_qwen4_verified(lm, run, tokens, block)[1], run, path)
+                assert len({id(next(o for x, o in gathered if x is c[0])) for c, layer in zip(run, lm.model.layers) if layer.is_linear}) == 1
                 _qwen4_verified(lm, chain, [tokens[i] for i in path] + ids[0][: width - len(path)], chained)[1].commit([len(path)])
                 assert _qwen4_held_alike(run, chain, 0.02), (width, path)
                 assert all(mx.all(entry.index_position_ids[..., prompt:] == prompt + delta + mx.arange(len(path))).item()
@@ -3346,6 +3352,7 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
             # A one-token commit completing a block: the next tree pools it from the committed keys as a fresh select does.
             run = _clone(cache)
             inference.tree_commit(_qwen4_verified(lm, run, tokens, block)[1], run, [0])
+            assert len({id(next(o for x, o in gathered if x is c[0])) for c, layer in zip(run, lm.model.layers) if layer.is_linear}) == 1
             fresh = _clone(run)
             for entry in fresh:
                 if getattr(entry, "index_block_keys", None) is not None:
@@ -5957,6 +5964,7 @@ def test_deferred_gdn_replay_skips_eager_graph_and_preserves_abort_and_zero_comm
 
 
 def test_fused_gdn_reads_split_windows():
+    from mlx_vlm.models.cache import ArraysCache
     from unsloth_zoo.mlx import inference
 
     rows, taps, heads, dim = 5, 4, 2, 128
@@ -5972,6 +5980,12 @@ def test_fused_gdn_reads_split_windows():
     for inputs in (current, current[:, ::-1]):
         joined = mx.concatenate((prefix, inputs), axis = 1)
         window = inference._GDNConvWindow(prefix, inputs)
+        assert inference._GDNConvWindow(prefix[..., :-1], inputs[..., :-1]).gather(mx.arange(3)) is None
+        for order in ([1, 2, 3], [2, 3, 4], [2, 3, 6], [3, 6, 7]):
+            got = window.gather(rows_kept := mx.array(order, mx.int32))
+            assert got is not None and _bits(got, mx.take(joined, rows_kept, axis = 1))
+            if order[2] == order[0] + 2 and hasattr(ArraysCache, "_select_speculative_window"):
+                assert _bits(ArraysCache._select_speculative_window(("window", window, taps - 1), [order[0]]), got)
         args = (weight, a, b, a_log, dt, z, norm, 1e-6, 1e-6, state, key_heads)
         reference = inference._verify_gdn_block(joined, *args)
         split = inference._verify_gdn_block(window, *args)
