@@ -2026,11 +2026,15 @@ def test_early_index_submit_runs_only_on_non_nax_fast_verify_tree_rounds(monkeyp
         pytest.skip("needs real mlx")
     mx, I = s.mx, importlib.import_module("unsloth_zoo.mlx.inference")
     marker, evals = mx.zeros((1,)), []
+    rank = mx.arange(3)[:2]
+    def predraft(*args):
+        assert any(x is rank for x in evals[-1])
+
     drafter = object.__new__(s.ContextDrafter)
     drafter.__dict__.update(
         tree_budget = None, tree_calibration = None, trained_depth = 7,
-        tree = lambda d, n: SimpleNamespace(tokens = mx.array([5, 6]), rank = mx.array([0, 1]), block = None),
-        predraft = lambda *a: None, prefetch = lambda *a: None,
+        tree = lambda d, n: SimpleNamespace(tokens = mx.array([5, 6]), rank = rank, block = None),
+        predraft = predraft, prefetch = lambda *a: None,
     )
     monkeypatch.setattr(s.ContextDrafter, "push", lambda *a: None)
     monkeypatch.setattr(I, "draft_tree_accept", lambda tr, tgt: (mx.array([0, 1], mx.int32), mx.array([1, 1], mx.int32)))

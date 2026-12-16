@@ -2409,7 +2409,8 @@ class SpeculativeEngine:
                 else:
                     scores = None
                 path, walked = draft_tree_accept(tree, target)
-            mx.async_eval(target, path, walked, *([] if scores is None else [scores]))
+            # A sized tree's rank slice would otherwise queue behind the next draft at readback.
+            mx.async_eval(target, path, walked, tree.rank, *([] if scores is None else [scores]))
             with mx.stream(self._stream):
                 tree_hidden = hidden.squeeze(0)
                 self.drafter.predraft(draft, mx.take(tree_hidden, path, axis = 0), walked[0], target[walked[1]])
@@ -2471,8 +2472,11 @@ class SpeculativeEngine:
         return [taken]
 
     def _round(self, plan: RoundPlan, states: list[RowState]) -> list[list[int]] | None:
-        from .inference import _checked_draft_chain_accept, _defer_gdn_replay, first_use_work
+        from .inference import _checked_draft_chain_accept, _defer_gdn_replay, _fast_verify_held, _verify_nax_gpu, first_use_work
 
+        if (self._round_budget is not None and self._invariant and len(self._rows) == 1
+                and _fast_verify_held(self.lm) and _verify_nax_gpu()):
+            self._round_budget.enter_context(_buffer_budget(MLX_MAX_OPS_PER_BUFFER = 512, MLX_MAX_MB_PER_BUFFER = 4096))
         if plan.tree:
             return self._tree_round(plan, states)
         deferred = self.__dict__.get("_deferred")
