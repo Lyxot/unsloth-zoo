@@ -2410,11 +2410,13 @@ class SpeculativeEngine:
                     scores = None
                 path, walked = draft_tree_accept(tree, target)
             # A sized tree's rank slice would otherwise queue behind the next draft at readback.
-            mx.async_eval(target, path, walked, tree.rank, *([] if scores is None else [scores]))
+            nax_gpu = not self._exact and _verify_nax_gpu()
+            early_rank = [tree.rank] if self._invariant and nax_gpu else []
+            mx.async_eval(target, path, walked, *early_rank, *([] if scores is None else [scores]))
             with mx.stream(self._stream):
                 tree_hidden = hidden.squeeze(0)
                 self.drafter.predraft(draft, mx.take(tree_hidden, path, axis = 0), walked[0], target[walked[1]])
-            if not (self._exact or _verify_nax_gpu()):
+            if not (self._exact or nax_gpu):
                 mx.async_eval(tree_index_rows(self._cache))
             mx.eval(target, path, walked, tree.rank, tree.tokens, *([] if scores is None else [scores]))
             # Read off the evaluated arrays: indexing one first would be a new op the host then waits on the GPU for.

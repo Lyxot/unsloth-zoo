@@ -2027,9 +2027,21 @@ def test_early_index_submit_runs_only_on_non_nax_fast_verify_tree_rounds(monkeyp
     mx, I = s.mx, importlib.import_module("unsloth_zoo.mlx.inference")
     marker, evals = mx.zeros((1,)), []
     rank = mx.arange(3)[:2]
-    def predraft(*args):
-        assert any(x is rank for x in evals[-1])
+    wait = mx.eval
 
+    def index_submitted():
+        return any(isinstance(a[0], list) and any(x is marker for x in a[0]) for a in evals)
+
+    def predraft(*args):
+        assert not index_submitted()
+        assert any(x is rank for x in evals[-1]) == (invariant and nax_gpu)
+
+    def evaluate(*args):
+        if any(x is rank for x in args):
+            assert index_submitted() == (not exact and not nax_gpu)
+        return wait(*args)
+
+    monkeypatch.setattr(mx, "eval", evaluate)
     drafter = object.__new__(s.ContextDrafter)
     drafter.__dict__.update(
         tree_budget = None, tree_calibration = None, trained_depth = 7,
@@ -2041,7 +2053,7 @@ def test_early_index_submit_runs_only_on_non_nax_fast_verify_tree_rounds(monkeyp
     monkeypatch.setattr(I, "tree_commit", lambda tx, c, r: None)
     monkeypatch.setattr(mx, "async_eval", lambda *a: evals.append(a))
     results = []
-    for exact, nax_gpu in ((False, False), (False, True), (True, False)):
+    for exact, nax_gpu, invariant in ((False, False, True), (False, True, True), (True, False, False), (False, True, False)):
         evals.clear()
         monkeypatch.setattr(I, "_verify_nax_gpu", lambda v = nax_gpu: v)
         ctrl = DraftController(max_depth = 7)
@@ -2050,14 +2062,14 @@ def test_early_index_submit_runs_only_on_non_nax_fast_verify_tree_rounds(monkeyp
                               logprobs = lambda l: l, draw = lambda l, e: (mx.array([6, 7], mx.int32), None),
                               take = lambda t, sc: t)
         eng = _bare_engine(SpeculativeEngine, _rows = [row], controller = ctrl, drafter = drafter,
-                           _stream = mx.default_stream(mx.default_device()), _exact = exact, _invariant = True,
+                           _stream = mx.default_stream(mx.default_device()), _exact = exact, _invariant = invariant,
                            _cache = [SimpleNamespace(state = [], _unsloth_tree_index = (marker,))],
                            draft_cache = None, _verify = lambda x: (mx.zeros((1, 2, 8)), mx.ones((1, 2, 4)), SimpleNamespace(abort = lambda: None)))
         if nax_gpu: monkeypatch.setattr(eng, "_greedy_tree_target", lambda *_: mx.array([6, 9], mx.uint32))
         taken = eng._tree_round(RoundPlan("round", rows = (RowPlan("draft", 7),), tree = 2), [RowState(ctrl._reply_stats())])
         assert taken == [[6, 9 if nax_gpu else 7]]
-        results.append(any(isinstance(a[0], list) and any(x is marker for x in a[0]) for a in evals))
-    assert results == [True, False, False]
+        results.append(index_submitted())
+    assert results == [True, False, False, False]
 
 
 def test_one_row_steps_position_as_mlx_vlms_decode_step():
