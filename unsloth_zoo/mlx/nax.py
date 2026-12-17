@@ -81,9 +81,9 @@ _MIN_MACOS = (26, 2)
 _GPU_ARCHITECTURE_PATTERN = re.compile(r"applegpu_g(\d+)([a-z])")
 
 
-def _gpu_architecture():
+def _gpu_architecture(device = None):
     try:
-        info = mx.device_info()
+        info = mx.device_info() if device is None else mx.device_info(device)
     except RuntimeError:
         return ""
     return str(info.get("architecture", ""))
