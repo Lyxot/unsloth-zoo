@@ -3330,16 +3330,35 @@ def _stream_merge_source(model, table_keys = None, token_tables = None):
             table = module.modules_to_save[active[0]]
             # PEFT's SEQ_CLS adapter also saves the trained reward head under its active adapter.
             score_head = _is_sequence_classifier(hf) and path in ("score", "classifier")
-            if not ((module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)
-                    or ((score_head or module is hf.get_output_embeddings())
-                        and type(table) is torch.nn.Linear and table.bias is None)):
+            norm = (type(table) is type(module.original_module)
+                    and type(table).__module__.startswith("transformers.models.")
+                    and type(table).__name__.endswith("RMSNorm") and not table._modules
+                    and isinstance(getattr(table, "weight", None), torch.nn.Parameter)
+                    and table.weight.ndim == 1 and table.weight.shape == module.original_module.weight.shape)
+            head = (score_head or module is hf.get_output_embeddings()) and type(table) is torch.nn.Linear
+            layer_norm = (type(table) is torch.nn.LayerNorm and type(module.original_module) is torch.nn.LayerNorm
+                          and table.elementwise_affine and not table._modules
+                          and len(table.normalized_shape) == 1
+                          and table.normalized_shape == module.original_module.normalized_shape
+                          and isinstance(table.weight, torch.nn.Parameter) and table.weight.shape == table.normalized_shape
+                          and (table.bias is None) == (module.original_module.bias is None))
+            if not (norm or layer_norm or head
+                    or (module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)):
                 return None
-            if type(table.weight) is not torch.nn.Parameter or table.weight.device.type != "cpu" \
-                    or not table.weight.is_floating_point() or set(table.state_dict()) != {"weight"}:
+            has_bias = (head or layer_norm) and table.bias is not None
+            fields = ("weight", "bias") if has_bias else ("weight",)
+            if set(table.state_dict()) != set(fields):
+                return None
+            for field in fields:
+                tensor = getattr(table, field)
+                if type(tensor) is not torch.nn.Parameter or tensor.device.type != "cpu" or not tensor.is_floating_point():
+                    return None
+            if has_bias and table.bias.shape != (table.weight.shape[0],):
                 return None
             for key in module.state_dict():
                 table_keys[f"{path}.{key}"] = None
-            table_keys[f"{path}.modules_to_save.{active[0]}.weight"] = f"{path}.weight"
+            for field in fields:
+                table_keys[f"{path}.modules_to_save.{active[0]}.{field}"] = f"{path}.{field}"
             continue
         if name == "Linear4bit" and (not packed or type(module) not in (Linear4bit, Lora4bit)):
             return None
@@ -3358,9 +3377,17 @@ def _stream_merge_source(model, table_keys = None, token_tables = None):
                 return None
             if getattr(module, "merged_adapters", None):
                 return None
-            if any(getattr(module, "lora_bias", {}).get(name, False) for name in module.active_adapters):
-                return None
             active = module.active_adapters
+            if any(getattr(module, "lora_bias", {}).get(name, False) for name in active):
+                if not (packed and len(active) == 1 and type(module) is Lora4bit
+                        and type(module.get_base_layer()) is Linear4bit and not getattr(module, "lora_variant", None)
+                        and not module.use_dora.get(active[0], False) and active[0] in module.lora_A
+                        and active[0] in module.lora_B and type(module.lora_B[active[0]]) is torch.nn.Linear):
+                    return None
+                bias, delta = module.get_base_layer().bias, module.lora_B[active[0]].bias
+                if (bias is None or delta is None or bias.ndim != 1 or bias.shape != delta.shape
+                        or any(p.device.type != "cpu" or not p.is_floating_point() for p in (bias, delta))):
+                    return None
             dora = any(getattr(module, "use_dora", {}).get(name, False) for name in active)
             if dora or (packed and getattr(module, "lora_variant", None)):
                 # Adapter sums cannot be normalized one adapter at a time; other variants change the forward pass.
@@ -3389,10 +3416,8 @@ def _stream_merge_source(model, table_keys = None, token_tables = None):
     return hf
 
 
-def _save_keeps_live_layout(hf, entries):
-    """True when save_pretrained would write the live names / shapes. transformers 5 reverts its checkpoint conversions
-    on save (e.g. Qwen3MoE fused experts back to per-expert weights): dry-run that revert on meta tensors and stream
-    only when it changes nothing."""
+def _prepare_stream_save_layout(hf, entries, allow_rename):
+    """Dry-run the checkpoint conversion; allow_rename admits one-to-one renames (GPT-NeoX lm_head -> embed_out)."""
     try:
         from transformers.core_model_loading import revert_weight_conversion
     except Exception:
@@ -3402,7 +3427,18 @@ def _save_keeps_live_layout(hf, entries):
         reverted = revert_weight_conversion(hf, dict(meta))
     except Exception:
         return False
-    return set(reverted) == set(meta) and all(tuple(reverted[k].shape) == tuple(meta[k].shape) for k in meta)
+    if set(reverted) == set(meta):
+        return all(tuple(reverted[k].shape) == tuple(meta[k].shape) for k in meta)
+    if not allow_rename or len(reverted) != len(entries) or len(meta) != len(entries):
+        return False
+    # Match by object identity, not shape: a same-shaped view such as .T is a conversion, not a rename.
+    names = {id(tensor): key for key, tensor in reverted.items()}
+    if any(id(meta[key]) not in names or meta[key].shape != shape or meta[key].dtype != dtype
+           for key, _, dtype, _, shape in entries):
+        return False
+    entries[:] = [(names[id(meta[key])], make, dtype, size, shape)
+                  for key, make, dtype, size, shape in entries]
+    return True
 
 
 def _merged_bnb_weight(weight, adapter):
@@ -3661,8 +3697,15 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     shared = {}
     for name, module in hf.named_parameters(remove_duplicate = False):
         shared.setdefault(module.untyped_storage().data_ptr(), []).append(name)
+    bias_updates = {}
     for name, module in lora.items():
         weight = module.get_base_layer().weight
+        for adapter in module.active_adapters:
+            if getattr(module, "lora_bias", {}).get(adapter, False):
+                bias = module.get_base_layer().bias
+                if len(shared[bias.untyped_storage().data_ptr()]) > 1:
+                    return False
+                bias_updates[name + ".bias"] = (module.lora_B[adapter].bias, module.scaling[adapter])
         if len(shared.get(weight.untyped_storage().data_ptr(), ())) > 1:
             return False  # a LoRA on a tied weight: merge_and_unload edits the shared tensor, keep its semantics
 
@@ -3705,7 +3748,12 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         seen.add(storage)
         owner = out.rsplit(".", 1)[0]
         stored = owner in bf16_stored and out.endswith(".weight") and tensor.dtype == torch.bfloat16
-        if out in token_tables:
+        if out in bias_updates:
+            # PEFT scales the whole B(A(x)) output, bias included.
+            delta, scale = bias_updates[out]
+            make = lambda b = tensor, d = delta, s = scale: b.detach().float() + d.detach().float() * s
+            dtype = tensor.dtype
+        elif out in token_tables:
             make, dtype = token_tables[out], tensor.dtype
         elif owner in lora and key.endswith(".base_layer.weight"):
             to_float = stored or (target == torch.float32 and tensor.dtype in (torch.bfloat16, torch.float16))
@@ -3718,7 +3766,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         if target is not None and dtype.is_floating_point:
             dtype = target
         entries.append((out, make, dtype, tensor.numel(), tuple(tensor.shape)))
-    if not _save_keeps_live_layout(hf, entries):
+    if not _prepare_stream_save_layout(hf, entries, allow_rename = bool(packed)):
         return False
 
     limit = _shard_bytes(max_shard_size or _default_shard_size(hf))
