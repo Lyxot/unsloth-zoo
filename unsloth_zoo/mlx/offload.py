@@ -573,6 +573,7 @@ class DiskEmbedding(nn.Module):
                     table.fields[0].fd = fd
         object.__setattr__(self, "_cache", cache)
         object.__setattr__(self, "_advised_decode", False)
+        object.__setattr__(self, "_tree_reader", None)
         object.__setattr__(self, "_planes", None)
         object.__setattr__(self, "_plane_files", None if cache is None else _plane_files(tables))
         self.dims = dims
@@ -634,16 +635,38 @@ class DiskEmbedding(nn.Module):
             slot[3] = False
             raise
 
-        def fill():
+        def read(reader = None):
             ids = np.asarray(staged_ids)
             if ids.size and (ids.min() < 0 or ids.max() >= offsets[-1]):
                 raise IndexError("embedding index is outside the table")
             shard = np.searchsorted(offsets, ids, side = "right") - 1
+            if reader is not None:
+                return self._read_uncached(shard, ids - offsets[shard], slot[1], decode, reader)
             self._read(shard, ids - offsets[shard], slot[1], decode)
-            slot[3] = False
 
-        fill.abandon = lambda: slot.__setitem__(3, False)
-        lookup = self._shaped(values, x)
+        reader = self._tree_reader if decode and submitted is not None and _SERIAL_READS < x.size <= _MAPPED_READS else None
+        try:
+            lookup = self._shaped(values, x)
+            pending = read(reader) if reader is not None and not reader.disabled else None
+        except BaseException:
+            slot[3] = False
+            raise
+
+        def release(abandon):
+            nonlocal pending
+            try:
+                if pending is not None:
+                    collect, pending = pending, None
+                    collect(abandon)
+                elif not abandon:
+                    read()
+            finally:
+                slot[3] = False
+
+        def fill():
+            release(False)
+
+        fill.abandon = lambda: release(True)
         if self.quantization is not None:
             fill.lookup = lookup
         return lookup, fill
@@ -668,7 +691,7 @@ class DiskEmbedding(nn.Module):
         for table, row in fresh:
             table.seen[row >> 3] |= 1 << (row & 7)
 
-    def _read_uncached(self, shard, local, views, decode = False):
+    def _read_uncached(self, shard, local, views, decode = False, reader = None):
         cache, ids = self._cache, self._offsets[shard] + local
         slots = ((ids.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)) >> np.uint64(64 - cache.bits)).astype(np.int64)
         ends = np.cumsum([field.row_bytes for field in self._tables[0].fields]).tolist()
@@ -680,6 +703,25 @@ class DiskEmbedding(nn.Module):
                     view[at] = rows[:, start:end]
         miss = np.flatnonzero(~hit)
         shards, rows = shard[miss], local[miss]
+        if reader is not None:
+            if miss.size <= _SERIAL_READS or not reader.submit(
+                self._tables, np.column_stack((shards, rows)).astype(np.int64, copy = False)
+            ):
+                return None  # leave ordinary reads for the fill
+
+            def collect(abandon):
+                data = reader.receive(len(miss) * ends[-1])
+                if abandon:
+                    return
+                if data is None:
+                    return self._read_uncached(shard, local, views, decode)
+                batch = np.frombuffer(data, np.uint8).reshape(len(miss), ends[-1])
+                for view, start, end in zip(views, [0] + ends, ends):
+                    view[miss] = batch[:, start:end]
+                with cache.lock:
+                    cache.rows[slots[miss]] = batch
+                    cache.ids[slots[miss]] = ids[miss]
+            return collect
         with cache.lock:
             warming = self._planes
             if miss.size and warming is None:
@@ -954,6 +996,9 @@ def offload_ple(model, model_dir, fraction, *, cast_dtype = None):
             object.__setattr__(replacement, "_planes", _warm_planes(tables))
         elif _stages_lookups(module) and not any(table.resident for table in tables):
             object.__setattr__(replacement, "_advised_decode", _prefers_advised(tables))
+            if replacement._advised_decode and quantization is not None:
+                from ._ple_reader import RowReader
+                object.__setattr__(replacement, "_tree_reader", RowReader())
         _replace_module(model, path, replacement)
         on_disk, resident = replacement.offload_bytes()
         report["tables"] += 1
