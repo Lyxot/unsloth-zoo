@@ -710,3 +710,72 @@ def test_qat_distill_config_and_teacher(monkeypatch, tmp_path):
     for given, scheme, match in ((True, "int4", "16-bit weights"), (True, None, "pass qat_scheme too")):
         with pytest.raises(ValueError, match=match):
             resolve_qat_distill(model, given, scheme)
+
+
+def _tool_loop(monkeypatch, tools, closes=True, **options):
+    import sys
+
+    from unsloth_zoo.mlx.tool_loop import ToolLoop
+
+    def parse(_tokenizer, ids, prefix, tools):
+        text = "".join(map(chr, ids))
+        call = {"type": "function", "function": {"name": text[1:-1], "arguments": {}}}
+        return {"tool_calls": [call]} if text[0] == "!" else {}
+
+    monkeypatch.setitem(sys.modules, "trl.chat_template_utils", SimpleNamespace(
+        add_response_schema=lambda t: t, get_training_chat_template=None, parse_response=parse,
+        is_chat_template_prefix_preserving=lambda t: True, supports_tool_calling=lambda t: True))
+
+    def render(messages, add_generation_prompt, tokenize, **_):
+        text = "".join(f"{m['role'][0]}{m['content']}" + "$\n" * (closes or "tool_calls" not in m) for m in messages)
+        text += "a" * add_generation_prompt
+        return [ord(c) for c in text] if tokenize else text
+
+    tokenizer = SimpleNamespace(eos_token_id=ord("$"), response_template="", apply_chat_template=render,
+                                encode=lambda text, **_: [ord(c) for c in text],
+                                decode=lambda ids: "".join(map(chr, ids)))
+    return ToolLoop(tokenizer, tools, **{"max_completion_length": 40, **options})
+
+
+def test_tool_results_extend_a_completion_and_are_not_trained_on(monkeypatch):
+    def add():
+        return 3
+
+    loop, asked = _tool_loop(monkeypatch, [add]), []
+    answers = iter(["!gone$", "yes$"])
+
+    def generate(rows, budgets, turn):
+        asked.append((dict(budgets), turn))
+        return {row: [ord(c) for c in next(answers)] for row in rows}
+
+    text = lambda s: [ord(c) for c in s]  # noqa: E731
+    completions, masks = loop.run({0: text("P"), 1: text("Q")}, {0: text("!add$"), 1: text("ok$")}, generate, 99)
+    result, missing = "\nt3$\na", "\nt{'error': 'Tool gone not found.'}$\na"
+    room = 40 - len("!add$" + result)
+    assert "".join(map(chr, completions[1])) == "ok$" and masks[1] == [1] * 3
+    assert "".join(map(chr, completions[0])) == "!add$" + result + "!gone$"  # the second result does not fit
+    assert masks[0] == [1] * 5 + [0] * len(result) + [1] * 6 and asked == [({0: room}, 1)]
+    assert (loop.calls, loop.failures) == (2, 1)
+    loop, answers = _tool_loop(monkeypatch, [add], max_completion_length=99), iter(["!gone$", "yes$"])
+    completions, _ = loop.run({0: text("P")}, {0: text("!add$")}, generate, 99)
+    assert "".join(map(chr, completions[0])) == "!add$" + result + "!gone$" + missing + "yes$"
+    capped = _tool_loop(monkeypatch, [add], max_iterations=0).run({0: text("P")}, {0: text("!add$")}, None, 99)
+    assert capped[0] == {0: text("!add$")}
+
+
+@pytest.mark.parametrize("closes, suffix", [(True, "\nt3$\na"), (False, "t3$\na")])
+def test_a_tool_result_follows_the_call_itself(monkeypatch, closes, suffix):
+    def add():
+        return 3
+
+    loop = _tool_loop(monkeypatch, [add], closes=closes)  # Gemma 4 writes no EOS after a call
+    ids = loop._suffix([{"role": "tool", "name": "add", "content": "3"}])
+    assert "".join(map(chr, ids)) == suffix
+
+
+def test_async_tools_are_refused(monkeypatch):
+    async def look():
+        pass
+
+    with pytest.raises(ValueError, match="Async tools"):
+        _tool_loop(monkeypatch, [look])
