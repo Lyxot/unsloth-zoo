@@ -21,6 +21,7 @@ student's own completions, and the student trains on TRL's generalized JSD."""
 import functools
 import os
 import re
+from collections.abc import Mapping
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
@@ -237,10 +238,30 @@ def _gkd_head_spec(model):
         return None
 
 
+def _full_width(values, inputs):
+    if values.shape[1] != inputs["input_ids"].shape[1]:
+        raise NotImplementedError("Unsloth: this vision model expands its image tokens inside its forward, which moves the "
+                                  "completion. It is not supported for distillation on image prompts.")
+    return values
+
+
+def forward_logits(model, inputs):
+    from . import utils
+
+    if isinstance(inputs, Mapping):
+        return _full_width(utils._vlm_forward_logits(model, inputs), inputs)
+    if utils._is_vlm_model(model):
+        return utils._vlm_forward_logits(model, {"input_ids": inputs})
+    return _model_logits(model(inputs))
+
+
 def _head_inputs(model, spec, inputs):
     from . import utils
 
-    hidden = utils._forward_text_hidden_states(model, inputs)
+    if isinstance(inputs, Mapping):
+        hidden = _full_width(utils._vlm_hidden_states(model, inputs), inputs)
+    else:
+        hidden = utils._forward_text_hidden_states(model, inputs)
     head = utils._resolve_module_path(model, spec.path)
     shape = hidden.shape
     hidden = utils._rotate_head_input(head, hidden.reshape((-1, shape[-1]))).reshape(shape)
@@ -325,7 +346,7 @@ def _hidden_chunked_jsd_sum(beta, temperature, chunk_size, student, teacher, can
 
 def score_rows(model, spec, inputs):
     """(flattened rows, head arrays) ``row_scores`` turns into logits: head inputs, or the logits when spec is None."""
-    rows, head = (_model_logits(model(inputs)), ()) if spec is None else _head_inputs(model, spec, inputs)
+    rows, head = (forward_logits(model, inputs), ()) if spec is None else _head_inputs(model, spec, inputs)
     return rows.reshape(-1, rows.shape[-1]), head
 
 
@@ -774,26 +795,30 @@ class RowNotes:
     def __init__(self):
         self._notes, self._next = {}, 0
 
-    def put(self, note, once = False):
+    def put(self, note, once = False, unanswered = False):
         self._next += 1
-        self._notes[self._next] = (note, once)
+        self._notes[self._next] = (note, once, unanswered)
         return self._next
 
     def drop(self, labels):
         """The note of each row, given its labels; a stream's is forgotten."""
+        return [note for note, _ in self._pop(labels)]
+
+    def _pop(self, labels):
         keys = [int(row[(row != -100).argmax()]) for row in map(np.asarray, labels)]
-        notes = [self._notes.get(key, (None, False)) for key in keys]
-        for key, (_, once) in zip(keys, notes):
+        held = [self._notes.get(key, (None, False, False)) for key in keys]
+        for key, (_, once, _) in zip(keys, held):
             if once:
                 self._notes.pop(key, None)
-        return [note for note, _ in notes]
+        return [(note, unanswered) for note, _, unanswered in held]
 
-    def take(self, batch):
-        """(each row's note, the batch with its keys replaced by the tokens they stand on)."""
+    def take(self, batch, marker = -100):
+        """(each row's note, the batch with its keys replaced by the tokens they stand on, an unanswered row's by
+        ``marker``)."""
         ids, _, labels = (np.array(a) for a in batch[:3])
-        notes = self.drop(labels)
-        labels = mx.array(np.where(labels == -100, -100, ids).astype(np.int32))
-        return notes, (*batch[:2], labels)
+        notes, unanswered = zip(*self._pop(labels))
+        tokens = np.where(np.array(unanswered)[:, None], marker, ids)
+        return list(notes), (*batch[:2], mx.array(np.where(labels == -100, -100, tokens).astype(np.int32)))
 
 
 def teacher_context(teacher_model, teacher_policy):
@@ -803,13 +828,19 @@ def teacher_context(teacher_model, teacher_policy):
     return lambda model: nullcontext(teacher_model)
 
 
+def samples_at(lmbda, seed, visit):
+    """Whether a micro-batch draws the student's own completions."""
+    return np.random.default_rng([seed, int(visit), 0x6B6B64]).random() < lmbda
+
+
 def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcontext, teacher_of = None,
-                               vllm_params = None, tools = None):
+                               vllm_params = None, tools = None, vision = None):
     """TRL GKDTrainer's on-policy branch: with probability lmbda, a micro-batch's completions are replaced by the
     student's own (else, with seq_kd, by the teacher's), sampled from each row's prompt (the tokens before its last
     supervised span) as the spec says, through the first of the tokenizer's EOS ids; the draw is seeded per
     micro-step. ``vllm_params`` samples the student's through its vLLM engine; ``tools`` (a ToolLoop) runs the calls it
-    makes. Returns (batch, sampled)."""
+    makes. ``sample(batch, visit, images)`` returns (batch, sampled); for a ``vision`` student (its ImagePrompts), images
+    are each row's ImagePrompt, updated with those its tools return."""
     from . import generate as generate_module
     from .generate import GenerationDefaults, GenerationRequest, SamplingParams
     from .grpo import _derived_seed, _rollout_sampling
@@ -821,8 +852,20 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
     stop_ids = gkd_stop_ids(tokenizer, model)
     pad_id = getattr(tokenizer, "pad_token_id", None)
     fill_id = eos_id if pad_id is None else int(pad_id)
+    unsampled = vision.unsampled() if vision is not None else ()
 
-    def complete(prompts, visit, writer, budgets = None, turn = 0):
+    def withheld(logits):
+        return logits.at[..., mx.array(unsampled)].add(-mx.inf)
+
+    def shaping(prompt):  # a row's own processors, or one warp for every row: never both
+        processors, warp = _rollout_sampling(sampling, prompt)
+        if not unsampled:
+            return processors, warp
+        if processors:
+            return (lambda _, logits: withheld(logits), *processors), None
+        return None, lambda logits: warp(withheld(logits)) if warp else withheld(logits)
+
+    def complete(prompts, visit, writer, images = None, budgets = None, turn = 0):
         if not prompts:
             return {}
         requests = [
@@ -830,7 +873,8 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
                 prompt_token_ids = prompt, max_tokens = min(
                     max_new_tokens, max_seq_length - len(prompt), max_new_tokens if budgets is None else budgets[row]),
                 sampling = SamplingParams(temperature = 1.0, seed = _derived_seed(seed, visit, row, *([turn] if turn else []))),
-                logits_processors = _rollout_sampling(sampling, prompt)[0],
+                logits_processors = shaping(prompt)[0],
+                vision_inputs = images[row].inputs if images else None,
             )
             for row, prompt in prompts.items()
         ]
@@ -849,16 +893,19 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
             with rollout_context():  # an in-process engine runs its MLX layers on this thread
                 return dict(zip(prompts, generate_with_live_adapter(model, [r.prompt_token_ids for r in requests], params)))
         with rollout_context(), writer() as writing_model:
-            results = generate_module.generate_batch(writing_model, tokenizer, requests, defaults=GenerationDefaults(
+            from .utils import _is_vlm_model
+
+            reader = vision.processor if vision is not None and _is_vlm_model(writing_model) else tokenizer
+            results = generate_module.generate_batch(writing_model, reader, requests, defaults=GenerationDefaults(
                 stop_token_ids=stop_ids, token_ids_only=True, completion_batch_size=len(requests),
-                logits_warp=_rollout_sampling(sampling, ())[1],
+                logits_warp=shaping(())[1],
                 prefill_batch_size=min(len(requests), GenerationDefaults.prefill_batch_size),  # mlx-vlm needs <=
             ))
         return {row: list(result.token_ids) + ([] if result.finish_reason != "stop" else [
             eos_id if result.stop_token_id is None else result.stop_token_id]) for row, result in zip(prompts, results)}
 
-    def sample(batch, visit):
-        student = np.random.default_rng([seed, int(visit), 0x6B6B64]).random() < lmbda
+    def sample(batch, visit, images = None):
+        student = samples_at(lmbda, seed, visit)
         if student:
             writer = (lambda: nullcontext(model)) if vllm_params is None else None
         elif spec.seq_kd and teacher_of is not None:
@@ -886,12 +933,13 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
                     "row has no prompt before its supervised tokens. Use a prompt/completion or conversational "
                     "dataset trained on completions only."
                 )
-            prompts.append(ids[row, max(0, boundary - budget) if budget else 0:boundary].tolist())
+            prompts.append(ids[row, max(0, boundary - budget) if budget and not images else 0:boundary].tolist())
         live = {row: prompt for row, prompt in enumerate(prompts) if prompt is not None and len(prompt) < max_seq_length}
-        completions, trained = complete(live, visit, writer), {}
+        completions, trained = complete(live, visit, writer, images), {}
         if tools is not None:
             completions, trained = tools.run(
-                live, completions, lambda asked, budgets, turn: complete(asked, visit, writer, budgets, turn), max_seq_length)
+                live, completions, lambda asked, budgets, turn: complete(asked, visit, writer, images, budgets, turn),
+                max_seq_length, images)
         rows = [
             [] if prompt is None else prompt + completions.get(row, [])
             for row, prompt in enumerate(prompts)
@@ -1451,8 +1499,9 @@ def teacher_load_kwargs(init_kwargs = None, revision = None):
     return {"revision": revision, "dtype": None if dtype in (None, "auto") else dtype}
 
 
-def load_teacher(model_name_or_path, revision = None, dtype = None):
-    """Load a teacher in eval mode (mlx_lm.load already sets it; explicit so dropout-bearing teachers stay deterministic) and freeze it."""
+def load_teacher(model_name_or_path, revision = None, dtype = None, vision = False):
+    """Load a teacher in eval mode (mlx_lm.load already sets it; explicit so dropout-bearing teachers stay deterministic) and freeze it;
+    ``vision`` keeps a vision model's tower and returns its processor."""
     from mlx.utils import tree_flatten
     from mlx_lm import load
 
@@ -1467,10 +1516,16 @@ def load_teacher(model_name_or_path, revision = None, dtype = None):
     _ensure_qwen3_5_mtp_norm_sanitize()
     token = _MLX_MODEL_FILE_TRUST.set(False)
     try:
-        teacher, teacher_tokenizer = load(model_name_or_path, revision = revision)
+        if vision:
+            from .loader import FastMLXModel
+
+            teacher, teacher_tokenizer = FastMLXModel.from_pretrained(
+                model_name_or_path, revision = revision, dtype = dtype, load_in_4bit = False)
+        else:
+            teacher, teacher_tokenizer = load(model_name_or_path, revision = revision)
     finally:
         _MLX_MODEL_FILE_TRUST.reset(token)
-    if dtype is not None:
+    if dtype is not None and not vision:
         teacher.set_dtype(getattr(mx, dtype))
     teacher.eval()
     teacher.freeze()
@@ -1536,11 +1591,11 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
         losses = scored_in_chunks(score_rows(model, student, inputs), student, chunks, score)
         return (losses * mask).sum() / mx.maximum(mask.sum(), 1), mask.sum()
 
-    def loss_fn(model, batch, lengths, labels=None, teacher_view=None):
+    def loss_fn(model, batch, lengths, labels=None, teacher_view=None, vision=None):
         # Same positions as make_baseline_loss_fn: lengths window AND labels != -100.
-        inputs = batch[:, :-1]
+        inputs = batch[:, :-1] if vision is None else vision  # a vision batch runs whole: its last position is dropped
         teacher_inputs = inputs if teacher_view is None else teacher_view.inputs
-        steps = mx.arange(1, inputs.shape[1] + 1)
+        steps = mx.arange(1, batch.shape[1])
         mask = mx.logical_and(steps >= lengths[:, 0:1], steps < lengths[:, 1:])
         if labels is not None:
             mask = mx.logical_and(mask, _normalize_cce_label_dtype(labels[:, 1:]) != -100)
@@ -1551,21 +1606,22 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
             with teacher_of(model) as teacher:
                 teacher_hidden, teacher_head = _head_inputs(teacher, hidden_route[1], teacher_inputs)
             student_hidden, student_head = _head_inputs(model, hidden_route[0], inputs)
-            teacher_hidden = mx.stop_gradient(aligned(teacher_hidden, teacher_view))
+            student_hidden = student_hidden[:, :mask.shape[1]]
+            teacher_hidden = mx.stop_gradient(aligned(teacher_hidden, teacher_view, mask.shape[1]))
             teacher_head = tuple(mx.stop_gradient(a) for a in teacher_head)
             loss_sum = _hidden_chunked_jsd_sum(beta, temperature, chunk_size, *hidden_route, candidate_k, entropy)
             loss, *_, spread = loss_sum(student_hidden, teacher_hidden, weights, student_head, teacher_head)
             return finish(loss, mask.sum(), spread)
         with teacher_of(model) as teacher:
-            teacher_logits = mx.stop_gradient(aligned(_model_logits(teacher(teacher_inputs)), teacher_view))
-        student_logits = _model_logits(model(inputs))
+            teacher_logits = mx.stop_gradient(aligned(forward_logits(teacher, teacher_inputs), teacher_view, mask.shape[1]))
+        student_logits = forward_logits(model, inputs)[:, :mask.shape[1]]
         weights = mask.astype(mx.float32) / mx.maximum(mask.sum(), 1)
         loss, _, spread = _chunked_jsd_sum(beta, temperature, int(chunk_size or 0), candidate_k, entropy)(
             student_logits, teacher_logits, weights)
         return finish(loss, mask.sum(), spread)
 
-    def aligned(x, view):
-        return x if view is None else x[mx.arange(x.shape[0])[:, None], view.align]
+    def aligned(x, view, width):
+        return x[:, :width] if view is None else x[mx.arange(x.shape[0])[:, None], view.align]
 
     def finish(loss, count, spread):
         if not entropy:

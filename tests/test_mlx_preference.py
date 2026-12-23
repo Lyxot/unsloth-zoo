@@ -4967,6 +4967,9 @@ def test_grpo_image_prompts_roll_out_and_score_with_their_pixels(monkeypatch):
     assert batch["token_type_ids"].tolist() == (np.array(batch["input_ids"]) >= 60).astype(int).tolist()
     index = next(index for index, micro in enumerate(micros) if micro[0].get("pixel_values") is not None)
     shifted = np.array(micros[index][0]["input_ids"])
+    monkeypatch.setattr("unsloth_zoo.mlx.grpo._right_pad_vlm_rows", lambda out, _: {**out, "pixel_values": np.ones((*np.shape(out["input_ids"]), 3))})
+    typed = _grpo_vision_batch(processor, {"model_type": "paligemma"}, shifted, np.array(micros[index][1]), media[2 * index:2 * index + 2])
+    assert typed["token_type_ids"][0, micros[index][1][0, 0].item()].item() == 1  # PaliGemma's causal side
     shifted[1] += 1  # only the second row
     with pytest.raises(ValueError, match="differently beside others"):
         _grpo_vision_batch(processor, {}, shifted, np.array(micros[index][1]), media[2 * index:2 * index + 2])

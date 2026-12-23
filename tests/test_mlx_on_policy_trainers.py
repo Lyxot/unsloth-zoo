@@ -119,7 +119,7 @@ def test_gold_teacher_reads_its_own_privileged_prompt(chunk_size):
     keyed = np.array(batch[2])
     keyed[[0, 1], [2, 3]] = [notes.put(prompt, once) for prompt, once in zip(prompts, (True, False))]
     taken, batch = notes.take((*batch[:2], mx.array(keyed)))
-    assert [note for note, _ in notes._notes.values()] == prompts[1:]  # a stream's note is read once
+    assert [note for note, *_ in notes._notes.values()] == prompts[1:]  # a stream's note is read once
     assert taken == prompts and np.array(batch[2]).tolist() == [[-100, -100, 3, 4, 5], [-100, -100, -100, 9, -100]]
     view = gold.privileged_view(batch, taken, 0)
     loss_fn = gold.build_gold_loss_fn(_gkd_loss(teacher, _spec(chunk_size=chunk_size), 12))
@@ -211,12 +211,12 @@ def test_iw_opd_scores_a_rollout_at_the_temperature_vllm_drew_it(monkeypatch):
 
     seen, trainer = [], object.__new__(MLXIWOPDTrainer)
     monkeypatch.setattr(iw_opd, "build_iw_opd_loss_fn", lambda *args: seen.append((args[2], args[6] and args[6].temperature)))
-    for temperature, use_vllm in ((0.005, True), (0.7, True), (0.005, False)):
+    for temperature, use_vllm, trainer._image_prompts in ((0.005, True, None), (0.7, True, None), (0.005, False, None), (0.005, True, "vision")):
         trainer.args = MLXIWOPDConfig(output_dir="o", use_teacher_server=True, teacher_model_server_url="http://t", use_vllm=use_vllm,
                                       temperature=temperature)
         trainer._build_distillation_loss(None, trainer._distillation_spec(), vocab_size=8, batch_size=1, resident_bytes=0,
                                          system_bytes=1 << 40, student_model=None, teacher_policy=None)
-    assert seen == [(0.005, 0.01), (0.7, 0.7), (0.005, None)]
+    assert seen == [(0.005, 0.01), (0.7, 0.7), (0.005, None), (0.005, None)]  # a vision student samples on MLX
 
 
 @pytest.mark.filterwarnings("error")
@@ -769,8 +769,37 @@ def test_a_tool_result_follows_the_call_itself(monkeypatch, closes, suffix):
         return 3
 
     loop = _tool_loop(monkeypatch, [add], closes=closes)  # Gemma 4 writes no EOS after a call
-    ids = loop._suffix([{"role": "tool", "name": "add", "content": "3"}])
+    ids, _ = loop._suffix([{"role": "tool", "name": "add", "content": "3"}], [])
     assert "".join(map(chr, ids)) == suffix
+
+
+def test_a_tools_image_joins_its_row_before_the_next_sample(monkeypatch):
+    loop, text = _tool_loop(monkeypatch, [look := lambda: [{"type": "image", "image": "new"}, {"type": "image_url", "image_url": "too"}]], max_completion_length=200), "!<lambda>$"
+    loop.vision = SimpleNamespace(encode=lambda text, images: SimpleNamespace(ids=[ord(c) for c in text]),
+                                  extended=lambda prompt, ids, text, shown: (*prompt, *shown))
+    images, seen, rows = {0: ("old",)}, [], ({0: [ord("P")]}, {0: [ord(c) for c in text]})
+    loop.run(*rows, lambda *_: seen.append(images[0]) or {0: [ord("$")]}, 999, images)
+    assert look and seen == [("old", "new", "too")]
+    names, _ = _tool_loop(monkeypatch, [lambda: ["Rome", "Oslo"]], max_completion_length=200).run(*rows, lambda *_: {0: []}, 999)
+    assert "t['Rome', 'Oslo']" in "".join(map(chr, names[0]))
+    for kind, match in (("image", "takes a vision student"), ("image_url", "takes a vision student"), ("input_audio", "audio or video")):
+        loop._named["<lambda>"] = lambda kind=kind: [{"type": kind, "image": "new"}]
+        with pytest.raises(ValueError, match=match):
+            loop.run(*rows, None, 999)
+
+
+def test_tools_read_the_chat_template_of_a_processor(monkeypatch):
+    from unsloth_zoo.mlx.trainer import MLXDistillationConfig, MLXDistillationTrainer
+
+    seen = []
+    monkeypatch.setattr("unsloth_zoo.mlx.tool_loop.ToolLoop", lambda tokenizer, *_: seen.append(tokenizer.chat_template) or 1 / 0)
+    own = {"args": MLXDistillationConfig(output_dir="o", chat_template="{{ 'own' }}")}
+    for given, options in (("T", {}), (None, {"processor": SimpleNamespace(chat_template="T")}), ("T", own)):
+        tokenizer = _tokenizer("ab", 260)
+        tokenizer.chat_template = None
+        with pytest.raises(ZeroDivisionError):
+            MLXDistillationTrainer(None, SimpleNamespace(tokenizer=tokenizer, chat_template=given), tools=[print], **options)
+    assert seen == ["T", "T", "{{ 'own' }}"]
 
 
 def test_async_tools_are_refused(monkeypatch):
@@ -779,3 +808,214 @@ def test_async_tools_are_refused(monkeypatch):
 
     with pytest.raises(ValueError, match="Async tools"):
         _tool_loop(monkeypatch, [look])
+
+
+def test_image_prompts_keep_their_token_marks_over_a_longer_row(monkeypatch):
+    from PIL import Image
+
+    from unsloth_zoo.mlx.distill_vision import ImagePrompt, ImagePrompts, check_vision_teacher, row_images
+    from unsloth_zoo.mlx.trainer import MLXDistillationTrainer
+
+    prompts = ImagePrompts(SimpleNamespace(tokenizer=lambda: None), {"image_token_id": 9, "vision_start_token_id": 8})
+    marks, pixels, rendered = np.array([[0, 1, 1]]), np.ones((2, 3)), []
+    prompt = ImagePrompt((5, 9, 9), "x", ("image",), {"token_type_ids": marks, "pixel_values": pixels})
+    longer = prompts.extended(prompt, [5, 9, 9, 6, 9, 7])  # a tool's image token is marked too
+    assert longer.inputs["token_type_ids"].tolist() == [[0, 1, 1, 0, 1, 0]] and longer.inputs["pixel_values"] is pixels
+    prompts.tokenizer = SimpleNamespace(encode=lambda text, **_: [int(c) for c in text])
+    monkeypatch.setattr("unsloth_zoo.mlx.distill_vision._encode_grpo_text", lambda _, text, images, __: (tuple(map(int, text)), text, images, {}))
+    assert prompts.encode("59", ("image",)).ids == (5, 9) and prompts.unsampled() == [9, 8]
+    with pytest.raises(ValueError, match="no image token"):
+        prompts.encode("56", ("image",))
+    monkeypatch.setattr(prompts, "encode", lambda text, images: ImagePrompt((), text, images, {"pixel_values": len(images)}))
+    assert prompts.extended(prompt, [5, 9, 9, 6, 9, 7], "y", ("new",)) == ((5, 9, 9), "xy", ("image", "new"), {"pixel_values": 2})
+    old, new, more = (Image.new("RGB", (8, 8), color) for color in ("red", "green", "blue"))
+    seen = [{"role": "tool", "content": [{"type": "image", "image": old}]}, {"role": "user", "content": "now"}]
+    assert row_images({"prompt": seen, "images": [new, more]}) == (old, new, more) and row_images({"prompt": seen}) == (old,)
+    monkeypatch.setattr("unsloth_zoo.mlx.distill_vision._chat_template", lambda _, turns, **options: rendered.append((turns, options["kwargs"])) or "")
+    row = {"prompt": seen, "images": [new, more], "chat_template_kwargs": {"enable_thinking": False}}
+    assert prompts.render(row, seen) == "" and prompts.render(row, seen, [{"role": "assistant", "content": "ok"}]) == ("", "")
+    assert [options for _, options in rendered] == [{}, {"enable_thinking": False}, {"enable_thinking": False}]
+    assert [part["type"] for turn in rendered[0][0] for part in turn["content"]] == ["image", "image", "image", "text"]
+    for images, match in (([new, more], "no place for 1"), ([], "marks more")):
+        with pytest.raises(ValueError, match=match):
+            row_images({"prompt": [{"role": "user", "content": [{"type": "image"}]}], "images": images})
+    assert row_images({"prompt": "text"}) == () and row_images({"prompt": "text", "image": "one", "images": []}) == ("one",)
+    model = lambda kind, **more: SimpleNamespace(config={"model_type": kind}, **more)  # noqa: E731
+    for teacher, match in ((model("a"), "both student and teacher"), (model("b", _is_vlm_model=True), "cannot read the images")):
+        with pytest.raises(ValueError, match=match):
+            check_vision_teacher(model("a", _is_vlm_model=True), teacher, False)
+    for kind, crosses in (("b", True), ("a_moe", False)):
+        check_vision_teacher(model("a", _is_vlm_model=True), model(kind, _is_vlm_model=True), crosses)
+    (trainer := object.__new__(MLXDistillationTrainer)).__dict__.update(model=model("a", _is_vlm_model=True), _image_prompts=prompts)
+    with pytest.raises(ValueError, match="both student and teacher"):  # an image a tool returned to a text teacher
+        trainer._vision_batch(model("a"), (None, None), [prompt])
+    own, given = SimpleNamespace(image_processor=1, tokenizer=lambda: None, chat_template="t"), {"processor": lambda: None}  # a tokenizer
+    trainer._take_processor(SimpleNamespace(_processor=own), None, SimpleNamespace(vlm_chat_template=None, compile_mode="auto"), (), given)
+    assert given["processor"] is own and trainer._image_prompts.processor is own
+
+
+def test_hidden_state_scoring_keeps_qwen3s_deepstack_features_in_eval_mode():
+    from mlx_vlm.models.base import InputEmbeddingsFeatures
+    from unsloth_zoo.mlx import compile as mc, utils
+
+    seen, levels = mx.array([[False, True, True]]), [mx.ones((2, 4)), mx.zeros((2, 4))]
+    embed = mc._qwen3_batch_embedding_adapter(lambda *_, **__: InputEmbeddingsFeatures(mx.zeros((1, 3, 4)), None, seen, levels))
+    features = embed(SimpleNamespace(training=False))
+    assert utils._unpack_embed_result(features, None)[1]["deepstack_visual_embeds"] is levels
+    assert features.to_dict()["deepstack_visual_embeds"] is None  # a generation prompt carries the compact state instead
+
+
+def test_a_vision_students_plain_prompt_keeps_its_bos():
+    from unsloth_zoo.mlx.distill_vision import ImagePrompts
+    from unsloth_zoo.mlx.trainer import MLXDistillationTrainer
+
+    # as Llama's, it reads text after a BOS it is given ("^") otherwise than after the BOS it adds
+    tokenizer = SimpleNamespace(bos_token="^", decode=lambda ids, **_: "^" * len(ids), encode=lambda text, add_special_tokens:
+                                [ord("^")] * add_special_tokens + [ord(c) for c in (text.upper() if "^" in text else text)])
+    vars(trainer := object.__new__(MLXDistillationTrainer)).update(_tool_loop=None, _row_notes=distill.RowNotes(), _image_prompts=ImagePrompts(SimpleNamespace(tokenizer=tokenizer), {}))
+    trainer._image_prompts.tokenizer = tokenizer
+    (row,) = trainer._distillation_dataset([{"prompt": "ab"}], None, SimpleNamespace(max_seq_length=9, max_completion_length=2, streaming=False))
+    assert row["input_ids"][:-1] == [ord(c) for c in "^ab"]
+    assert trainer._image_prompts.plain("ab", ()).text == trainer._image_prompts.plain("^ab", ()).text == "^ab"
+
+
+def test_streamed_image_rows_without_room_are_not_held():
+    from unsloth_zoo.mlx.trainer import MLXDistillationTrainer
+
+    vars(trainer := object.__new__(MLXDistillationTrainer)).update(_tool_loop=None, _row_notes=distill.RowNotes())
+    trainer._image_prompts = SimpleNamespace(render=lambda row, prompt: prompt, plain=lambda text, images: SimpleNamespace(ids=text, text=text))
+    with pytest.warns(UserWarning, match="streamed prompt"):
+        list(trainer._distillation_dataset(iter([{"prompt": "abcd"}, {"prompt": "abc"}]), None, SimpleNamespace(max_seq_length=4, streaming=True)))
+    assert [note[0] for note, *_ in trainer._row_notes._notes.values()] == ["abc"]
+    trainer._skip_batch(iter([(None, None, mx.array([[-100, 1]]))]))  # nor one whose batch a resume skips
+    trainer._skip_batch(iter([(None, None, None)]))
+    assert not trainer._row_notes._notes
+    (row,) = trainer._distillation_dataset(iter([{"prompt": "abc"}]), None, SimpleNamespace(max_seq_length=4, streaming=False))
+    for _ in range(2):  # read into a list, a stream's rows serve every epoch
+        assert trainer._row_notes.drop([row["labels"]])[0][0] == "abc"
+
+
+def test_image_prompts_carry_earlier_tool_turns():
+    from unsloth_zoo.mlx.grpo import _trl_multimodal_messages
+
+    call = {"role": "assistant", "tool_calls": [{"function": {"name": "look", "arguments": {}}}]}
+    turns = _trl_multimodal_messages([{"role": "user", "content": "see"}, call, {"role": "tool", "content": "a cat"}], 1)
+    assert turns[0]["content"] == [{"type": "image"}, {"type": "text", "text": "see"}]
+    assert turns[1] == call and turns[2] == {"role": "tool", "content": [{"type": "text", "text": "a cat"}]}
+
+
+def test_gold_image_rows_encode_the_completion_after_the_prompt(monkeypatch):
+    from PIL import Image
+
+    from unsloth_zoo.mlx.trainer import MLXGOLDConfig, MLXGOLDTrainer, MLXSDFTConfig, MLXSDFTTrainer, MLXTrainer, _chatml_rows
+
+    seen, tokenizer = [], _tokenizer("the café and the naïve cat sat there", 280)
+    clip = [{"role": "user", "content": [{"type": "audio", "audio": "a"}]}]
+    asked = {"role": "user", "content": [{"type": "image", "image": Image.new("RGB", (8, 8))}, {"type": "text", "text": "what"}]}
+    for media in ({"pixel_values": 0}, {"images": ["a"]}, {"messages": clip}, {"conversations": [{"from": "user", "value": asked["content"]}]}):
+        with pytest.raises(ValueError, match="holds images"):
+            _chatml_rows([{"input_ids": [1, 2], "labels": [-100, 2], **media}], tokenizer)
+    pair, table = {"prompt": "a", "completion": "b"}, __import__("datasets").Dataset.from_list
+    assert list(_chatml_rows(table([pair]), tokenizer)) == [pair]
+    with pytest.raises(ValueError, match="holds images"):  # left to SFT's preparation, which would drop the image
+        _chatml_rows(table([{**pair, "prompt": [{"role": "user", "content": [{"type": "image", "image": "a"}]}]}]), tokenizer)
+    for media in ({"audio": "a"}, {"video": "a"}, {"prompt": clip}, {"completion": [asked]}, {"image_url": "a"}, {"prompt": [{"value": asked["content"]}]}):
+        with pytest.raises((NotImplementedError, ValueError), match="media in completions|not read there"):
+            gold.row_images({"prompt": "a", **media})
+    images = SimpleNamespace(
+        tokenizer=tokenizer, render=lambda row, prompt, completion: (f"<{len(row['images'])}>the", "a:" + completion[0]["content"]),
+        encode=lambda text, held: seen.append(held) or SimpleNamespace(ids=(1, 2, 3)))
+    gold.image_gold_row(images, {"images": [], "messages": [asked, {"role": "assistant", "content": "naïve cat"}]})
+    assert seen == [(asked["content"][0]["image"],)]  # an image inside the messages is read
+    vars(text := object.__new__(MLXGOLDTrainer)).update(_image_prompts=None)
+    turns = {"conversations": [{"from": "user", "value": asked["content"]}, {"from": "assistant", "value": "a"}]}
+    for row in ({"messages": [asked]}, turns):  # and refused where images are
+        with pytest.raises(ValueError, match="holds images"):
+            text._distillation_dataset([row], tokenizer, MLXGOLDConfig(output_dir="o"))
+    turn, staged = [{"role": "user", "content": "the cat"}], {}
+    with monkeypatch.context() as patched, pytest.raises(ZeroDivisionError):
+        patched.setattr(MLXTrainer, "__init__", lambda self, _model, _tokenizer, *rows, **_: staged.update(zip(("train", "eval"), rows)) or 1 / 0)
+        MLXGOLDTrainer(None, tokenizer, *[[{"prompt": turn, "completion": []}]] * 2, args=MLXGOLDConfig(output_dir="o", lmbda=1.0))
+    ((train,), (held,)) = staged.values()
+    assert tokenizer.decode(train["input_ids"]) == "u:the cat<eos>a:<eos>" and train["labels"][-2] == -100  # sampled from its end
+    assert set(held["labels"]) == {-100}  # an evaluation row is not, and has nothing to score
+    for crosses in (False, True):  # its note rides on the marker
+        text.args, text._row_notes, text._gold_cross = MLXGOLDConfig(output_dir="o", lmbda=0.5, use_uld_loss=crosses), distill.RowNotes(), None
+        text.tokenizer, text._recorded_sampler = tokenizer, lambda sampler, mode: sampler
+        (open_row,) = text._distillation_dataset([{"prompt": turn, "completion": []}], tokenizer, text.args)
+        ids, labels = mx.array([open_row["input_ids"]]), mx.array([open_row["labels"]])
+        start = len(tokenizer.encode("u:the cat<eos>a:", add_special_tokens=False))
+        for drawn in (True, False):  # sampled from its end; an off-policy step has nothing to score
+            seen = []
+            hook = text._distillation_batch_hook(lambda batch, *_: seen.append(np.array(batch[2])) or (batch, drawn), None)
+            got = np.array(hook((ids, mx.array([[0, ids.shape[1]]]), labels), 0)[0][2])
+            assert np.flatnonzero(seen[0][0] != -100).tolist() == [start] and (got == -100).all() == (not drawn)
+    text._recorded_sampler, text._notes_rows = lambda *_: None, lambda args: False
+    assert text._distillation_batch_hook(None, None, "eval")((ids, mx.array([[0, 2]]), None), 0)[0][2] is None  # ids without labels
+    trainer = object.__new__(MLXSDFTTrainer)
+    trainer.args = MLXSDFTConfig(output_dir="o", num_generations=2, per_device_train_batch_size=2)
+    trainer.model = SimpleNamespace(_config={"eos_token_id": 3})  # its plans stop where it says
+    assert trainer._plan_options()["model"] is trainer.model
+    with pytest.raises(ValueError, match="holds images"):
+        trainer._plan_options()["encode"]({"prompt": [asked]})
+    row = {"prompt": [], "images": ["a", "b"], "completion": [{"role": "assistant", "content": "naïve cat"}]}
+    got = gold.image_gold_row(images, row)
+    assert (got.ids[:3], got.cut, got.prompt, got.completion) == ([1, 2, 3], 3, "<2>the", "naïve cat")
+    assert tokenizer.decode(got.ids[3:]) == "a:naïve cat" and got.ends[-1] == len("a:naïve cat".encode())
+    assert gold.image_gold_row(images, row, 5).ids == got.ids[:5]  # the start is kept
+    slow = SimpleNamespace(encode=tokenizer.encode, convert_ids_to_tokens=tokenizer.convert_ids_to_tokens)  # as ERNIE 4.5 VL's
+    assert gold.image_gold_row(SimpleNamespace(**{**vars(images), "tokenizer": slow}), row).ids == got.ids
+    with pytest.raises(ValueError, match="leaves no completion"):
+        gold.image_gold_row(images, row, 3)
+    unanswered = SimpleNamespace(tokenizer=tokenizer, render=lambda *_: ("the", ""), encode=images.encode)
+    bare = gold.image_gold_row(unanswered, {**row, "completion": []}, 9)
+    assert (bare.cut, bare.ids) == (3, [1, 2, 3])  # nothing to score, as TRL
+    vars(vision := object.__new__(MLXGOLDTrainer)).update(_image_prompts=unanswered, _row_notes=distill.RowNotes())
+    for vision._stages_eval_rows in (False, True):  # an on-policy training row is still sampled over
+        (kept,) = vision._distillation_dataset([{"prompt": "the", "completion": ""}], tokenizer, MLXGOLDConfig(output_dir="o", lmbda=1.0))
+        assert sum(label != -100 for label in kept["labels"]) == (not vision._stages_eval_rows)
+
+
+def test_gold_refuses_a_vision_teacher_that_cannot_read_images(monkeypatch):
+    from unsloth_zoo.mlx import trainer as module
+
+    trainer, teacher = object.__new__(module.MLXGOLDTrainer), SimpleNamespace(_is_vlm_model=True)
+    trainer.args, trainer._image_prompts = module.MLXGOLDConfig(output_dir="o", use_uld_loss=True), object()
+    monkeypatch.setattr(module.MLXDistillationTrainer, "_resolve_distillation_teacher", lambda self, _: (
+        setattr(self, "_gold_cross", SimpleNamespace(processor=None)), (teacher, None, 8, "t"))[1])
+    with pytest.raises(ValueError, match="came without its processor"):
+        trainer._resolve_distillation_teacher(None)
+
+
+def test_gold_vision_rollouts_start_where_trl_starts_them(monkeypatch):
+    from unsloth_zoo.mlx import distill_vision
+    from unsloth_zoo.mlx.trainer import MLXGOLDConfig, MLXGOLDTrainer
+
+    def template(_, messages, tools, kwargs, is_vlm, add_generation_prompt, continue_final_message=False):
+        said = lambda m: m["content"][0]["text"] or "<think>" * (m["role"] == "assistant")  # noqa: E731 - as Qwen3.5's empty turn
+        text = "".join(f"<{m['role']}>{said(m)}|" for m in messages)
+        return text[:-1] if continue_final_message else text + "<assistant><think>" * add_generation_prompt
+
+    monkeypatch.setattr(distill_vision, "_chat_template", template)
+    turn = lambda role, text: {"role": role, "content": [{"type": "text", "text": text}]}  # noqa: E731
+    prompts = distill_vision.ImagePrompts(SimpleNamespace(tokenizer=None), {})
+    prefilled = prompts.render({}, [turn("user", "q"), turn("assistant", "The")], [turn("assistant", "cat")])
+    assert prefilled == ("<user>q|<assistant>The", "|<assistant>cat|")  # a prefilled answer is continued
+    prompts.encode = lambda text, held: reads.append(text) or distill_vision.ImagePrompt(tuple(map(ord, text)), text, (), None)
+    rows = [{"prompt": [turn("user", asked)], "completion": [turn("assistant", "why")]} for asked in ("q", "")]
+    own, seen, reads = ["<user>q|<assistant>", "<user>|<assistant>"], [], []
+    vars(trainer := object.__new__(MLXGOLDTrainer)).update(
+        tokenizer=SimpleNamespace(pad_token_id=0, eos_token_id=9), _image_prompts=prompts, _gold_cross=None,
+        _recorded_sampler=lambda sampler, mode: sampler, _vision_batch=lambda *_: None)
+    staged = _batch(*(([*map(ord, text), 9], len(text)) for text in own))
+    for lmbda, room, starts in ((1.0, 99, [text + "<think>" for text in own]), (0.0, 99, own), (1.0, 26, own)):
+        trainer.args = MLXGOLDConfig(output_dir="o", lmbda=lmbda, max_seq_length=room)
+        notes = [(text, "", [], lambda row=row: row) for text, row in zip(own, rows)]
+        trainer._row_notes = SimpleNamespace(take=lambda batch, _: (notes, batch))  # noqa: B023
+        trainer._distillation_batch_hook(lambda batch, visit, images: seen.append((batch, images)) or (batch, True), None)(staged, 0)
+        batch, images = seen.pop()
+        assert [image.text for image in images] == starts  # at 26 one row would have no room, so both keep their own
+        assert all(len(start) < room for start in starts)  # and both are sampled
+        assert [("".join(map(chr, ids[:cut])), len(ids) - cut) for ids, cut in gold.batch_rows(batch)] == [(start, 1) for start in starts]
+        assert len(reads) == (4 if room == 26 else 2)  # images are processed once
+        reads.clear()

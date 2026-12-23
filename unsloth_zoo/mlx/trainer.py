@@ -40,6 +40,7 @@ from contextlib import contextmanager
 from dataclasses import MISSING, asdict, dataclass, field, fields, is_dataclass, replace
 import collections
 import copy
+import functools
 import concurrent.futures
 import contextlib
 import hashlib
@@ -2291,6 +2292,7 @@ class MLXGOLDConfig(MLXTrainingConfig):
     xtoken_vocab_topk: int = field(default=8192, kw_only=True)
     xtoken_kl_weight: float = field(default=1.0, kw_only=True)
     xtoken_ce_scale: float = field(default=0.1, kw_only=True)
+    truncation_mode: str = field(default="keep_start", kw_only=True)
     use_vllm: bool = field(default=False, kw_only=True)
     vllm_mode: str = field(default="colocate", kw_only=True)
     vllm_server_base_url: str | None = field(default=None, kw_only=True)
@@ -3276,7 +3278,7 @@ class MLXTrainer:
             self.args = copy.copy(self.args)
         self.args.greater_is_better = _resolve_greater_is_better(self.args)
 
-        self._is_vlm = _is_vlm_model(model)
+        self._is_vlm = _is_vlm_model(model) and not self._stages_text_rows
 
         if dataset_text_field is not None:
             self.args.dataset_text_field = dataset_text_field
@@ -5496,7 +5498,7 @@ class MLXTrainer:
         # Reject non-finite alpha: nan slips past `alpha <= 0` and would poison every embedding with nan/inf noise from step 0.
         if not math.isfinite(alpha) or alpha <= 0:
             return
-        if self._is_vlm:
+        if _is_vlm_model(self.model):
             if _vlm_compares_embedding_values(self.model):
                 print("Unsloth: NEFTune (neftune_noise_alpha) is not supported "
                       "for this VLM on MLX: its forward identifies merged "
@@ -6293,11 +6295,13 @@ class MLXTrainer:
                 _sampler = make_gkd_on_policy_sampler(
                     model, self.tokenizer, _spec, rollout_context=_training_patches_paused,
                     teacher_of=teacher_context(_teacher, _teacher_policy), vllm_params=_vllm_params, tools=self._tool_loop,
+                    vision=self._image_prompts,
                 )
             if self._distillation_samples_at_eval():  # TRL generates the eval completions too
                 _eval_sampler = make_gkd_on_policy_sampler(
                     model, self.tokenizer, _spec._replace(lmbda=1.0, seq_kd=False, seed=_spec.seed + 1),
                     rollout_context=_training_patches_paused, vllm_params=_vllm_params, tools=self._tool_loop,
+                    vision=self._image_prompts,
                 )
             _gkd_on_policy = self._distillation_batch_hook(_sampler, _teacher)
             self._distillation_eval_sampler = self._distillation_batch_hook(_eval_sampler, _teacher, mode="eval")
@@ -6568,7 +6572,7 @@ class MLXTrainer:
                     "Unsloth: corrected this model's audio merge for training "
                     "(its own merge misplaces padded rows)."
                 )
-        if self._is_vlm:
+        if _is_vlm_model(self.model):
             frozen_audio = freeze_audio_modules(self.model)
             if frozen_audio:
                 print(
@@ -9855,6 +9859,8 @@ class MLXTrainer:
         return None
 
     _tool_loop = None  # DistillationTrainer's tools
+    _image_prompts = None  # a vision student's ImagePrompts
+    _stages_text_rows = False  # True: a vision model's rows are staged as ids too
 
     _trains_empty_batches = False  # True: a batch without a supervised token is a zero loss, not an error
 
@@ -9874,21 +9880,20 @@ class MLXTrainer:
 
     def _resolve_distillation_teacher(self, model):
         """(teacher model, adapter-off policy, teacher logit width, label); exactly one of the first two is set."""
-        from .distill import (
-            _model_logits, adapter_off_teacher, is_adapter_off_teacher, load_teacher,
-        )
+        from .distill import adapter_off_teacher, forward_logits, is_adapter_off_teacher, load_teacher
 
         teacher = self._distillation_teacher()
         teacher = os.fspath(teacher) if isinstance(teacher, os.PathLike) else teacher
         probe = mx.zeros((1, 8), dtype=mx.int32)
-        student_vocab = _model_logits(model(probe)).shape[-1]
+        student_vocab = forward_logits(model, probe).shape[-1]
         if is_adapter_off_teacher(teacher):
             policy = adapter_off_teacher(
                 model, neftune=[self._neftune_emb] if getattr(self, "_neftune_emb", None) is not None else [],
             )
             return None, policy, student_vocab, "the base model (adapters off)"
         if isinstance(teacher, str):
-            teacher_model, teacher_tokenizer = load_teacher(teacher, **self._distillation_teacher_load_kwargs())
+            teacher_model, teacher_tokenizer = load_teacher(
+                teacher, **self._distillation_teacher_load_kwargs(), vision=self._image_prompts is not None)
             label = teacher
         elif teacher is None or teacher is model:
             raise ValueError(
@@ -9899,15 +9904,16 @@ class MLXTrainer:
             teacher.eval()
             teacher.freeze()
             # The loader attaches the tokenizer it loaded; without one the check compares logit widths only.
-            teacher_model, teacher_tokenizer, label = teacher, getattr(teacher, "_tokenizer", None), "the given model"
-        teacher_vocab = _model_logits(teacher_model(probe)).shape[-1]
+            teacher_model, label = teacher, "the given model"
+            teacher_tokenizer = _is_vlm_model(teacher) and getattr(teacher, "_processor", None) or getattr(teacher, "_tokenizer", None)
+        teacher_vocab = forward_logits(teacher_model, probe).shape[-1]
         self._check_distillation_tokenizers(teacher_tokenizer, student_vocab, teacher_vocab)
         return teacher_model, None, teacher_vocab, label
 
     def _check_distillation_tokenizers(self, teacher_tokenizer, student_vocab, teacher_vocab):
         from .distill import assert_tokenizers_compatible
 
-        assert_tokenizers_compatible(self.tokenizer, teacher_tokenizer, student_vocab, teacher_vocab)
+        assert_tokenizers_compatible(self.tokenizer, _get_processor_tokenizer(teacher_tokenizer), student_vocab, teacher_vocab)
 
     def _resolve_vlm_processor(self):
         """Resolve the processor used for VLM collation without mutating model."""
@@ -10997,11 +11003,15 @@ class _MLXSelfDistillationTrainer(MLXGRPOTrainer):
         from .self_distill import prompt_ids
 
         args = self.args
+
+        def encode(row):
+            _refuse_images(row)
+            return prompt_ids(self.tokenizer, row["prompt"], args.max_prompt_length, args.chat_template_kwargs)
+
         return dict(
             sampling=self._grpo_sampling(), max_seq_length=args.max_seq_length, score_temperature=args.temperature,
             scale_rewards=args.scale_rewards, mask_truncated_completions=args.mask_truncated_completions, seed=args.seed,
-            plan_type=self._plan_type(), model=self.model,
-            encode=lambda row: prompt_ids(self.tokenizer, row["prompt"], args.max_prompt_length, args.chat_template_kwargs),
+            plan_type=self._plan_type(), encode=encode, model=self.model,
         )
 
     def _create_grpo_eval_plan(self, eval_dataset, eval_batch_size):
@@ -11112,6 +11122,12 @@ def _chatml_rows(dataset, tokenizer, max_length=None):
             )
         return {"input_ids": ids, "labels": [-100] * cut + ids[cut:]}
 
+    def convert(row):
+        if not isinstance(row, collections.abc.Mapping):
+            return row
+        _refuse_images(row)
+        return encode(row) if needs(row) else dict(row)  # Dataset.map drops the columns of a row returned as is
+
     def needs(keys):  # beside these, an input_ids row is staged
         return cuts(keys) or "input_ids" in keys and not set(keys) <= {"input_ids", "labels", "assistant_masks"}
 
@@ -11123,8 +11139,13 @@ def _chatml_rows(dataset, tokenizer, max_length=None):
             {"completion_mask", "prompt", "original_prompt_text"} & set(keys)))
 
     names = getattr(dataset, "column_names", None)
-    convert = lambda row: encode(row) if isinstance(row, collections.abc.Mapping) and needs(row) else row  # noqa: E731
-    return _encoded_rows(dataset, convert, names is None or needs(names))
+    return _encoded_rows(dataset, convert, names is None or not set(names) <= {"input_ids", "labels", "assistant_masks", "text"})
+
+
+def _adopt_chat_template(tokenizer, *processors):
+    if getattr(tokenizer, "chat_template", None) is None:
+        tokenizer.chat_template = next(filter(None, (getattr(p, "chat_template", None) for p in processors)), None)
+    return tokenizer
 
 
 class MLXGKDTrainer(MLXTrainer):
@@ -11132,6 +11153,7 @@ class MLXGKDTrainer(MLXTrainer):
     adapters off); without one, the config's teacher_model_name_or_path (as TRL's GKD script passes it)."""
 
     config_class = MLXGKDConfig
+    _stages_text_rows = True
 
     def __init__(self, model, tokenizer, train_dataset=None, eval_dataset=None, *args, teacher_model=None, **kwargs):
         args = list(args)
@@ -11144,7 +11166,9 @@ class MLXGKDTrainer(MLXTrainer):
             args[4] = config
         else:
             kwargs["args"] = config
-        if config.chat_template is not None:  # rows are staged before MLXTrainer applies it
+        if _is_vlm_model(model):
+            tokenizer = self._take_processor(model, tokenizer, config, args, kwargs)
+        elif config.chat_template is not None:  # rows are staged before MLXTrainer applies it
             tokenizer = normalize_mlx_chat_template(tokenizer, chat_template=config.chat_template)
             config.chat_template = tokenizer.chat_template
 
@@ -11164,7 +11188,8 @@ class MLXGKDTrainer(MLXTrainer):
             eval_dataset = shuffled(eval_dataset)
             if _resolve_text_dataset_order(config) != "sequential":
                 train_dataset = shuffled(train_dataset)
-        super().__init__(model, tokenizer, prepare(train_dataset), prepare(eval_dataset), *args, **kwargs)
+        train_dataset, self._stages_eval_rows = prepare(train_dataset), True
+        super().__init__(model, tokenizer, train_dataset, prepare(eval_dataset), *args, **kwargs)
         if not isinstance(self.args, self.config_class):
             raise TypeError(f"{type(self).__name__} requires {self.config_class.__name__}.")
         teacher = teacher_model if teacher_model is not None else self.args.teacher_model_name_or_path
@@ -11180,6 +11205,28 @@ class MLXGKDTrainer(MLXTrainer):
         if getattr(self.args, "model_init_kwargs", None) is not None:  # the MLX student is always loaded already
             warnings.warn("Unsloth: model_init_kwargs are ignored: the model is already instantiated.", stacklevel=2)
         self._distillation_spec()
+
+    def _take_processor(self, model, tokenizer, config, args, kwargs):
+        """A vision student's processor reads its image prompts; its tokenizer, returned, stages every row."""
+        from .distill import RowNotes
+        from .distill_vision import ImagePrompts
+
+        given = args[6] if len(args) > 6 else kwargs.get("processor")
+        processor = next(filter(_looks_like_processor, (given, tokenizer, getattr(model, "_processor", None))), None)
+        if processor is None:
+            raise ValueError("Unsloth: a vision student needs its processor. Pass it as processing_class.")
+        if config.vlm_chat_template is not None:  # rows are staged before MLXTrainer applies it
+            processor = normalize_vlm_processor_chat_template(processor, chat_template=config.vlm_chat_template)
+            config.vlm_chat_template = processor.chat_template
+        if config.compile_mode == "strict":
+            raise ValueError("Unsloth MLX: a vision student distills eagerly, so compile_mode='strict' is not supported.")
+        config.compile_mode = "eager"
+        if len(args) <= 6:
+            kwargs["processor"] = processor
+        tokenizer = _get_processor_tokenizer(processor)
+        _adopt_chat_template(tokenizer, processor)
+        self._image_prompts, self._row_notes = ImagePrompts(processor, getattr(model, "_config", None) or {}), RowNotes()
+        return tokenizer
 
     def _distillation_spec(self):
         from .distill import GKDSpec
@@ -11224,6 +11271,16 @@ def _gkd_chunk_size(args):
     return DEFAULT_CHUNK_SIZE if args.gkd_chunk_size is None else max(0, int(args.gkd_chunk_size))  # 0: unchunked
 
 
+def _refuse_images(row):
+    from .gold import _chatml
+    from .utils import _raw_row_has_audio, _row_has_images
+
+    row = _chatml(row)
+    if _row_has_images(row) or _raw_row_has_audio(row):
+        raise ValueError("Unsloth: this row holds images, video or audio. DistillationTrainer and GOLDTrainer take images, with a "
+                         "vision student; no distillation trainer takes the others.")
+
+
 def _distillation_prompt_rows(dataset, tokenizer, chat_template_kwargs=None, staged=None):
     """TRL's DistillationTrainer prompt column, rendered as it does (chat template with the generation prompt, or the
     text with special tokens) and staged as a row whose one supervised token, an EOS after the prompt, marks where the
@@ -11235,6 +11292,7 @@ def _distillation_prompt_rows(dataset, tokenizer, chat_template_kwargs=None, sta
         prompt = row["prompt"] if isinstance(row, collections.abc.Mapping) else None
         if prompt is None:
             raise ValueError("Unsloth: DistillationTrainer needs a prompt column.")
+        _refuse_images(row)
         marker = int(tokenizer.eos_token_id) if staged is None else staged(row)
         if _is_conversational_prompt(prompt):
             ids = _apply_mlx_chat_template_ids(
@@ -11368,9 +11426,11 @@ class MLXDistillationTrainer(MLXGKDTrainer):
             if not self._accepts_tools:
                 raise TypeError(f"Unsloth: {type(self).__name__.removeprefix('MLX')} takes no tools, as in TRL.")
             settings = config or self.config_class()
-            reader = _resolve_response_mask_tokenizer(tokenizer)
-            if settings.chat_template is not None:
-                reader = normalize_mlx_chat_template(reader, chat_template=settings.chat_template)
+            reader = _adopt_chat_template(_resolve_response_mask_tokenizer(tokenizer), kwargs.get("processor"), tokenizer,
+                                          getattr(model, "_processor", None))
+            template = settings.vlm_chat_template if _is_vlm_model(model) else settings.chat_template
+            if template is not None:
+                reader = normalize_mlx_chat_template(reader, chat_template=template)
             self._tool_loop = ToolLoop(reader, tools, settings.max_completion_length,
                                        settings.max_tool_calling_iterations, settings.chat_template_kwargs)
         copies = int(getattr(config, "num_generations", 1))
@@ -11384,9 +11444,59 @@ class MLXDistillationTrainer(MLXGKDTrainer):
     def _distillation_dataset(self, dataset, tokenizer, args):
         loop = self._tool_loop
         options = getattr(args, "chat_template_kwargs", None) if loop is None else {**loop.template_kwargs, "tools": loop.tools}
-        return _warn_prompt_room(_distillation_prompt_rows(dataset, tokenizer, options), args)
+        if self._image_prompts is None or not self._takes_images:
+            return _warn_prompt_room(_distillation_prompt_rows(dataset, tokenizer, options), args)
+        prompts = self._image_prompts
+        prompts.options = dict(options or {})
+        if loop is not None:
+            loop.vision = prompts
+
+        def encode(row, read, once):
+            from .distill_vision import row_images
+
+            images = row_images(row)
+            text = prompts.render(row, row["prompt"])
+            encoded = (prompts.plain if isinstance(row["prompt"], str) else prompts.encode)(text, images)
+            ids, text = list(encoded.ids), encoded.text
+            skipped = args.max_seq_length and len(ids) >= args.max_seq_length  # no batch would take its note
+            key = 0 if skipped else self._row_notes.put((text, read), once)
+            return {"input_ids": [*ids, 0], "labels": [-100] * len(ids) + [key]}
+
+        return _warn_prompt_room(_noted_rows(dataset, encode, args.streaming), args)
 
     def _distillation_batch_hook(self, sampler, teacher, mode="train"):
+        recorded = self._recorded_sampler(sampler, mode)
+        prompts = self._image_prompts
+        if recorded is None or prompts is None or not self._takes_images:
+            return recorded
+
+        def hook(batch, visit):
+            notes, batch = self._row_notes.take(batch)
+            images = self._read_images(teacher, [(text, read()) for text, read in notes])
+            batch, _sampled = recorded(batch, visit, images)
+            return (*batch[:3], None, self._vision_batch(teacher, batch, images)), True
+
+        return hook
+
+    def _read_images(self, teacher, rows):
+        from .distill_vision import check_vision_teacher, row_images
+
+        images = [self._image_prompts.encode(text, row_images(row)) for text, row in rows]
+        if any(prompt.images for prompt in images):
+            check_vision_teacher(self.model, teacher, _gold_crosses(self.args))
+        return images
+
+    def _vision_batch(self, teacher, batch, images):
+        """The rows as a vision batch, or None for text rows a text teacher reads too."""
+        from .distill_vision import check_vision_teacher
+
+        if any(prompt.images for prompt in images):
+            check_vision_teacher(self.model, teacher, False)  # a tool may have returned the first image
+        elif teacher is not None and not _is_vlm_model(teacher):
+            return None
+        return self._image_prompts.batch(*batch[:2], images)
+
+    def _recorded_sampler(self, sampler, mode):
         """TRL's per-generation completion metrics, and with log_completions the decoded rows train and eval share."""
         from .distill import gkd_stop_ids
 
@@ -11400,8 +11510,8 @@ class MLXDistillationTrainer(MLXGKDTrainer):
         self._distillation_metrics = getattr(self, "_distillation_metrics", None) or {"train": {}, "eval": {}}
         ends = set(gkd_stop_ids(self.tokenizer, self.model)) | {getattr(self.tokenizer, "pad_token_id", None)}
 
-        def hook(batch, visit):
-            batch, sampled = sampler(batch, visit)
+        def hook(batch, visit, images=None):
+            batch, sampled = sampler(batch, visit, images)
             if sampled:
                 ids, lengths, labels = (np.array(a) for a in batch[:3])
                 spans = [(row, int(np.argmax(labels[row] != -100)), int(end)) for row, end in enumerate(lengths[:, 1])]
@@ -11418,6 +11528,7 @@ class MLXDistillationTrainer(MLXGKDTrainer):
         return hook
 
     _accepts_tools = True
+    _takes_images = True
     _saves_completion_rows = True  # TRL's printed / wandb completion rows
     _saves_completion_parquet = True
     _pools_completion_metrics = False  # True: one pool per log, as TRL's Async reduces per-rollout metrics
@@ -11507,6 +11618,9 @@ class MLXDistillationTrainer(MLXGKDTrainer):
         from . import vllm_utils
         from .grpo import vllm_rollout_params
 
+        if self.args.use_vllm and self._image_prompts is not None:
+            warnings.warn("Unsloth MLX: a vision student samples on MLX; use_vllm has no effect.", stacklevel=2)
+            return None
         if not vllm_utils.rollout_engine(model, self.args, type(self).__name__.removeprefix("MLX")):
             return None
         params = vllm_rollout_params(self._distillation_spec().sampling, self.tokenizer.eos_token_id)
@@ -11553,7 +11667,7 @@ class MLXServerDistillationTrainer(MLXDistillationTrainer):
 
     config_class = MLXServerDistillationConfig
     _averages_micro_batches = True  # so moving a row between them changes its weight
-    _accepts_tools = False
+    _accepts_tools = _takes_images = False
 
     def __init__(self, *args, **kwargs):
         if kwargs.get("teacher_model") is not None:
@@ -11581,9 +11695,9 @@ class MLXServerDistillationTrainer(MLXDistillationTrainer):
         return super()._distillation_spec()._replace(report_entropy=False)
 
     def _resolve_distillation_teacher(self, model):
-        from .distill import TeacherServer, _model_logits
+        from .distill import TeacherServer, forward_logits
 
-        vocab = _model_logits(model(mx.zeros((1, 8), dtype=mx.int32))).shape[-1]
+        vocab = forward_logits(model, mx.zeros((1, 8), dtype=mx.int32)).shape[-1]
         server = TeacherServer(self.args.teacher_model_server_url)
         return server, None, vocab, f"the teacher server at {server.base_url}"
 
@@ -11628,7 +11742,7 @@ class MLXAsyncDistillationTrainer(MLXDistillationTrainer):
 
     config_class = MLXAsyncDistillationConfig
     _averages_micro_batches = property(lambda self: not self._unsloth_ga_token_mean)
-    _accepts_tools = False
+    _accepts_tools = _takes_images = False
     _trains_empty_batches = True  # every rollout of a step may exceed token_budget
     _saves_completion_rows = False  # TRL's Async prints samples and writes no parquet
     _pools_completion_metrics = True
@@ -11704,9 +11818,9 @@ class MLXAsyncDistillationTrainer(MLXDistillationTrainer):
         return None
 
     def _resolve_distillation_teacher(self, model):
-        from .distill import TeacherServer, _model_logits
+        from .distill import TeacherServer, forward_logits
 
-        vocab = _model_logits(model(mx.zeros((1, 8), dtype=mx.int32))).shape[-1]
+        vocab = forward_logits(model, mx.zeros((1, 8), dtype=mx.int32)).shape[-1]
         timeout = float(self.args.vllm_server_timeout)
         servers = {
             name: TeacherServer(url, connection_timeout=timeout, request_timeout=timeout, attempts=30, health=False,
@@ -11750,7 +11864,14 @@ def _repeated_rows(dataset, copies):
 
 
 def _gold_crosses(args):
-    return args.use_uld_loss or args.xtoken_loss_type != "none"
+    return getattr(args, "use_uld_loss", False) or getattr(args, "xtoken_loss_type", "none") != "none"
+
+
+def _noted_rows(dataset, encode, streamed):
+    """Every row staged by ``encode(row, read, once)``: ``read()`` gives the row again, once when it is ``streamed``."""
+    if _is_mlx_lazy_text_source(dataset):  # without args.streaming it becomes a list, which every epoch reads again
+        return _encoded_rows(dataset, lambda row: encode(row, lambda: row, streamed))
+    return [encode(dataset[i], functools.partial(dataset.__getitem__, i), False) for i in range(len(dataset))]
 
 
 def _validate_mixed_policy_config(args):
@@ -11831,13 +11952,6 @@ def _validate_gold_config(args):
         raise ValueError("Packing is not supported with cross-tokenizer KD: tokens are aligned per example.")
 
 
-def _noted_rows(dataset, encode, streamed):
-    """Every row staged by ``encode(row, once)``: once when it is ``streamed``, and so encoded again on every pass."""
-    if _is_mlx_lazy_text_source(dataset):  # without args.streaming it becomes a list, which every epoch reads again
-        return _encoded_rows(dataset, lambda row: encode(row, streamed))
-    return [encode(row) for row in dataset]
-
-
 def _vllm_top_k(args):
     return None if args.use_vllm and args.top_k == -1 else args.top_k or None  # vLLM's -1 keeps every token
 
@@ -11851,8 +11965,9 @@ class MLXGOLDTrainer(MLXDistillationTrainer):
 
     config_class = MLXGOLDConfig
     _averages_micro_batches = property(lambda self: _gold_crosses(self.args))
+    _trains_empty_batches = property(lambda self: self.args.lmbda > 0)  # an off-policy step of prompt-only rows
     _accepts_tools = False
-    _saves_completion_parquet = False
+    _saves_completion_parquet = _stages_eval_rows = False
 
     def __init__(self, *args, **kwargs):
         from .distill import RowNotes
@@ -11861,27 +11976,50 @@ class MLXGOLDTrainer(MLXDistillationTrainer):
         super().__init__(*args, **kwargs)
 
     def _distillation_dataset(self, dataset, tokenizer, args):
-        from .gold import gold_row, privileged_prompt_ids
+        from .gold import EMPTY_ANSWER, gold_row, image_gold_row, privileged_prompt_ids
 
         limit = min((n for n in (args.max_length, args.max_seq_length) if n), default=None)
-        cross = _gold_crosses(args)
-        noted, template = cross or args.use_privileged_context, args.teacher_prompt_template or "{prompt}\n\n{privileged_context}"
+        images, noted = self._image_prompts, self._notes_rows(args)
+        template = args.teacher_prompt_template or "{prompt}\n\n{privileged_context}"
+        if images is not None and args.use_privileged_context:
+            raise ValueError("`use_privileged_context=True` is currently supported only for text models.")
+        if images is not None and args.max_length is not None and args.truncation_mode == "keep_end":
+            raise ValueError("truncation_mode='keep_end' is not supported for vision-language models: it may drop image "
+                             "tokens. Use truncation_mode='keep_start' (the default) or set max_length=None.")
 
-        def encode(example, once=False):
+        rolls = args.lmbda > 0 and not self._stages_eval_rows
+
+        def encode(example, read=None, once=False):
             if not noted and "input_ids" in example:  # a stream may not declare its columns
                 row = _chatml_rows([example], tokenizer)[0]
-                kept = slice(limit)
+                kept = slice(-limit, None) if limit and args.truncation_mode == "keep_end" else slice(limit)
                 return {name: list(row[name])[kept] for name in ("input_ids", "labels") if row.get(name) is not None}
-            row = gold_row(tokenizer, example, limit, args.dataset_text_field)
+            unanswered = rolls and example.get("completion") == []
+            if unanswered:  # TRL renders an empty answer for it, to sample over
+                example = {**example, "completion": EMPTY_ANSWER if images is not None else [{"role": "assistant", "content": ""}]}
+            if images is None:
+                _refuse_images(example)
+                row = gold_row(tokenizer, example, limit, args.dataset_text_field)
+            else:
+                row = image_gold_row(images, example, limit)
+            if rolls and row.cut == len(row.ids):
+                unanswered = True
+                row.ids.append(int(tokenizer.eos_token_id))
             labels = [-100] * row.cut + row.ids[row.cut:]
+            if unanswered:  # a marker to sample over, which an off-policy step leaves unscored
+                labels[row.cut:] = [_NO_COMPLETION] + [-100] * (len(row.ids) - row.cut - 1)
+                row = row._replace(completion="", ends=[])
             if noted and row.cut < len(row.ids):
                 labels[row.cut] = self._row_notes.put(
-                    (row.prompt, row.completion, row.ends) if cross else privileged_prompt_ids(
-                        tokenizer, example, template, args.privileged_context_column), once)
+                    privileged_prompt_ids(tokenizer, example, template, args.privileged_context_column)
+                    if args.use_privileged_context else (row.prompt, row.completion, row.ends, read), once, unanswered)
             return {"input_ids": row.ids, "labels": labels}
 
         # a datasets map would serve cached rows without their notes
         return _noted_rows(dataset, encode, args.streaming) if noted else _encoded_rows(dataset, encode)
+
+    def _notes_rows(self, args):
+        return _gold_crosses(args) or args.use_privileged_context or self._image_prompts is not None
 
     def _distillation_spec(self):
         from .distill import GKDSpec
@@ -11907,27 +12045,45 @@ class MLXGOLDTrainer(MLXDistillationTrainer):
         return step % self.args.log_completions_steps == 0
 
     def _distillation_batch_hook(self, sampler, teacher, mode="train"):
-        from .gold import GOLDView, privileged_view
+        from .distill import samples_at
+        from .gold import EMPTY_ANSWER, GOLDView, image_row, privileged_view
 
-        sampler = super()._distillation_batch_hook(sampler, teacher, mode)
-        cross = self._gold_cross
-        noted = cross is not None or self.args.use_privileged_context
+        sampler, cross = self._recorded_sampler(sampler, mode), self._gold_cross
+        prompts, noted = self._image_prompts, self._notes_rows(self.args)
         if mode == "train" and sampler is None and not noted:
             return None
         pad = getattr(self.tokenizer, "pad_token_id", None)
         fill = self.tokenizer.eos_token_id if pad is None else pad
 
         def hook(batch, visit):  # a batch with a view trains eagerly: the compile plan has no such slot
+            notes, images, rows = None, None, None
             if noted:
-                notes, batch = self._row_notes.take(batch)
-            batch, sampled = (batch, False) if sampler is None else sampler(batch, visit)
+                notes, batch = self._row_notes.take(batch, _NO_COMPLETION)
+            if prompts is not None:
+                rows = [image_row(note[3]()) for note in notes]
+                texts = [note[0] for note in notes]
+                opened = texts
+                if sampler is not None and samples_at(self.args.lmbda, int(self.args.seed or 0), visit):
+                    # TRL samples after an empty answer's template, whatever the row's own answer opens with
+                    opened = [prompts.render(row, row["prompt"], EMPTY_ANSWER)[0] if isinstance(row["completion"], list)
+                              else text for text, row in zip(texts, rows)]
+                images = self._read_images(teacher, list(zip(opened, rows)))
+                if opened != texts and max(len(prompt.ids) for prompt in images) < self.args.max_seq_length:
+                    batch = _prompt_batch([prompt.ids for prompt in images], fill)
+                elif opened != texts:  # a row would have no room to sample
+                    images = self._read_images(teacher, list(zip(texts, rows)))
+            batch, sampled = (batch, False) if sampler is None else sampler(batch, visit, images)
+            if not sampled and batch[2] is not None:
+                batch = (*batch[:2], mx.where(batch[2] == _NO_COMPLETION, -100, batch[2]))
             if mode == "train" and not sampled and not noted:
                 return batch, False
+            view = None
             if cross is not None:
-                view = cross.view(batch, sampled, notes)
-            else:
-                view = privileged_view(batch, notes, fill) if noted else None
-            return (*batch[:3], GOLDView(view, sampled if mode == "train" else None)), True
+                view = cross.view(batch, sampled, notes, rows, images)
+            elif self.args.use_privileged_context:
+                view = privileged_view(batch, notes, fill)
+            vision = None if images is None else self._vision_batch(None if cross else teacher, batch, images)
+            return (*batch[:3], GOLDView(view, sampled if mode == "train" else None, vision)), True
 
         return hook
 
@@ -11938,28 +12094,45 @@ class MLXGOLDTrainer(MLXDistillationTrainer):
         if not _gold_crosses(args):
             return super()._check_distillation_tokenizers(teacher_tokenizer, student_vocab, teacher_vocab)
         name = args.teacher_tokenizer_name_or_path
-        if name is not None:
+        if name is not None and not _looks_like_processor(teacher_tokenizer):  # a vision teacher reads its own
             from transformers import AutoTokenizer
 
             teacher_tokenizer = AutoTokenizer.from_pretrained(
                 name, revision=self._distillation_teacher_load_kwargs()["revision"] if name == self._gkd_teacher else None)
         if teacher_tokenizer is None:
             raise ValueError("`teacher_tokenizer_name_or_path` must be set when using ULD or X-Token with a pre-instantiated teacher model.")
-        self._gold_cross = CrossTokenizer(args, self.tokenizer, teacher_tokenizer, student_vocab, teacher_vocab)
+        self._gold_cross = CrossTokenizer(
+            args, self.tokenizer, _get_processor_tokenizer(teacher_tokenizer), student_vocab, teacher_vocab)
+        if _looks_like_processor(teacher_tokenizer):
+            self._gold_cross.processor = teacher_tokenizer
 
     def _resolve_distillation_teacher(self, model):
         self._gold_cross = None
         resolved = super()._resolve_distillation_teacher(model)
         if self._gold_cross is None and _gold_crosses(self.args):  # "base" reads the student's own tokens
-            self._check_distillation_tokenizers(self.tokenizer, resolved[2], resolved[2])
+            reader = self.tokenizer if self._image_prompts is None else self._image_prompts.processor
+            self._check_distillation_tokenizers(reader, resolved[2], resolved[2])
+        cross, sees = self._gold_cross, resolved[0] is not None and _is_vlm_model(resolved[0])
+        if sees and self._image_prompts is not None and cross is not None and cross.processor is None:
+            raise ValueError("Unsloth: this vision teacher came without its processor, so it would not see the images. Pass "
+                             "teacher_model as a path, or load it with FastVisionModel.from_pretrained.")
         return resolved
 
     def _build_distillation_loss(self, teacher, spec, **options):
         from .gold import build_gold_loss_fn
 
         if self._gold_cross is not None:
+            self._gold_cross.config = getattr(teacher or self.model, "_config", None) or {}
             return self._gold_cross.loss(teacher, spec, **options)
         return build_gold_loss_fn(super()._build_distillation_loss(teacher, spec, **options))
+
+
+def _prompt_batch(prompts, fill):
+    """Token batch of prompts to sample after, each closed by one supervised ``fill``."""
+    width = max(map(len, prompts)) + 1
+    ids = [[*prompt, *[fill] * (width - len(prompt))] for prompt in prompts]
+    labels = [[-100] * len(prompt) + [fill] + [-100] * (width - len(prompt) - 1) for prompt in prompts]
+    return mx.array(ids), mx.array([[0, len(prompt) + 1] for prompt in prompts]), mx.array(labels)
 
 
 _NO_COMPLETION = -101  # the label of a prompt-only row's one marker token
@@ -11972,7 +12145,7 @@ class MLXIWOPDTrainer(MLXDistillationTrainer):
     config_class = MLXIWOPDConfig
     _averages_micro_batches = property(lambda self: self.args.use_teacher_server and self.args.distillation_objective == "jsd")
     _trains_empty_batches = True  # an off-policy step of prompt-only rows
-    _accepts_tools = False
+    _accepts_tools = _takes_images = False
     _saves_completion_parquet = False
 
     def __init__(self, *args, teacher_model=None, **kwargs):
@@ -11997,6 +12170,7 @@ class MLXIWOPDTrainer(MLXDistillationTrainer):
         marker = int(tokenizer.eos_token_id)
 
         def encode(row):
+            _refuse_images(row)
             prompt, completion = iw_opd_row(tokenizer, row["messages"], limit, room)
             if not completion:  # a prompt-only row, which a sampled completion replaces
                 return {"input_ids": [*prompt, marker], "labels": [-100] * len(prompt) + [_NO_COMPLETION]}
@@ -12126,7 +12300,8 @@ class MLXIWOPDTrainer(MLXDistillationTrainer):
                     teacher_of, student_spec, teacher_spec, temperature, spec.beta, int(args.loss_top_k),
                     bool(args.loss_add_tail), args.reverse_kl_top_1_mode == "argmax", spec.chunk_size)
             scores = iw_opd.local_token_log_probs(teacher_of, teacher_spec, temperature, spec.chunk_size)
-        sampling = replace(spec.sampling, temperature=vllm_temperature(spec.sampling.temperature)) if args.use_vllm else None
+        sampling = replace(spec.sampling, temperature=vllm_temperature(spec.sampling.temperature)) if (
+            args.use_vllm and self._image_prompts is None) else None  # a vision student samples on MLX
         return iw_opd.build_iw_opd_loss_fn(
             scores, student_spec, temperature, float(args.iw_opd_gamma), float(args.iw_opd_epsilon), spec.chunk_size,
             sampling, not args.disable_dropout or bool(args.neftune_noise_alpha))

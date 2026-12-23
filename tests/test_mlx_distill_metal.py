@@ -174,6 +174,16 @@ def test_gold_trains_on_a_teacher_with_its_own_tokenizer(tmp_path, monkeypatch, 
     assert metrics <= logged and seen == ["sequential" if "streaming" in options else False]  # batches stay as drawn
 
 
+@pytest.mark.parametrize("options", [{}, {"use_uld_loss": True, "use_extended_uld": True}])
+def test_gold_off_policy_steps_skip_unanswered_rows(tmp_path, options):
+    turns = _ROWS[0]["messages"]
+    rows = [{"prompt": turns[:1], "completion": turns[1:]}, {"prompt": turns[:1], "completion": []}]
+    _, trainer = _policy_run(tmp_path, "GOLD", _teacher() if options else "base", rows, lmbda=1e-9,  # never drawn, but could be
+                             per_device_train_batch_size=1, dataset_order="sequential", **options)
+    losses = [entry["loss"] for entry in trainer.state.log_history if "loss" in entry]
+    assert losses[0] > 0 == losses[1]
+
+
 def test_iw_opd_off_policy_steps_skip_prompt_only_rows(tmp_path):
     rows = [{"messages": _ROWS[0]["messages"]}, {"messages": _ROWS[1]["messages"][:1]}]
     _, trainer = _policy_run(tmp_path, "IWOPD", "base", rows, distillation_objective="jsd", lmbda=0.0, beta=0.5,
