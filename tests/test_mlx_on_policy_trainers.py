@@ -190,6 +190,57 @@ def test_gold_config_checks():
         _validate_gold_config(config)
 
 
+@pytest.mark.parametrize("objective, server, drawn", [("jsd", True, True), ("jsd", False, False), ("iw_opd", True, False)])
+def test_iw_opd_batches_stay_as_drawn_where_micro_batches_are_averaged(objective, server, drawn):
+    from unsloth_zoo.mlx.trainer import MLXIWOPDConfig, MLXIWOPDTrainer
+
+    trainer = object.__new__(MLXIWOPDTrainer)
+    trainer.args = MLXIWOPDConfig(output_dir="o", distillation_objective=objective, use_teacher_server=server)
+    assert trainer._averages_micro_batches is drawn
+    if drawn:
+        from unsloth_zoo.mlx.trainer import _micro_batch_weighted
+        loss_fn = trainer._build_distillation_loss(None, SimpleNamespace(beta=0.5, loss_temperature=1.0), **dict.fromkeys((
+            "vocab_size", "batch_size", "resident_bytes", "system_bytes", "student_model", "teacher_policy")))
+        assert [_micro_batch_weighted(loss_fn, 0, mx.array(count), None, None)[1].item() for count in (3, 0)] == [1, 1]
+
+
+def test_iw_opd_scores_a_rollout_at_the_temperature_vllm_drew_it(monkeypatch):
+    from unsloth_zoo.mlx import iw_opd
+    from unsloth_zoo.mlx.trainer import MLXIWOPDConfig, MLXIWOPDTrainer
+
+    seen, trainer = [], object.__new__(MLXIWOPDTrainer)
+    monkeypatch.setattr(iw_opd, "build_iw_opd_loss_fn", lambda *args: seen.append((args[2], args[6] and args[6].temperature)))
+    for temperature, use_vllm in ((0.005, True), (0.7, True), (0.005, False)):
+        trainer.args = MLXIWOPDConfig(output_dir="o", use_teacher_server=True, teacher_model_server_url="http://t", use_vllm=use_vllm,
+                                      temperature=temperature)
+        trainer._build_distillation_loss(None, trainer._distillation_spec(), vocab_size=8, batch_size=1, resident_bytes=0,
+                                         system_bytes=1 << 40, student_model=None, teacher_policy=None)
+    assert seen == [(0.005, 0.01), (0.7, 0.7), (0.005, None)]
+
+
+@pytest.mark.filterwarnings("error")
+def test_vllm_engine_options_warn_only_when_set():
+    from unsloth_zoo.mlx import trainer as module, vllm_utils
+
+    for stem in ("Distillation", "GOLD", "IWOPD"):  # whose defaults differ
+        config = getattr(module, f"MLX{stem}Config")(output_dir="o", use_vllm=True)
+        with pytest.raises(ValueError, match="this model has none"):
+            vllm_utils.rollout_engine(None, config, stem)
+        config.vllm_gpu_memory_utilization = 0.5
+        with pytest.raises(UserWarning, match="vllm_gpu_memory_utilization.*no effect"):
+            vllm_utils.rollout_engine(None, config, stem)
+
+
+def test_gold_and_iw_opd_take_vllms_top_k():
+    from unsloth_zoo.mlx import trainer as module
+
+    for stem in ("GOLD", "IWOPD"):
+        trainer = object.__new__(getattr(module, f"MLX{stem}Trainer"))
+        for options, expected in (({"use_vllm": True, "top_k": -1}, None), ({"top_k": 5}, 5), ({"top_k": 0}, None)):
+            trainer.args = getattr(module, f"MLX{stem}Config")(output_dir="o", **options)
+            assert trainer._distillation_spec().sampling.top_k == expected
+
+
 def _cross_batch():
     """Two rows whose tokens end on different bytes: groups ([0, 1], [0]), ([2], [1]), ([3], [2, 3]) and ([0], [0, 1])."""
     rows = [gold.CrossRow([1, 2, 3, 4, 5, 6, 0], 2, [1, 3, 4, 6, 6], [7, 8, 9, 1, 2, 3, 9], 2, [3, 4, 5, 6, 6]),
@@ -315,3 +366,97 @@ def test_xtoken_reads_the_teacher_through_a_projection(tmp_path, hybrid, chunk_s
     loss, _, stats = scaled(student, *batch, view)
     report = scaled._unsloth_preference_report(stats.tolist())
     assert loss.item() == pytest.approx(2 * report["xtoken/ce_loss"], rel=1e-5) and report["xtoken/num_valid_pairs"] == 2
+
+
+class _Noisy(_Table):
+    def __call__(self, ids):
+        return super().__call__(ids) * (1.5 if self.training else 1.0)
+
+
+@pytest.mark.parametrize("top_k, noisy", [(0, False), (4, False), (4, True)])
+def test_iw_opd_weighs_each_tokens_gap_by_the_discrepancy_before_it(top_k, noisy):
+    from unsloth_zoo.mlx import iw_opd
+    from unsloth_zoo.mlx.grpo import GRPOSampling
+
+    student, teacher, batch = (_Noisy if noisy else _Table)(8, 0), _Table(8, 1), _batch(([1, 2, 3, 4, 5], 2), ([6, 7, 1, 2], 1))
+    teacher_of = distill.teacher_context(teacher, None)
+    loss_fn = iw_opd.build_iw_opd_loss_fn(
+        iw_opd.local_token_log_probs(teacher_of, None, 2.0, 2), None, 2.0, 0.5, 1e-8, 2,
+        GRPOSampling(max_tokens=4, temperature=2.0, top_k=top_k) if top_k else None, noisy)
+    spans, ids = [(0, range(1, 4)), (1, range(0, 3))], np.array(batch[0])
+    theirs = nn.log_softmax(teacher(batch[0]) / 2.0, axis=-1)
+
+    def reference(logits):
+        logs, parts = nn.log_softmax(logits / 2.0, axis=-1), []
+        quiet = nn.log_softmax(logits / (3.0 if noisy else 2.0), axis=-1)  # what the engine sampled from
+        for row, steps in spans:
+            own = [logs[row, k, ids[row, k + 1]] for k in steps]
+            held = [mx.stop_gradient(quiet[row, k, ids[row, k + 1]]).item() for k in steps]
+            if top_k:  # vLLM's log-probs are renormalized over the tokens kept
+                best = [np.sort(np.array(mx.stop_gradient(quiet[row, k])))[-top_k:] for k in steps]
+                held = [p - np.log(np.exp(b).sum()) if p >= b[0] else p for p, b in zip(held, best)]
+            gaps = [theirs[row, k, ids[row, k + 1]].item() - p for k, p in zip(steps, held)]
+            total, seen = sum(map(abs, gaps)), 0.0
+            for logp, gap in zip(own, gaps):
+                parts.append(-logp * gap * (1 + 0.5 * (1 - seen / total)))
+                seen += abs(gap)
+        return mx.stack(parts).mean()
+
+    _agree(loss_fn, reference, student, *batch, gold.GOLDView(None, True))
+    assert student.training
+    stats = loss_fn._unsloth_preference_report(loss_fn(student, *batch)[2].tolist())
+    assert stats["iw_opd/max_weight"] == pytest.approx(1.5) and 1 < stats["iw_opd/min_weight"] < 1.5
+
+
+@pytest.mark.parametrize("beta, argmax, tail", [(0.0, False, True), (0.5, False, True), (0.5, False, False), (1.0, True, True)])
+def test_iw_opd_jsd_objective_is_taken_over_a_sparse_support(beta, argmax, tail):
+    from unsloth_zoo.mlx import iw_opd
+
+    student, teacher, batch = _Table(8, 0), _Table(8, 1), _batch(([1, 2, 3, 4, 5], 2), ([6, 7, 1, 2], 1))
+    other, ids = nn.log_softmax(teacher(batch[0]), axis=-1), np.array(batch[0])
+
+    def reference(logits):
+        logs, parts = nn.log_softmax(logits, axis=-1), []
+        for row, k in ((0, 1), (0, 2), (0, 3), (1, 0), (1, 1), (1, 2)):
+            s, t = logs[row, k], other[row, k]
+            own = int(np.argmax(np.array(mx.stop_gradient(student(batch[0])[row, k])))) if argmax else int(ids[row, k + 1])
+            support = mx.array(sorted(({int(mx.argmax(t))} if beta < 1 else set()) | ({own} if beta > 0 else set())))
+            s, t = mx.exp(s[support]), mx.exp(t[support])
+            if tail:
+                s, t = (mx.concatenate([p, 1 - p.sum(keepdims=True)]) for p in (s, t))
+            else:
+                s, t = s / s.sum(), t / t.sum()
+            mix = beta * t + (1 - beta) * s if 0 < beta < 1 else None
+            if mix is None:
+                parts.append((t * mx.log(t / s)).sum() if beta == 0 else (s * mx.log(s / t)).sum())
+            else:
+                parts.append(beta * (t * mx.log(t / mix)).sum() + (1 - beta) * (s * mx.log(s / mix)).sum())
+        return mx.stack(parts).mean()
+
+    loss_fn = iw_opd.build_top_k_loss_fn(distill.teacher_context(teacher, None), None, None, 1.0, beta, 1, tail, argmax, 4)
+    _agree(loss_fn, reference, student, *batch)
+
+
+def test_iw_opd_rows_follow_trls_collator(monkeypatch):
+    from unsloth_zoo.mlx.iw_opd import iw_opd_row
+    from unsloth_zoo.mlx.trainer import MLXDistillationTrainer, MLXIWOPDConfig, MLXIWOPDTrainer
+
+    tokenizer = _tokenizer("the café and the naïve cat sat there", 280)
+    turns = [{"role": "user", "content": "the cat"}, {"role": "assistant", "content": "sat"}]
+    prompt, completion = iw_opd_row(tokenizer, turns, None, None)
+    assert (tokenizer.decode(prompt), tokenizer.decode(completion)) == ("u:the cat<eos>a:", "sat<eos>")
+    assert iw_opd_row(tokenizer, turns[:1], None, None) == (prompt, [])
+    assert iw_opd_row(tokenizer, turns, 4, 3) == (prompt[:3], completion[:1])
+    config = MLXIWOPDConfig(output_dir="o", max_seq_length=4)
+    with pytest.warns(UserWarning, match="almost no room"):
+        (row,) = object.__new__(MLXIWOPDTrainer)._distillation_dataset([{"messages": turns[:1]}], tokenizer, config)
+    assert row == {"input_ids": [*prompt[:3], tokenizer.eos_token_id], "labels": [-100] * 3 + [-101]}
+    tight = MLXIWOPDConfig(output_dir="o", max_seq_length=12, max_completion_length=9)
+    (roomy,) = object.__new__(MLXIWOPDTrainer)._distillation_dataset([{"messages": turns[:1]}], tokenizer, tight)
+    assert roomy["input_ids"] == [*prompt[:3], tokenizer.eos_token_id]  # 12 tokens hold the prompt and 9 more
+    trainer, empty = object.__new__(MLXIWOPDTrainer), {"messages": [turns[0], {"role": "assistant", "content": ""}]}
+    (answered,) = trainer._distillation_dataset([empty], tokenizer, config)  # an EOS alone, which is an answer
+    monkeypatch.setattr(MLXDistillationTrainer, "_distillation_batch_hook", lambda *_: None)
+    batch = mx.array([row["input_ids"], answered["input_ids"]]), None, mx.array([row["labels"], answered["labels"]])
+    (_, _, kept, _), _ = trainer._distillation_batch_hook(None, None)(batch, 0)
+    assert kept.tolist() == [[-100] * 4, [-100] * 3 + [tokenizer.eos_token_id]]
