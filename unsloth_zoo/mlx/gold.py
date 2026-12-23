@@ -24,6 +24,7 @@ from .distill import (
     teacher_context,
     token_log_probs,
 )
+from .distill_vision import ImagePrompts, row_images
 from .utils import _normalize_mlx_messages
 
 
@@ -47,7 +48,7 @@ def _chatml(example):
     return row
 
 
-def _sides(example):
+def _sides(example, is_vlm = False):
     """A row's (prompt, completion) before rendering: a prompt/completion pair, or its messages split at their last
     assistant turn; (None, None) without one."""
     example = _chatml(example)
@@ -56,7 +57,7 @@ def _sides(example):
     messages = example.get("messages")
     if messages is None:
         return None, None
-    messages = _normalize_mlx_messages(messages)
+    messages = _normalize_mlx_messages(messages, is_vlm = is_vlm)
     last = max((i for i, message in enumerate(messages) if message["role"] == "assistant"), default = None)
     return (None, None) if last is None else (messages[:last], [messages[last]])
 
@@ -109,6 +110,46 @@ def gold_row(tokenizer, example, max_length = None, text_field = "text"):
     return GoldRow(ids, cut, prompt, completion, [end - bound for _, end in offsets[cut:]])
 
 
+EMPTY_ANSWER = [{"role": "assistant", "content": [{"type": "text", "text": ""}]}]
+
+
+def image_row(example):
+    """``example`` as a prompt and a completion, with the images its messages hold."""
+    prompt, completion = _sides(example, is_vlm = True)
+    if prompt is None:
+        raise KeyError("GOLD on a vision student needs 'prompt' and 'completion', or messages ending with an assistant turn.")
+    return {**example, "prompt": prompt, "completion": completion}
+
+
+def image_gold_row(images, example, max_length = None):
+    """TRL's vision collator for one row: the prompt through the processor, the completion's text encoded after it, the
+    start kept over ``max_length``; ``completion`` is the message text without its template, which a cross-tokenizer
+    teacher reads."""
+    example = image_row(example)
+    prompt, completion, held = example["prompt"], example["completion"], row_images(example)
+    text, answer = images.render(example, prompt, completion)
+    ids = list(images.encode(text, held).ids)
+    written = [int(t) for t in images.tokenizer.encode(answer, add_special_tokens = False)]
+    written = written[:None if max_length is None else max(max_length - len(ids), 0)]
+    if not written and max_length is not None and len(ids) >= max_length:
+        raise ValueError(f"Unsloth: a GOLD image prompt of {len(ids)} tokens leaves no completion under max_length={max_length}.")
+    if isinstance(completion, list):
+        completion = "\n".join(filter(None, (_message_text(message) for message in completion)))
+    return GoldRow(ids + written, len(ids), text, completion, _byte_ends(images.tokenizer, written, _backend(images.tokenizer) is not None))
+
+
+def _message_text(message):
+    content = message.get("content") or ""
+    if isinstance(content, str):
+        return content
+    return "\n".join(part["text"] for part in content if part.get("type") == "text" and part.get("text"))
+
+
+def _byte_ends(tokenizer, ids, extended):
+    level = extended and _byte_level(_backend(tokenizer))
+    return np.cumsum([_piece_bytes(piece, level) for piece in tokenizer.convert_ids_to_tokens(ids)]).tolist()
+
+
 def _decode(tokenizer, ids):
     return tokenizer.decode(ids, skip_special_tokens = False, clean_up_tokenization_spaces = False)
 
@@ -152,10 +193,11 @@ class TeacherView(NamedTuple):
 
 
 class GOLDView(NamedTuple):
-    """A GOLD batch's fourth slot; ``on_policy`` is None in evaluation."""
+    """A GOLD batch's fourth slot; ``on_policy`` is None in evaluation, ``student`` a vision student's inputs."""
 
     teacher: object
     on_policy: bool | None
+    student: object = None
 
 
 def batch_rows(batch):
@@ -190,7 +232,8 @@ def build_gold_loss_fn(base):
     micro-batches."""
 
     def loss_fn(model, batch, lengths, labels = None, view = None):
-        given = {} if view is None or view.teacher is None else {"teacher_view": view.teacher}
+        given = {} if view is None else {"teacher_view": view.teacher, "vision": view.student}
+        given = {name: held for name, held in given.items() if held is not None}  # a server's loss takes neither
         loss, count = base(model, batch, lengths, labels, **given)[:2]
         return loss, count, _policy_stats(loss, view)
 
@@ -227,9 +270,10 @@ class CrossRow(NamedTuple):
     teacher_ends: list
 
 
-def cross_rows(batch, sampled, notes, tokenizer, teacher_tokenizer, extended):
+def cross_rows(batch, sampled, notes, tokenizer, teacher_tokenizer, extended, teacher_prompts = None):
     """The batch re-encoded for a teacher with its own tokenizer: the student's prompt and completion text, then the
-    teacher's EOS. ``notes`` carry a dataset row's (prompt, completion, byte ends); a sampled row's come from its ids."""
+    teacher's EOS. ``notes`` carry a dataset row's (prompt, completion, byte ends); a sampled row's come from its ids.
+    ``teacher_prompts`` are the prompts a vision teacher's processor already encoded."""
     out, eos = [], teacher_tokenizer.eos_token_id
     for index, (ids, cut) in enumerate(batch_rows(batch)):
         if not ids or not (sampled or notes[index]):
@@ -237,11 +281,10 @@ def cross_rows(batch, sampled, notes, tokenizer, teacher_tokenizer, extended):
             continue
         if sampled:
             prompt, completion = _decode(tokenizer, ids[:cut]), _decode(tokenizer, ids[cut:])
-            level = extended and _byte_level(_backend(tokenizer))
-            ends = np.cumsum([_piece_bytes(piece, level) for piece in tokenizer.convert_ids_to_tokens(ids[cut:])]).tolist()
+            ends = _byte_ends(tokenizer, ids[cut:], extended)
         else:
-            prompt, completion, ends = notes[index]
-        teacher = [int(t) for t in teacher_tokenizer.encode(prompt)]
+            prompt, completion, ends = notes[index][:3]
+        teacher = [int(t) for t in (teacher_prompts[index].ids if teacher_prompts else teacher_tokenizer.encode(prompt))]
         teacher = teacher[:-1] if teacher[-1:] == [eos] else teacher
         if extended:
             tokens, offsets = encode_with_byte_offsets(teacher_tokenizer, completion)
@@ -405,7 +448,7 @@ def build_uld_loss_fn(options, teacher_of, student_spec, teacher_spec, vocab_siz
     def loss_fn(model, batch, lengths, labels = None, view = None):
         plan = view.teacher
         teacher_rows, teacher_head = _frozen_rows(teacher_of, model, teacher_spec, plan.inputs)
-        rows = score_rows(model, student_spec, batch)
+        rows = score_rows(model, student_spec, batch if view.student is None else view.student)
 
         def score(logits, student_side, teacher_side):
             other = row_scores(teacher_rows[teacher_side.positions], teacher_head, teacher_spec)
@@ -601,7 +644,7 @@ def build_xtoken_loss_fn(options, path, teacher_of, student_spec, teacher_spec, 
     def loss_fn(model, batch, lengths, labels = None, view = None):
         plan, scale = view.teacher, options.temperature
         teacher_rows, teacher_head = _frozen_rows(teacher_of, model, teacher_spec, plan.inputs)
-        rows = score_rows(model, student_spec, batch)
+        rows = score_rows(model, student_spec, batch if view.student is None else view.student)
         top, entries = slice(options.teacher_vocab_size), None
         if not options.hybrid and plan.chunks:
             top, entries = restricted_projection(teacher_rows, teacher_head, plan.teacher_rows)
@@ -659,7 +702,7 @@ class CrossTokenizer:
     """GOLD's teacher with its own tokenizer: builds each batch's view and the loss that reads it."""
 
     def __init__(self, args, tokenizer, teacher_tokenizer, vocab_size, teacher_vocab_size):
-        self.tokenizer, self.teacher_tokenizer = tokenizer, teacher_tokenizer
+        self.tokenizer, self.teacher_tokenizer, self.processor, self.config = tokenizer, teacher_tokenizer, None, None
         self.vocab_sizes = vocab_size, teacher_vocab_size
         self.extended = bool(args.use_extended_uld) or args.xtoken_loss_type != "none"
         for side in (tokenizer, teacher_tokenizer) if self.extended else ():
@@ -691,11 +734,21 @@ class CrossTokenizer:
             matched_weight = args.uld_hybrid_matched_weight, unmatched_weight = args.uld_hybrid_unmatched_weight,
         )
 
-    def view(self, batch, sampled, notes):
-        rows = cross_rows(batch, sampled, notes, self.tokenizer, self.teacher_tokenizer, self.extended)
+    def view(self, batch, sampled, notes, sources = None, images = None):
+        """``images``, a vision student's, are read again through the teacher's processor from the rows in ``sources``."""
+        reader = prompts = None
+        if self.processor is not None and images is not None:
+            reader = ImagePrompts(self.processor, self.config)
+            prompts = [reader.encode(reader.render(row, _sides(row)[0]), image.images)
+                       for row, image in zip(sources, images)]
+        rows = cross_rows(batch, sampled, notes, self.tokenizer, self.teacher_tokenizer, self.extended, prompts)
         pad = getattr(self.teacher_tokenizer, "pad_token_id", None)
         build = xtoken_view if isinstance(self.options, XTokenOptions) else uld_view
-        return build(rows, batch[0].shape[1], self.options, 0 if pad is None else pad, self.chunk_size)
+        view = build(rows, batch[0].shape[1], self.options, 0 if pad is None else pad, self.chunk_size)
+        if reader is None:
+            return view
+        prompts = [prompt._replace(ids = prompt.ids[:row.teacher_cut]) for prompt, row in zip(prompts, rows)]
+        return view._replace(inputs = reader.batch(view.inputs, [(0, len(row.teacher_ids)) for row in rows], prompts))
 
     def loss(self, teacher, spec, vocab_size, batch_size, resident_bytes, system_bytes, student_model, teacher_policy):
         self.chunk_size = spec.chunk_size

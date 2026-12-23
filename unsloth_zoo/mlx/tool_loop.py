@@ -19,6 +19,8 @@
 import importlib.util
 import inspect
 
+from .utils import _normalize_mlx_messages, _row_has_images
+
 
 class ToolLoop:
     """Runs each completion's tool calls and samples again after their results, whose tokens are not trained on."""
@@ -48,6 +50,7 @@ class ToolLoop:
         if not is_chat_template_prefix_preserving(tokenizer):
             self.template_kwargs["chat_template"] = get_training_chat_template(tokenizer)
         self._named = {tool.__name__: tool for tool in tools}
+        self.vision = None  # a vision student's ImagePrompts
         self.calls = self.failures = 0  # since the caller last read them
 
     def _tool_calls(self, prompt, completion):
@@ -70,15 +73,18 @@ class ToolLoop:
             except Exception as error:  # the model reads what its call raised
                 self.failures += 1
                 result = {"error": str(error)}
-        return {"role": "tool", "name": name, "content": result if isinstance(result, list) else str(result)}
+        message = {"role": "tool", "name": name, "content": result if isinstance(result, list) else str(result)}
+        return _normalize_mlx_messages([message], is_vlm = True)[0] if _row_has_images(message["content"]) else message
 
-    def _suffix(self, messages):
+    def _suffix(self, messages, images):
+        """What tool messages add after an assistant turn, through the next generation prompt: (tokens, text)."""
         call = {"type": "function", "function": {"name": messages[0]["name"], "arguments": {}}}
         turn = [{"role": "user", "content": "dummy"}, {"role": "assistant", "content": "", "tool_calls": [call]}]
-        before, after = (
-            list(self.tokenizer.apply_chat_template(
-                part, add_generation_prompt = more, tokenize = True, return_dict = False, **self.template_kwargs))
-            for part, more in ((turn, False), (turn + messages, True)))
+        texts = [self.tokenizer.apply_chat_template(part, add_generation_prompt = more, tokenize = False, **self.template_kwargs)
+                 for part, more in ((turn, False), (turn + messages, True))]
+        before = list(self.tokenizer.encode(texts[0], add_special_tokens = False))
+        after = list(self.vision.encode(texts[1], images).ids if images
+                     else self.tokenizer.encode(texts[1], add_special_tokens = False))
         eos = self.tokenizer.eos_token_id
         if eos in before:  # a completion ends at its EOS, not at the newline a template writes after it
             end = len(before) - before[::-1].index(eos)
@@ -86,21 +92,34 @@ class ToolLoop:
                 before = before[:end]
         if after[:len(before)] != before:
             raise ValueError("Unexpected tokenization: the EOS-trimmed prefix IDs are not a prefix of the full IDs.")
-        return after[len(before):]
+        return after[len(before):], texts[1][len(texts[0]):]
 
-    def run(self, prompts, completions, generate, max_length):
+    def run(self, prompts, completions, generate, max_length, images = None):
         """(completions, masks) by row, extended by tool results (mask 0) and what ``generate({row: ids}, {row: budget},
-        turn)`` samples after them, within max_completion_length and max_length."""
+        turn)`` samples after them, within max_completion_length and max_length. ``images`` (each row's ImagePrompt) gain
+        those the tools return."""
         completions = {row: list(ids) for row, ids in completions.items()}
         masks, turn = {row: [1] * len(ids) for row, ids in completions.items()}, 0
         asked, pending = prompts, completions
         while self.max_iterations is None or turn < self.max_iterations:
             asked, called = {}, {row: self._tool_calls(asked[row], ids) for row, ids in pending.items()}
             for row, calls in called.items():
-                if calls:
-                    full = completions[row] + self._suffix([self._message(call) for call in calls])
-                    if len(full) <= self.max_completion_length and len(prompts[row]) + len(full) < max_length:
-                        asked[row] = prompts[row] + full
+                if not calls:
+                    continue
+                messages = [self._message(call) for call in calls]
+                parts = [part for message in messages if isinstance(message["content"], list)
+                         for part in message["content"] if isinstance(part, dict)]
+                if any(kind in str(part.get("type")) for part in parts for kind in ("audio", "video")):
+                    raise ValueError("Unsloth: a tool returned audio or video, which distillation does not take.")
+                shown = [part["image"] for part in parts if part.get("type") == "image"]
+                if shown and images is None:
+                    raise ValueError("Unsloth: a tool returned an image, which takes a vision student and a dataset with images.")
+                suffix, text = self._suffix(messages, shown)
+                full = completions[row] + suffix
+                if len(full) <= self.max_completion_length and len(prompts[row]) + len(full) < max_length:
+                    asked[row] = prompts[row] + full
+                    if images is not None:
+                        images[row] = self.vision.extended(images[row], asked[row], text, shown)
             if not asked:
                 break
             turn += 1

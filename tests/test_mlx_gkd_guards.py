@@ -552,6 +552,10 @@ def test_distillation_trainer_samples_every_prompt_at_its_temperature(monkeypatc
     trainer.args = MLXDistillationConfig(output_dir="/tmp/d", use_vllm=True, generation_kwargs={"n": 2})
     with pytest.raises(ValueError, match="n=1"):
         trainer._distillation_vllm_params("student")
+    monkeypatch.setattr(vllm_utils, "rollout_engine", None)  # a vision student asks for no engine
+    trainer._image_prompts = object()
+    with pytest.warns(UserWarning, match="samples on MLX"):
+        assert trainer._distillation_vllm_params("student") is None
     # TRL's completions/* metrics: one value per generation (the accumulation window in training, each batch in
     # evaluation), averaged over the log. Rows: EOS after 2 tokens, clipped at 3; here one row per micro-batch.
     trainer = MLXDistillationTrainer.__new__(MLXDistillationTrainer)
@@ -561,7 +565,7 @@ def test_distillation_trainer_samples_every_prompt_at_its_temperature(monkeypatc
     sampled = (mx.array([[1, 5, 7, 0], [1, 5, 6, 6]]), mx.array([[0, 3], [0, 4]]), mx.array([[-100, 5, 7, -100], [-100, 5, 6, 6]]))
     rows, trainer._global_step = [tuple(part[i:i + 1] for part in sampled) for i in (0, 1)], 0
     for mode in ("train", "eval"):
-        hook = trainer._distillation_batch_hook(lambda batch, visit: (batch, True), None, mode)
+        hook = trainer._distillation_batch_hook(lambda batch, *_: (batch, True), None, mode)
         for visit, row in enumerate(rows):
             hook(row, visit)
     assert trainer._pop_distillation_metrics("train") == {  # one window generated both rows
@@ -575,7 +579,7 @@ def test_distillation_trainer_samples_every_prompt_at_its_temperature(monkeypatc
     assert MLXDistillationTrainer._distillation_spec(types.SimpleNamespace(args=MLXDistillationConfig(
         output_dir=str(tmp_path), gkd_chunk_size=0))).chunk_size == 0
     trainer.args.log_completions = False  # recorded without log_completions too, as TRL does
-    hook = trainer._distillation_batch_hook(lambda batch, visit: (batch, True), None)
+    hook = trainer._distillation_batch_hook(lambda batch, *_: (batch, True), None)
     hook(rows[0], 2)
     trainer._global_step = 1  # the next window
     hook(rows[1], 3)
@@ -655,7 +659,7 @@ def test_async_distillation_follows_trls_config_and_teacher_wire(monkeypatch):
     monkeypatch.setattr(distill, "make_async_distillation_sampler", lambda sampler, *rest: sampler)
     trainer.args = MLXAsyncDistillationConfig(output_dir="/tmp/a", log_completions=True)
     trainer.model, trainer.tokenizer, trainer._global_step = None, types.SimpleNamespace(eos_token_id=7, pad_token_id=0), 0
-    hook = trainer._distillation_batch_hook(lambda batch, visit: (batch, True), {"a": None})
+    hook = trainer._distillation_batch_hook(lambda batch, *_: (batch, True), {"a": None})
     for trainer._global_step, (ids, end) in enumerate((([1, 5, 6, 6], 4), ([1, 5, 6, 0], 3))):  # two windows, both clipped
         hook((mx.array([ids]), mx.array([[0, end]]), mx.array([[-100, *ids[1:end], *[-100] * (4 - end)]])), trainer._global_step)
     assert trainer._pop_distillation_metrics("train") == {"completions/mean_length": 2.5, "completions/min_length": 2.0,

@@ -43,6 +43,7 @@ from .utils import (
     _RAW_INPUT_IDS_FOR_LABELS,
     _VIDEO_PART_TYPES,
     _VLM_POSITION_GENERATING_MODEL_TYPES,
+    _VLM_RAGGED_MEDIA_PAYLOAD_KEYS,
     _VLM_RELOCATABLE_SIDECAR_KEYS,
     _VLM_WIDTH_GENERATED_KEYS,
     _as_numpy_vlm_field,
@@ -523,10 +524,10 @@ _TEMPLATE_RESERVED_COLUMNS = frozenset((
 
 def _grpo_images(row):
     """A row's images as TRL 0.24 reads them; an image cell may hold one image or a list, as Unsloth allows."""
-    cell = row.get("images") if "images" in row else row.get("image")
-    if cell is None:
-        return ()
-    return tuple(cell) if isinstance(cell, (list, tuple)) else (cell,)
+    for cell in (row.get("images"), row.get("image")):  # concatenated datasets carry both columns, one of them empty
+        if cell is not None and not (isinstance(cell, (list, tuple)) and not cell):
+            return tuple(cell) if isinstance(cell, (list, tuple)) else (cell,)
+    return ()
 
 
 def _grpo_prompt_has_parts(row, part_types=_VIDEO_PART_TYPES):
@@ -551,16 +552,16 @@ def _grpo_videos(row, processor):
 
 
 def _trl_multimodal_messages(messages, num_images):
-    """TRL 0.24's ``prepare_multimodal_messages``, on a copy."""
+    """TRL's ``prepare_multimodal_messages``, on a copy."""
     structured, placed = [], False
     for message in messages:
         message = dict(message)
-        if message["role"] not in ("system", "user", "assistant"):
+        if message["role"] not in ("system", "user", "assistant", "tool"):
             raise ValueError(
                 f"Unsloth MLX GRPO: invalid role in message: {message['role']}. "
-                "Expected 'user', 'assistant', or 'system'."
+                "Expected 'user', 'assistant', 'system', or 'tool'."
             )
-        if isinstance(message["content"], str):
+        if isinstance(message.get("content"), str):
             parts = [{"type": "text", "text": message["content"]}]
             if message["role"] == "user" and not placed:
                 parts, placed = [{"type": "image"}] * num_images + parts, True
@@ -613,7 +614,10 @@ def _encode_grpo_prompt(tokenizer, row, processor=None, vision=False):
     if videos and (images or _grpo_prompt_has_parts(row, ("image", "image_url", "input_image"))):
         # Rollouts embed without explicit positions, so the Qwen embedders would encode only the images.
         raise ValueError("Unsloth MLX GRPO: a prompt cannot hold both images and clips yet, as on CUDA.")
-    images = (*images, *videos)
+    return _encode_grpo_text(tokenizer, text, (*images, *videos), processor)
+
+
+def _encode_grpo_text(tokenizer, text, images, processor):
     if not images:
         ids = encode_mlx_text(tokenizer, text, add_special_tokens=False)
         return tuple(int(token) for token in ids), text, images, None
@@ -628,10 +632,10 @@ def _encode_grpo_prompt(tokenizer, row, processor=None, vision=False):
     }
 
 
-def _grpo_vision_batch(processor, model_config, batch, lengths, media):
+def _grpo_vision_batch(processor, model_config, batch, lengths, media, image_token=None):
     """Packed rows as one vision batch from the processor's outputs for their media; token-aligned outputs are zero over
-    each completion as TRL extends token_type_ids; image-less rows still form a dict since some vision models take no
-    bare ids."""
+    each completion as TRL extends token_type_ids, except at an image_token a tool wrote there; image-less rows still
+    form a dict since some vision models take no bare ids."""
     outputs = {"input_ids": batch}
     if media is not None and any(images for _, images in media):
         # Some processors (falcon, deepseek_vl_v2) left-pad whatever side is asked for.
@@ -654,7 +658,10 @@ def _grpo_vision_batch(processor, model_config, batch, lengths, media):
         "attention_mask": (np.arange(width)[None, :] < lengths[:, 1:]).astype(np.int32),
     }
     for name, values in _vlm_token_aligned_sidecars(outputs, ids.shape).items():
-        inputs[name] = np.zeros(batch.shape, dtype=values.dtype)
+        causal = name == "token_type_ids" and _config_get(model_config, "model_type") == "paligemma"  # its 0 reads ahead
+        inputs[name] = np.full(batch.shape, int(causal), dtype=values.dtype)
+        if image_token is not None and (ids == image_token).any():
+            inputs[name][batch == image_token] = values[ids == image_token][0]
         for row, (prompt_length, _) in enumerate(lengths):
             inputs[name][row, :prompt_length] = values[row, :prompt_length]
     rebuilt = (
@@ -668,8 +675,8 @@ def _grpo_vision_batch(processor, model_config, batch, lengths, media):
         ):
             continue
         shape = getattr(value, "shape", None)
-        if key in _VLM_TOKEN_SPAN_KEYS or (
-            shape is not None and len(shape) >= 2 and tuple(shape[:2]) == ids.shape
+        if key in _VLM_TOKEN_SPAN_KEYS or (  # an image can have as many patches as the prompt has tokens
+            key not in _VLM_RAGGED_MEDIA_PAYLOAD_KEYS and shape is not None and len(shape) >= 2 and tuple(shape[:2]) == ids.shape
         ):
             raise NotImplementedError(
                 f"Unsloth MLX GRPO: {type(processor).__name__} returns {key!r} aligned "
