@@ -19570,15 +19570,17 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
     """Fuse LoRA and save an HF-style merged dir (sharded safetensors, config, tokenizer, card); dequantize=True writes
     fp16/bf16 for GGUF; quantize_unquantized is only set by merged_4bit, never inferred from dequantize=False
     (push_to_hub_merged's default, which must keep precision). The caller's model keeps its adapters and quantization."""
+    from . import repack
+
     refuse_released_vision(model, "saving")
-    if (repack := sys.modules.get(f"{__package__}.repack")) is not None:
+    with repack.conversion_lock:
         repack.restore_model(model)   # Fast Verify layouts are not a checkpoint format
-    model.eval()
-    try:
-        with _mlx_module_state_restored(list(model.modules()) if isinstance(model, nn.Module) else ()):
-            _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized)
-    finally:
-        mx.clear_cache()
+        model.eval()
+        try:
+            with _mlx_module_state_restored(list(model.modules()) if isinstance(model, nn.Module) else ()):
+                _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized)
+        finally:
+            mx.clear_cache()
 
 
 def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized):
