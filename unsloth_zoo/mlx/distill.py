@@ -71,7 +71,10 @@ def _jsd_per_position(student_logits, teacher_logits, beta, temperature):
     # Kept in float32: the mixture is a logaddexp of two near-equal terms that the outer combination then subtracts, which bf16 cannot resolve.
     student_log_probs = nn.log_softmax(student_logits.astype(mx.float32) / temperature, axis=-1)
     teacher_log_probs = nn.log_softmax(teacher_logits.astype(mx.float32) / temperature, axis=-1)
+    return _log_prob_divergence(student_log_probs, teacher_log_probs, beta)
 
+
+def _log_prob_divergence(student_log_probs, teacher_log_probs, beta):
     if beta == 0.0:
         per_token = _kl_divergence_log_target(student_log_probs, teacher_log_probs)
     elif beta == 1.0:
