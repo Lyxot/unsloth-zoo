@@ -208,6 +208,17 @@ def test_a_vllm_completion_is_kept_past_an_eos():
     assert all(list(row[-3:]) == tokens for row in plan._current.sequences)
 
 
+def test_qat_distill_refuses_the_quantized_student_as_its_teacher(tmp_path):
+    from unsloth_zoo.mlx.qat import parse_qat_distill
+    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
+
+    model = _lora_llama(vocab=300)
+    object.__setattr__(model, "_unsloth_qat_distill", parse_qat_distill({"teacher": "base"}))
+    config = MLXTrainingConfig(output_dir=str(tmp_path), max_steps=1, max_seq_length=48, report_to="none")
+    with pytest.raises(ValueError, match="its teacher is quantized"):
+        MLXTrainer(model, _tokenizer(_CORPUS, 280), [{"text": _CORPUS}] * 4, args=config).train()
+
+
 @pytest.mark.parametrize("kind", ["base", "ema"])
 def test_sdft_and_sdpo_train_from_the_model_itself(tmp_path, monkeypatch, kind):
     from unsloth_zoo.mlx.trainer import MLXSDFTTrainer

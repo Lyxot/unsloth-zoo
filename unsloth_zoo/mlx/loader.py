@@ -11594,12 +11594,15 @@ class FastMLXModel:
                 "Unsloth: loftq_config is not supported for MLX LoRA yet."
             )
         qat_scheme = kwargs.pop("qat_scheme", None)
+        qat_distill = kwargs.pop("qat_distill", None)
         if qat_scheme not in (None, False):
             # Before the full_finetuning early return, else QAT is silently dropped.
             from .qat import validate_mlx_qat_request
             validate_mlx_qat_request(
                 model, qat_scheme, lora_dropout=lora_dropout, use_dora=use_dora,
             )
+        from .qat import resolve_qat_distill
+        qat_distill = resolve_qat_distill(model, qat_distill, qat_scheme)
         if bias not in (None, False, "none"):
             print(
                 "Unsloth: bias is not supported for MLX LoRA yet - "
@@ -12200,6 +12203,8 @@ class FastMLXModel:
             if not qat_done:
                 # Text-only VLMs: only the validated language tower is simulated.
                 apply_mlx_qat(model.language_model if is_vlm else model)
+        # Not a tree child: the teacher may be a model.
+        object.__setattr__(model, "_unsloth_qat_distill", qat_distill)
 
         # Gradient checkpointing: "mlx"/True -> apply; False/"none" -> skip.
         if isinstance(use_gradient_checkpointing, str):

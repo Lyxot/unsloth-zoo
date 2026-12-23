@@ -666,3 +666,47 @@ def test_sdft_prompts_and_config_checks():
         assert grpo.cut_completion(tokens, "length", eos_id=(2,), pad_id=0, whole=True) == (tokens, truncated)
     rows = [{"prompt": "a", "source": "x"}, {"prompt": "b"}]  # no reward function reads the uneven column
     assert grpo.calculate_rewards([], rows, prompts=[], completions=[], completion_ids=[], trainer_state=None).shape == (2, 0)
+
+
+@pytest.mark.parametrize("candidate_k", [None, 3])
+def test_qat_distill_mixes_the_labels_with_a_tempered_divergence(candidate_k):
+    student, teacher, batch = _Table(8, 0), _Table(8, 1), _batch(([1, 2, 3, 4, 5], 2), ([6, 7, 1, 2], 1))
+    spec = _spec(beta=0.0, loss_temperature=2.0, ce_weight=0.4, candidate_k=candidate_k, chunk_size=2)
+    other = teacher(batch[0]) / 2.0
+
+    def reference(logits):
+        logs, parts = nn.log_softmax(logits, axis=-1), []
+        for row, k in ((0, 1), (0, 2), (0, 3), (1, 0), (1, 1), (1, 2)):
+            top = mx.argsort(-other[row, k])[:candidate_k or 8]
+            s, t = nn.log_softmax(logits[row, k][top] / 2.0), nn.log_softmax(other[row, k][top])
+            parts.append(-0.4 * logs[row, k, batch[0][row, k + 1]] + 0.6 * (mx.exp(t) * (t - s)).sum())
+        return mx.stack(parts).mean()
+
+    _agree(_gkd_loss(teacher, spec, 8), reference, student, *batch)
+
+
+def test_qat_distill_config_and_teacher(monkeypatch, tmp_path):
+    from unsloth_zoo.mlx.qat import check_qat_teacher, parse_qat_distill, resolve_qat_distill
+
+    dense, mixed = (nn.Sequential(nn.Linear(64, 64), nn.Embedding(8, 64)) for _ in range(2))
+    nn.quantize(mixed, class_predicate=lambda path, _: path.endswith("1"))
+    check_qat_teacher(dense)
+    for quantized in (mixed, None):
+        with pytest.raises(ValueError, match="its teacher is quantized"):
+            check_qat_teacher(quantized)
+
+    monkeypatch.delenv("UNSLOTH_QAT_DISTILL", raising=False)
+    assert parse_qat_distill(None) is None and parse_qat_distill(0.5)["coef"] == 0.5 and parse_qat_distill({"candidate_k": "8"})["candidate_k"] == 8
+    monkeypatch.setenv("UNSLOTH_QAT_DISTILL", "coef=0.4,candidate_k=8")
+    assert {k: parse_qat_distill(None)[k] for k in ("coef", "candidate_k", "beta")} == {"coef": 0.4, "candidate_k": 8, "beta": 0.0}
+    for bad in ({"coef": 2.0}, {"temperature": 0.0}, {"candidate_k": 1.5}, {"nope": 1}):
+        with pytest.raises((TypeError, ValueError)):
+            parse_qat_distill(bad)
+    (tmp_path / "config.json").write_text("{}")
+    model = SimpleNamespace(_src_path=str(tmp_path), _unsloth_quantized_source="runtime")
+    assert resolve_qat_distill(model, True, "int4")["teacher"] == str(tmp_path)
+    (tmp_path / "config.json").write_text('{"quantization": {"bits": 4}}')
+    assert resolve_qat_distill(model, 0.0, "int4") is None
+    for given, scheme, match in ((True, "int4", "16-bit weights"), (True, None, "pass qat_scheme too")):
+        with pytest.raises(ValueError, match=match):
+            resolve_qat_distill(model, given, scheme)

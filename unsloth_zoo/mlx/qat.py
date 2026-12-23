@@ -16,10 +16,86 @@
 
 """MLX LoRA QAT: forward is quantize(dequantize(W) + BA), what merged_4bit saves (unlike torchao, which fake-quantizes W only), with a straight-through gradient."""
 
+import contextlib
+import json
+import math
+import os
+
 _SCHEME_BITS = {"auto": None, "int4": 4, "int8": 8}
 _QAT_FLAG = "_unsloth_mlx_qat_active"
 _QAT_CLASSES = {}
 _STE_QMM = {}
+_DISTILL_DEFAULTS = {"coef": 1.0, "beta": 0.0, "temperature": 1.0, "candidate_k": None, "teacher": None}
+
+
+def parse_qat_distill(value):
+    """CUDA Unsloth's qat_distill (None reads UNSLOTH_QAT_DISTILL): False, True, a coef, or a dict of coef, beta,
+    temperature and candidate_k. MLX adds teacher: the 16-bit model or its path, for a pre-quantized checkpoint."""
+    if value is None:
+        text = os.environ.get("UNSLOTH_QAT_DISTILL", "").strip().lower()
+        if text in ("", "0", "false", "off", "no"):
+            return None
+        if "=" in text:
+            value = {k.strip(): float(v) for k, _, v in (part.partition("=") for part in text.split(","))}
+        else:
+            value = True if text in ("1", "true", "on", "yes") else float(text)
+    if value is False:
+        return None
+    if value is True:
+        value = {}
+    elif isinstance(value, (int, float)):
+        value = {"coef": value}
+    elif not isinstance(value, dict):
+        raise TypeError(f"Unsloth: qat_distill must be a float, bool or dict, got {type(value).__name__}.")
+    unknown = sorted(set(value) - set(_DISTILL_DEFAULTS))
+    if unknown:
+        raise ValueError(f"Unsloth: qat_distill has unknown keys {unknown}; use {', '.join(_DISTILL_DEFAULTS)}.")
+    config = {**_DISTILL_DEFAULTS, **value}
+    for key in ("coef", "beta"):
+        config[key] = float(config[key])
+        if not 0.0 <= config[key] <= 1.0:
+            raise ValueError(f"Unsloth: qat_distill {key} must be in [0, 1], got {config[key]}.")
+    config["temperature"] = float(config["temperature"])
+    if not 0.0 < config["temperature"] < math.inf:
+        raise ValueError(f"Unsloth: qat_distill temperature must be finite and > 0, got {config['temperature']}.")
+    k = config["candidate_k"]
+    if k is not None:
+        if isinstance(k, bool) or not float(k).is_integer() or float(k) < 1:
+            raise ValueError(f"Unsloth: qat_distill candidate_k must be a positive integer, got {k!r}.")
+        config["candidate_k"] = int(float(k))
+    return config
+
+
+def resolve_qat_distill(model, value, qat_scheme):
+    """The parsed config with its teacher filled in, or None: the checkpoint the student was quantized from while
+    loading. The student's own base is already quantized, so unlike on CUDA it cannot be the 16-bit teacher."""
+    if qat_scheme in (None, False):
+        if value in (None, False):
+            return None
+        raise ValueError("Unsloth: qat_distill distills a QAT model from its 16-bit base; pass qat_scheme too.")
+    config = parse_qat_distill(value)
+    if config is None or not config["coef"]:
+        return None
+    if config["teacher"] is not None:
+        return config
+    source = getattr(model, "_src_path", None)
+    if getattr(model, "_unsloth_quantized_source", None) == "runtime" and source is not None:
+        with contextlib.suppress(OSError, ValueError), open(os.path.join(source, "config.json")) as file:
+            saved = json.load(file)
+            if not (saved.get("quantization") or saved.get("quantization_config")):
+                return {**config, "teacher": str(source)}
+    raise ValueError(
+        "Unsloth: qat_distill needs the 16-bit weights as the teacher, but this model was loaded from a quantized "
+        "checkpoint. Load the 16-bit repo with load_in_4bit=True, or name it: qat_distill={'teacher': 'org/model'}.")
+
+
+def check_qat_teacher(teacher):
+    """Refuse a quantized ``teacher``; None is the student's own base, which is quantized too."""
+    if teacher is None or any(hasattr(module, "bits") for module in teacher.modules()):
+        raise ValueError(
+            "Unsloth: qat_distill needs the 16-bit weights as the teacher, but its teacher is quantized ('base' is the "
+            "quantized student without its adapters). Name the 16-bit repo, or distill from any other model with "
+            "SFTConfig(teacher_model_name_or_path=...).")
 
 
 def _quantization_grid(module):
