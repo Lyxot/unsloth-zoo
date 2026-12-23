@@ -190,14 +190,14 @@ def build_gold_loss_fn(base):
     micro-batches."""
 
     def loss_fn(model, batch, lengths, labels = None, view = None):
-        loss, count = base(model, batch, lengths, labels, teacher_view = None if view is None else view.teacher)[:2]
+        given = {} if view is None or view.teacher is None else {"teacher_view": view.teacher}
+        loss, count = base(model, batch, lengths, labels, **given)[:2]
         return loss, count, _policy_stats(loss, view)
 
+    loss_fn.__dict__.update(base.__dict__)
     loss_fn._unsloth_preference_metrics = _POLICY_METRICS
     loss_fn._unsloth_preference_stats_width = 4
     loss_fn._unsloth_preference_report = _policy_report
-    loss_fn._unsloth_gkd = True
-    loss_fn._unsloth_gkd_hidden_route = base._unsloth_gkd_hidden_route
     return loss_fn
 
 

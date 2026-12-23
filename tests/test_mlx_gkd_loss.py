@@ -302,7 +302,7 @@ def _teacher_server(answers, temperature, top_k):
 @pytest.mark.parametrize("beta, top_k, tail", [(0.0, VOCAB, False), (0.0, VOCAB, True), (0.0, 7, True), (0.5, 1, True), (1.0, 1, True)])
 def test_server_distillation_matches_trls_sparse_divergence(monkeypatch, beta, top_k, tail):
     from types import SimpleNamespace
-    from unsloth_zoo.mlx import distill
+    from unsloth_zoo.mlx import distill, gold
     from unsloth_zoo.mlx.trainer import MLXServerDistillationTrainer
 
     student, teacher = _new_student(), _new_student()
@@ -323,6 +323,8 @@ def test_server_distillation_matches_trls_sparse_divergence(monkeypatch, beta, t
             with pytest.raises(ValueError, match="actual-token"):
                 distill.build_server_distillation_loss_fn(short, spec, top_k, tail)(student, ids, lengths, labels)
         loss, count = fn(student, ids, lengths, labels)
+        wrapped = gold.build_gold_loss_fn(fn)(student, ids, lengths, labels, gold.GOLDView(None, True))  # as IW-OPD runs it
+        assert wrapped[0].item() == loss.item()
         weigh = __import__("unsloth_zoo.mlx.trainer", fromlist=["_"])._micro_batch_weighted  # each micro-batch's mean once
         assert weigh(fn, loss, count, None, None)[1].item() == 1 and weigh(lambda: 0, loss, count, None, None)[1] is count
         grads = nn.value_and_grad(student, lambda m: fn(m, ids, lengths, labels)[0])(student)[1]
@@ -433,6 +435,7 @@ def test_async_distillation_routes_rows_and_bounds_sub_batches(monkeypatch, caps
     with pytest.raises(RuntimeError, match="staged teacher token"):
         run(None, labels.at[1, 13].add(-100 - labels[1, 13]))  # row 1's staged token cut off
     loss, count, stats = fn(student, *run(5))  # every row over the budget: dropped, and nothing trains
+    assert MLXAsyncDistillationTrainer._trains_empty_batches
     assert (loss.item(), count.item(), stats[4].item()) == (0, 0, 4)
     report = fn._unsloth_preference_report(fn._unsloth_micro_batch_stats(None, sum(fn(student, *part)[2] for part in run(20))).tolist())  # drops 2
     assert report["batch/dropped_oversize_count"] == 2 and report["teacher/a/token_frac"] + report["teacher/b/token_frac"] == pytest.approx(1)

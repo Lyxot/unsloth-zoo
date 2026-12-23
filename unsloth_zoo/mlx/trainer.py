@@ -2202,6 +2202,54 @@ class MLXGOLDConfig(MLXTrainingConfig):
     wandb_log_unique_prompts: bool = field(default=True, kw_only=True)
 
 
+@dataclass(init=False)
+class MLXIWOPDConfig(MLXTrainingConfig):
+    """TRL's IWOPDConfig: each sampled token is trained on its importance-weighted teacher/student log-ratio
+    (distillation_objective="iw_opd"), or the generalized JSD over loss_top_k tokens ("jsd")."""
+
+    learning_rate: float = field(default=1e-6, kw_only=True)
+    max_length: int | None = field(default=1024, kw_only=True)
+    model_init_kwargs: dict | str | None = field(default=None, kw_only=True)
+    trust_remote_code: bool = field(default=False, kw_only=True)
+    temperature: float = field(default=1.0, kw_only=True)
+    top_p: float = field(default=0.95, kw_only=True)
+    top_k: int = field(default=0, kw_only=True)
+    lmbda: float = field(default=1.0, kw_only=True)
+    beta: float = field(default=1.0, kw_only=True)
+    distillation_objective: str = field(default="iw_opd", kw_only=True)
+    iw_opd_gamma: float = field(default=0.5, kw_only=True)
+    iw_opd_epsilon: float = field(default=1e-8, kw_only=True)
+    reverse_kl_top_1_mode: str = field(default="sampled", kw_only=True)
+    max_completion_length: int = field(default=512, kw_only=True)
+    max_prompt_length: int | None = field(default=None, kw_only=True)
+    disable_dropout: bool = field(default=True, kw_only=True)
+    teacher_model_revision: str | None = field(default=None, kw_only=True)
+    teacher_model_init_kwargs: dict | str | None = field(default=None, kw_only=True)
+    use_teacher_server: bool = field(default=False, kw_only=True)
+    teacher_model_server_url: str | None = field(default=None, kw_only=True)
+    loss_top_k: int = field(default=1, kw_only=True)
+    loss_add_tail: bool = field(default=True, kw_only=True)
+    num_generations: int = field(default=1, kw_only=True)
+    generation_batch_size: int | None = field(default=None, kw_only=True)
+    use_vllm: bool = field(default=False, kw_only=True)
+    vllm_mode: str = field(default="colocate", kw_only=True)
+    vllm_server_base_url: str | None = field(default=None, kw_only=True)
+    vllm_server_host: str = field(default="0.0.0.0", kw_only=True)
+    vllm_server_port: int = field(default=8001, kw_only=True)
+    vllm_server_timeout: float = field(default=240.0, kw_only=True)
+    vllm_group_port: int = field(default=51216, kw_only=True)
+    vllm_gpu_memory_utilization: float = field(default=0.3, kw_only=True)
+    vllm_tensor_parallel_size: int = field(default=1, kw_only=True)
+    vllm_max_model_length: int | None = field(default=None, kw_only=True)
+    vllm_model_impl: str = field(default="vllm", kw_only=True)
+    vllm_structured_outputs_regex: str | None = field(default=None, kw_only=True)
+    vllm_sync_frequency: int = field(default=1, kw_only=True)
+    vllm_enable_sleep_mode: bool = field(default=False, kw_only=True)
+    log_completions: bool = field(default=False, kw_only=True)
+    log_completions_steps: int = field(default=100, kw_only=True)
+    num_completions_to_print: int | None = field(default=None, kw_only=True)
+
+
 def _shape_guard_report(
     action,
     reason,
@@ -9204,7 +9252,7 @@ class MLXTrainer:
                 batches.keep_old_logps(scheduled_index, _step_logps)
             global_toks = self._distributed_all_sum(supervised_toks, stream=mx.cpu)
             mx.eval(global_toks)
-            if int(global_toks.item()) == 0:
+            if int(global_toks.item()) == 0 and not self._trains_empty_batches:
                 raise ValueError(
                     "Unsloth MLX: a training batch produced zero supervised "
                     "tokens after masking/truncation. Increase max_seq_length, "
@@ -9695,6 +9743,8 @@ class MLXTrainer:
 
     def _distillation_vllm_params(self, model):
         return None
+
+    _trains_empty_batches = False  # True: a batch without a supervised token is a zero loss, not an error
 
     def _skip_batch(self, batch_iter):
         batch, notes = next(batch_iter), getattr(self, "_row_notes", None)
@@ -11033,10 +11083,19 @@ class MLXDistillationTrainer(MLXGKDTrainer):
 
     config_class = MLXDistillationConfig
 
-    def __init__(self, *args, tools=None, **kwargs):
+    def __init__(self, model, tokenizer, train_dataset=None, *args, tools=None, **kwargs):
         if tools:
             raise NotImplementedError("Unsloth MLX: DistillationTrainer tools are not supported yet.")
-        super().__init__(*args, **kwargs)
+        config = kwargs.get("args", args[5] if len(args) > 5 else None)
+        if config is not None and not isinstance(config, self.config_class):
+            raise TypeError(f"{type(self).__name__} requires {self.config_class.__name__}.")
+        copies = int(getattr(config, "num_generations", 1))
+        super().__init__(model, tokenizer, _repeated_rows(train_dataset, copies), *args, **kwargs)
+        if copies > 1 and self.args.lmbda < 1.0:
+            warnings.warn(
+                f"num_generations={copies} with lmbda={self.args.lmbda} means off-policy batches include {copies} copies "
+                "of each sample; consider lmbda=1.0 when num_generations > 1.", UserWarning, stacklevel=2,
+            )
 
     def _distillation_dataset(self, dataset, tokenizer, args):
         return _warn_prompt_room(_distillation_prompt_rows(
@@ -11177,7 +11236,8 @@ def _micro_batch_weighted(loss_fn, loss, toks, stats, grad):
     if reduce is not None:
         stats = reduce(toks, stats)
     if getattr(loss_fn, "_unsloth_micro_batch_mean", False):
-        toks = (toks > 0).astype(toks.dtype)
+        counts_empty = getattr(loss_fn, "_unsloth_counts_empty_batches", False)
+        toks = mx.ones_like(toks) if counts_empty else (toks > 0).astype(toks.dtype)
     return loss, toks, stats, grad
 
 
@@ -11274,6 +11334,7 @@ class MLXAsyncDistillationTrainer(MLXDistillationTrainer):
 
     config_class = MLXAsyncDistillationConfig
     _averages_micro_batches = property(lambda self: not self._unsloth_ga_token_mean)
+    _trains_empty_batches = True  # every rollout of a step may exceed token_budget
     _saves_completion_rows = False  # TRL's Async prints samples and writes no parquet
     _pools_completion_metrics = True
 
@@ -11397,26 +11458,14 @@ def _gold_crosses(args):
     return args.use_uld_loss or args.xtoken_loss_type != "none"
 
 
-def _validate_gold_config(args):
-    """GOLDConfig's own checks, in TRL's words; fills generation_batch_size."""
+def _validate_mixed_policy_config(args):
+    """The checks GOLDConfig and IWOPDConfig share, in TRL's words; fills generation_batch_size."""
     if args.vllm_sync_frequency != 1:
         warnings.warn("Unsloth MLX: rollouts sample with the live weights; vllm_sync_frequency has no effect.", stacklevel=3)
     if not 0.0 <= args.lmbda <= 1.0:
         raise ValueError("lmbda must be in the range [0.0, 1.0].")
     if not 0.0 <= args.beta <= 1.0:
         raise ValueError("beta must be in the range [0.0, 1.0].")
-    if args.use_privileged_context:
-        for broken, message in (
-            (args.lmbda > 0, "requires `lmbda=0` (off-policy training only)."),
-            (args.seq_kd, "cannot be combined with `seq_kd=True`."),
-            (args.use_uld_loss, "cannot be combined with `use_uld_loss=True`."),
-            (args.xtoken_loss_type != "none", "cannot be combined with X-Token KD."),
-            (args.packing, "does not support packing."),
-        ):
-            if broken:
-                raise ValueError(f"`use_privileged_context=True` {message}")
-        if args.teacher_prompt_template is not None and "{prompt}" not in args.teacher_prompt_template:
-            raise ValueError("`teacher_prompt_template` must contain the `{prompt}` placeholder.")
     if args.max_length is not None and args.max_completion_length >= args.max_length:
         raise ValueError(
             f"max_completion_length ({args.max_completion_length}) must be smaller than max_length ({args.max_length}) "
@@ -11434,6 +11483,23 @@ def _validate_gold_config(args):
             f"{args.generation_batch_size} * {args.num_generations} != {args.per_device_train_batch_size} * "
             f"{args.gradient_accumulation_steps}."
         )
+
+
+def _validate_gold_config(args):
+    """GOLDConfig's own checks, in TRL's words."""
+    _validate_mixed_policy_config(args)
+    if args.use_privileged_context:
+        for broken, message in (
+            (args.lmbda > 0, "requires `lmbda=0` (off-policy training only)."),
+            (args.seq_kd, "cannot be combined with `seq_kd=True`."),
+            (args.use_uld_loss, "cannot be combined with `use_uld_loss=True`."),
+            (args.xtoken_loss_type != "none", "cannot be combined with X-Token KD."),
+            (args.packing, "does not support packing."),
+        ):
+            if broken:
+                raise ValueError(f"`use_privileged_context=True` {message}")
+        if args.teacher_prompt_template is not None and "{prompt}" not in args.teacher_prompt_template:
+            raise ValueError("`teacher_prompt_template` must contain the `{prompt}` placeholder.")
     if args.use_uld_loss:
         for name in ("uld_crossentropy_weight", "uld_distillation_weight"):
             if getattr(args, name) < 0:
@@ -11492,20 +11558,11 @@ class MLXGOLDTrainer(MLXDistillationTrainer):
     _averages_micro_batches = property(lambda self: _gold_crosses(self.args))
     _saves_completion_parquet = False
 
-    def __init__(self, model, tokenizer, train_dataset=None, *args, **kwargs):
+    def __init__(self, *args, **kwargs):
         from .distill import RowNotes
 
-        config = kwargs.get("args", args[5] if len(args) > 5 else None)
-        if config is not None and not isinstance(config, self.config_class):
-            raise TypeError(f"{type(self).__name__} requires {self.config_class.__name__}.")
-        copies = 1 if config is None else int(config.num_generations)
         self._row_notes = RowNotes()
-        super().__init__(model, tokenizer, _repeated_rows(train_dataset, copies), *args, **kwargs)
-        if copies > 1 and self.args.lmbda < 1.0:
-            warnings.warn(
-                f"num_generations={copies} with lmbda={self.args.lmbda} means off-policy batches include {copies} copies "
-                "of each sample; consider lmbda=1.0 when num_generations > 1.", UserWarning, stacklevel=2,
-            )
+        super().__init__(*args, **kwargs)
 
     def _distillation_dataset(self, dataset, tokenizer, args):
         from .gold import gold_row, privileged_prompt_ids
@@ -11608,6 +11665,176 @@ class MLXGOLDTrainer(MLXDistillationTrainer):
         if self._gold_cross is not None:
             return self._gold_cross.loss(teacher, spec, **options)
         return build_gold_loss_fn(super()._build_distillation_loss(teacher, spec, **options))
+
+
+_NO_COMPLETION = -101  # the label of a prompt-only row's one marker token
+
+
+class MLXIWOPDTrainer(MLXDistillationTrainer):
+    """TRL's IWOPDTrainer on ``messages`` rows: the teacher is a model, "base", or with use_teacher_server the vLLM server
+    at teacher_model_server_url."""
+
+    config_class = MLXIWOPDConfig
+    _averages_micro_batches = property(lambda self: self.args.use_teacher_server and self.args.distillation_objective == "jsd")
+    _trains_empty_batches = True  # an off-policy step of prompt-only rows
+    _saves_completion_parquet = False
+
+    def __init__(self, *args, teacher_model=None, **kwargs):
+        config = kwargs.get("args", args[8] if len(args) > 8 else None)
+        if getattr(config, "use_teacher_server", False):  # which, as in TRL, replaces a teacher_model
+            teacher_model = config.teacher_model_server_url or ""
+        super().__init__(*args, teacher_model=teacher_model, **kwargs)
+
+    def _distillation_dataset(self, dataset, tokenizer, args):
+        from .iw_opd import iw_opd_row
+
+        limit = min((n for n in (args.max_length, args.max_seq_length) if n), default=None)
+        room = args.max_prompt_length
+        if room is None and args.max_length:
+            # a tighter max_seq_length leaves the completion its length too
+            room = (limit if limit > args.max_completion_length else args.max_length) - args.max_completion_length
+        most = args.max_seq_length - 1  # a longer prompt has no room for its marker, and its row would be dropped
+        room = most if room is None else min(room, most)
+        if most < args.max_completion_length:
+            warnings.warn(f"Unsloth: max_seq_length={args.max_seq_length} leaves a long prompt almost no room to sample; "
+                          f"raise it above max_completion_length={args.max_completion_length}.", stacklevel=3)
+        marker = int(tokenizer.eos_token_id)
+
+        def encode(row):
+            _refuse_images(row)
+            prompt, completion = iw_opd_row(tokenizer, row["messages"], limit, room)
+            if not completion:  # a prompt-only row, which a sampled completion replaces
+                return {"input_ids": [*prompt, marker], "labels": [-100] * len(prompt) + [_NO_COMPLETION]}
+            return {"input_ids": prompt + completion, "labels": [-100] * len(prompt) + completion}
+
+        return _encoded_rows(dataset, encode)
+
+    def _distillation_spec(self):
+        from .distill import GKDSpec
+        from .grpo import GRPOSampling
+
+        args = self.args
+        _validate_mixed_policy_config(args)
+        weighted, argmax = args.distillation_objective == "iw_opd", args.reverse_kl_top_1_mode == "argmax"
+        url = args.teacher_model_server_url
+        for broken, message in (
+            (args.distillation_objective not in ("jsd", "iw_opd"), "distillation_objective must be one of: 'jsd', 'iw_opd'"),
+            (args.iw_opd_gamma < 0, "iw_opd_gamma must be non-negative."),
+            (args.iw_opd_epsilon <= 0, "iw_opd_epsilon must be positive."),
+            (args.temperature <= 0, "temperature must be positive."),
+            (args.reverse_kl_top_1_mode not in ("sampled", "argmax"),
+             "reverse_kl_top_1_mode must be one of: 'sampled', 'argmax'"),
+            (weighted and args.lmbda != 1.0, "distillation_objective='iw_opd' requires lmbda=1.0."),
+            (weighted and argmax, "distillation_objective='iw_opd' requires reverse_kl_top_1_mode='sampled'."),
+            (weighted and args.use_vllm and args.vllm_sync_frequency != 1,
+             "distillation_objective='iw_opd' with use_vllm=True requires vllm_sync_frequency=1."),
+            (args.use_teacher_server and not (isinstance(url, str) and url.strip()),
+             "teacher_model_server_url must be set when use_teacher_server=True."),
+            (args.use_teacher_server and argmax,
+             "reverse_kl_top_1_mode='argmax' is not supported with use_teacher_server=True: the server cannot score "
+             "arbitrary student-selected tokens."),
+            (args.use_teacher_server and args.beta == 0 and args.loss_top_k < 1,
+             f"loss_top_k must be positive with use_teacher_server=True and beta=0 (got {args.loss_top_k})."),
+            (args.use_teacher_server and args.beta > 0 and args.loss_top_k != 1,
+             f"loss_top_k must be 1 with use_teacher_server=True and beta>0 (got {args.loss_top_k})."),
+        ):
+            if broken:
+                raise ValueError(message)
+        return GKDSpec(
+            beta=float(args.beta), loss_temperature=float(args.temperature), lmbda=float(args.lmbda),
+            sampling=GRPOSampling(max_tokens=int(args.max_completion_length), temperature=float(args.temperature),
+                                  top_p=float(args.top_p), top_k=_vllm_top_k(args)),
+            chunk_size=_gkd_chunk_size(args), skip_memory_preflight=bool(args.gkd_skip_memory_preflight),
+            max_seq_length=int(args.max_seq_length), seed=int(args.seed or 0),
+        )
+
+    def _distillation_samples_at_eval(self):
+        return False
+
+    def _logs_completions_at(self, step):
+        return step % self.args.log_completions_steps == 0
+
+    def _distillation_batch_hook(self, sampler, teacher, mode="train"):
+        from .gold import GOLDView
+
+        sampler = super()._distillation_batch_hook(sampler, teacher, mode)
+
+        def hook(batch, visit):  # always an eager step: the loss reads the labels
+            batch, sampled = (batch, False) if sampler is None else sampler(batch, visit)
+            ids, lengths, labels = batch[:3]
+            if not sampled:
+                labels = mx.where(labels == _NO_COMPLETION, -100, labels)
+            if mode == "train":
+                self._record_lengths(np.array(labels), sampled)
+            return (ids, lengths, labels, GOLDView(None, sampled if mode == "train" else None)), True
+
+        return hook
+
+    def _recorded_sampler(self, sampler, mode):
+        return super()._recorded_sampler(sampler, mode) if self.args.log_completions else sampler
+
+    def _save_distillation_completions(self, step, completions):
+        super()._save_distillation_completions(step, completions)
+        self._distillation_completions.clear()  # a later off-policy step has none to log
+
+    def _record_completion_metrics(self, *_):
+        pass  # _record_lengths counts them
+
+    def _record_lengths(self, labels, sampled):
+        sizes, policy = (labels != -100).sum(1), "on_policy" if sampled else "off_policy"
+        values = {f"{policy}_{name}_length": getattr(sizes, name)() for name in ("mean", "max", "min")}
+        if sampled:  # TRL counts a completion that ends right at the cap too
+            values["truncated_fraction"] = (sizes >= self.args.max_completion_length).mean()
+        self._lengths = getattr(self, "_lengths", None) or {}
+        for name, value in values.items():
+            self._lengths.setdefault(f"completions/{name}", []).append(float(value))
+
+    def _pop_distillation_metrics(self, mode):
+        """TRL IW-OPD's completion metrics, which only training has."""
+        super()._pop_distillation_metrics(mode)
+        if mode != "train":
+            return {}
+        series, self._lengths = getattr(self, "_lengths", None) or {}, None
+        return {name: sum(values) / len(values) for name, values in series.items()}
+
+    def _resolve_distillation_teacher(self, model):
+        if not self.args.use_teacher_server:
+            return super()._resolve_distillation_teacher(model)
+        return MLXServerDistillationTrainer._resolve_distillation_teacher(self, model)
+
+    def _build_distillation_loss(self, teacher, spec, *, vocab_size, batch_size, resident_bytes, system_bytes,
+                                 student_model, teacher_policy):
+        from . import iw_opd
+        from .distill import _gkd_head_spec, build_server_distillation_loss_fn, preflight_memory, teacher_context
+        from .gold import build_gold_loss_fn
+        from .grpo import vllm_temperature
+
+        args, server = self.args, self.args.use_teacher_server
+        weighted, temperature = args.distillation_objective == "iw_opd", spec.loss_temperature
+        student_spec = _gkd_head_spec(student_model)
+        if server and not weighted:
+            loss_fn = build_gold_loss_fn(build_server_distillation_loss_fn(
+                teacher, spec, int(args.loss_top_k), bool(args.loss_add_tail), student_spec))
+            loss_fn._unsloth_counts_empty_batches = True  # a prompt-only one is a zero loss
+            return loss_fn
+        preflight_memory(
+            batch_size=batch_size, sequence_length=spec.max_seq_length, vocab_size=vocab_size,
+            resident_bytes=resident_bytes, system_bytes=system_bytes, skip=spec.skip_memory_preflight)
+        if server:
+            scores = iw_opd.server_token_log_probs(teacher, int(args.loss_top_k), temperature)
+        else:
+            teacher_of = teacher_context(teacher, teacher_policy)
+            teacher_spec = student_spec if teacher_policy is not None else _gkd_head_spec(teacher)
+            teacher_spec = None if teacher_spec is None else teacher_spec._replace(trainable=False)
+            if not weighted:
+                return iw_opd.build_top_k_loss_fn(
+                    teacher_of, student_spec, teacher_spec, temperature, spec.beta, int(args.loss_top_k),
+                    bool(args.loss_add_tail), args.reverse_kl_top_1_mode == "argmax", spec.chunk_size)
+            scores = iw_opd.local_token_log_probs(teacher_of, teacher_spec, temperature, spec.chunk_size)
+        sampling = replace(spec.sampling, temperature=vllm_temperature(spec.sampling.temperature)) if args.use_vllm else None
+        return iw_opd.build_iw_opd_loss_fn(
+            scores, student_spec, temperature, float(args.iw_opd_gamma), float(args.iw_opd_epsilon), spec.chunk_size,
+            sampling, not args.disable_dropout or bool(args.neftune_noise_alpha))
 
 
 def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,

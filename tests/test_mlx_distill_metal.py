@@ -172,3 +172,26 @@ def test_gold_trains_on_a_teacher_with_its_own_tokenizer(tmp_path, monkeypatch, 
     rows = type("Stream", (), {"__iter__": lambda self: iter(_ROWS)})() if "streaming" in options else _ROWS
     logged, _ = _policy_run(tmp_path, "GOLD", _teacher(), rows, use_uld_loss=True, **options)
     assert metrics <= logged and seen == ["sequential" if "streaming" in options else False]  # batches stay as drawn
+
+
+def test_iw_opd_off_policy_steps_skip_prompt_only_rows(tmp_path):
+    rows = [{"messages": _ROWS[0]["messages"]}, {"messages": _ROWS[1]["messages"][:1]}]
+    _, trainer = _policy_run(tmp_path, "IWOPD", "base", rows, distillation_objective="jsd", lmbda=0.0, beta=0.5,
+                             per_device_train_batch_size=1, dataset_order="sequential")
+    losses = [entry["loss"] for entry in trainer.state.log_history if "loss" in entry]
+    assert losses[0] > 0 == losses[1]
+    lengths = [entry["completions/off_policy_mean_length"] for entry in trainer.state.log_history if "loss" in entry]
+    assert lengths[0] > 0 == lengths[1]
+    trainer._distillation_completions = [("prompt", "completion")]
+    trainer._save_distillation_completions(1, list(trainer._distillation_completions))
+    assert not trainer._distillation_completions  # logged once
+    trainer._record_lengths(np.array([[-100, 5, 6, 7, 2], [-100, 5, -100, -100, -100]]), True)  # at the cap of 4, and below
+    assert trainer._pop_distillation_metrics("train") == {
+        "completions/on_policy_mean_length": 2.5, "completions/on_policy_max_length": 4, "completions/on_policy_min_length": 1,
+        "completions/truncated_fraction": 0.5}
+
+
+@pytest.mark.parametrize("options, metric", [({}, "iw_opd/mean_weight"), ({"distillation_objective": "jsd", "beta": 0.5}, "on_policy_loss")])
+def test_iw_opd_trains_on_sampled_completions(tmp_path, options, metric):
+    logged, _ = _policy_run(tmp_path, "IWOPD", "base", [{"messages": row["messages"][:1]} for row in _ROWS], **options)
+    assert {metric, "completions/on_policy_mean_length"} <= logged
