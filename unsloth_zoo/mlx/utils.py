@@ -16685,6 +16685,16 @@ def _get_src_path(model):
 def _save_mlx_config(config, config_path, *, is_vlm=False):
     """Save MLX config using the backend-aware upstream helper."""
     config = copy.deepcopy(config)
+    quantization = config.get("quantization")
+    if isinstance(quantization, dict) and "group_size" not in quantization:
+        # A reloaded adapter's base and a VLM list their layers only, but both loaders read these at the top as well.
+        from .qat import _layer_grid
+        # A predicate's dict may leave out what to_quantized has a default for.
+        layers = [_layer_grid(layer, None) for layer in quantization.values()
+                  if isinstance(layer, dict) and not {"group_size", "bits", "mode"}.isdisjoint(layer)]
+        if layers:
+            top = dict(zip(("group_size", "bits", "mode"), max(layers, key=layers.count)))
+            config["quantization"] = config["quantization_config"] = {**top, **quantization}
     if is_vlm:
         if "quantization" in config:
             config["quantization_config"] = config["quantization"]

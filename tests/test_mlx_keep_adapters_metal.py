@@ -194,16 +194,22 @@ def test_kept_expert_adapters_take_qat_as_a_fresh_call_does(dropout):
 
 @pytest.mark.parametrize("qat", [True, False])
 def test_a_reloaded_qat_adapter_merges_as_it_trained(tmp_path, base_dir, qat):
-    from unsloth_zoo.mlx.utils import _fuse_mlx_module
+    from mlx_lm.utils import load_model
+    from unsloth_zoo.mlx.utils import _fuse_mlx_module, save_merged_model
 
     model = _peft(FastMLXModel.from_pretrained(base_dir, load_in_4bit=True)[0], target_modules=["down_proj"], qat_scheme="int4" if qat else None)
     # Under a third of a 4-bit step, where a plain merge rounds at random.
     model.update(tree_unflatten([(k, mx.random.normal(v.shape, key=mx.random.key(0)) * 0.02) for k, v in _lora(model).items()]))
     for folder in ("first", "second"):  # a reloaded adapter keeps the record when saved again
         model.save_pretrained(str(tmp_path / folder))
-        model, _ = FastMLXModel.from_pretrained(str(tmp_path / folder), load_in_4bit=True)
+        model, tokenizer = FastMLXModel.from_pretrained(str(tmp_path / folder), load_in_4bit=True)
         layer = model.model.layers[1].mlp.down_proj
         assert mx.array_equal(_fuse_mlx_module(layer, False, "k").weight, layer.fuse(dequantize=False).weight).item() == qat
+    layers = model._config["quantization"]
+    layers.update({path: {"mode": grid["mode"]} for path, grid in layers.items()})  # a quant_predicate may leave the rest to its defaults
+    save_merged_model(model, tokenizer, tmp_path / "merged", quantize_unquantized=True)
+    merged, ids = load_model(tmp_path / "merged")[0], mx.array([[3, 11, 5, 14]])
+    assert mx.array_equal(merged(ids), model(ids)).item()
 
 
 def test_kept_float32_per_expert_scales_match_their_own_settings():
