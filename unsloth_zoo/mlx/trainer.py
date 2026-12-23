@@ -6292,12 +6292,12 @@ class MLXTrainer:
             if _spec.lmbda or _spec.seq_kd:
                 _sampler = make_gkd_on_policy_sampler(
                     model, self.tokenizer, _spec, rollout_context=_training_patches_paused,
-                    teacher_of=teacher_context(_teacher, _teacher_policy), vllm_params=_vllm_params,
+                    teacher_of=teacher_context(_teacher, _teacher_policy), vllm_params=_vllm_params, tools=self._tool_loop,
                 )
             if self._distillation_samples_at_eval():  # TRL generates the eval completions too
                 _eval_sampler = make_gkd_on_policy_sampler(
                     model, self.tokenizer, _spec._replace(lmbda=1.0, seq_kd=False, seed=_spec.seed + 1),
-                    rollout_context=_training_patches_paused, vllm_params=_vllm_params,
+                    rollout_context=_training_patches_paused, vllm_params=_vllm_params, tools=self._tool_loop,
                 )
             _gkd_on_policy = self._distillation_batch_hook(_sampler, _teacher)
             self._distillation_eval_sampler = self._distillation_batch_hook(_eval_sampler, _teacher, mode="eval")
@@ -9854,6 +9854,8 @@ class MLXTrainer:
     def _distillation_vllm_params(self, model):
         return None
 
+    _tool_loop = None  # DistillationTrainer's tools
+
     _trains_empty_batches = False  # True: a batch without a supervised token is a zero loss, not an error
 
     def _skip_batch(self, batch_iter):
@@ -11376,11 +11378,20 @@ class MLXDistillationTrainer(MLXGKDTrainer):
     config_class = MLXDistillationConfig
 
     def __init__(self, model, tokenizer, train_dataset=None, *args, tools=None, **kwargs):
-        if tools:
-            raise NotImplementedError("Unsloth MLX: DistillationTrainer tools are not supported yet.")
         config = kwargs.get("args", args[5] if len(args) > 5 else None)
         if config is not None and not isinstance(config, self.config_class):
             raise TypeError(f"{type(self).__name__} requires {self.config_class.__name__}.")
+        if tools:
+            from .tool_loop import ToolLoop
+
+            if not self._accepts_tools:
+                raise TypeError(f"Unsloth: {type(self).__name__.removeprefix('MLX')} takes no tools, as in TRL.")
+            settings = config or self.config_class()
+            reader = _resolve_response_mask_tokenizer(tokenizer)
+            if settings.chat_template is not None:
+                reader = normalize_mlx_chat_template(reader, chat_template=settings.chat_template)
+            self._tool_loop = ToolLoop(reader, tools, settings.max_completion_length,
+                                       settings.max_tool_calling_iterations, settings.chat_template_kwargs)
         copies = int(getattr(config, "num_generations", 1))
         super().__init__(model, tokenizer, _repeated_rows(train_dataset, copies), *args, **kwargs)
         if copies > 1 and self.args.lmbda < 1.0:
@@ -11390,8 +11401,9 @@ class MLXDistillationTrainer(MLXGKDTrainer):
             )
 
     def _distillation_dataset(self, dataset, tokenizer, args):
-        return _warn_prompt_room(_distillation_prompt_rows(
-            dataset, tokenizer, getattr(args, "chat_template_kwargs", None)), args)
+        loop = self._tool_loop
+        options = getattr(args, "chat_template_kwargs", None) if loop is None else {**loop.template_kwargs, "tools": loop.tools}
+        return _warn_prompt_room(_distillation_prompt_rows(dataset, tokenizer, options), args)
 
     def _distillation_batch_hook(self, sampler, teacher, mode="train"):
         """TRL's per-generation completion metrics, and with log_completions the decoded rows train and eval share."""
@@ -11415,7 +11427,7 @@ class MLXDistillationTrainer(MLXGKDTrainer):
                 spans = [(row, start, end) for row, start, end in spans if labels[row, start] != -100]
                 if spans:  # TRL generates once per accumulation window in training, once per batch in evaluation
                     unit = self._global_step if mode == "train" else len(self._distillation_metrics[mode])
-                    self._record_completion_metrics(mode, ids, spans, ends, unit)
+                    self._record_completion_metrics(mode, ids, labels, spans, ends, unit)
                 for row, start, end in spans if keep_rows else ():
                     self._distillation_completions.append(tuple(
                         self.tokenizer.decode(part.tolist(), skip_special_tokens=True)
@@ -11424,6 +11436,7 @@ class MLXDistillationTrainer(MLXGKDTrainer):
 
         return hook
 
+    _accepts_tools = True
     _saves_completion_rows = True  # TRL's printed / wandb completion rows
     _saves_completion_parquet = True
     _pools_completion_metrics = False  # True: one pool per log, as TRL's Async reduces per-rollout metrics
@@ -11431,9 +11444,12 @@ class MLXDistillationTrainer(MLXGKDTrainer):
     def _logs_completions_at(self, step):
         return True
 
-    def _record_completion_metrics(self, mode, ids, spans, ends, unit):
-        sizes, clipped = self._distillation_metrics[mode].setdefault(unit, ([], []))
-        sizes.extend(end - start for _row, start, end in spans)
+    def _record_completion_metrics(self, mode, ids, labels, spans, ends, unit):
+        sizes, clipped, used = self._distillation_metrics[mode].setdefault(unit, ([], [], collections.Counter()))
+        sizes.extend(int((labels[row, start:end] != -100).sum()) for row, start, end in spans)
+        if self._tool_loop is not None:
+            used.update(calls=self._tool_loop.calls, failures=self._tool_loop.failures)
+            self._tool_loop.calls = self._tool_loop.failures = 0
         clipped.extend(int(ids[row, end - 1]) not in ends for row, _start, end in spans)
 
     def _pop_distillation_metrics(self, mode):
@@ -11443,9 +11459,9 @@ class MLXDistillationTrainer(MLXGKDTrainer):
         units = list(recorded.values())
         recorded.clear()
         if self._pools_completion_metrics and units:
-            units = [(sum((u[0] for u in units), []), sum((u[1] for u in units), []))]
+            units = [(sum((u[0] for u in units), []), sum((u[1] for u in units), []), {})]
         series = {}
-        for sizes, clipped in units:
+        for sizes, clipped, used in units:
             sizes, clipped = np.array(sizes, dtype=np.float64), np.array(clipped, dtype=bool)
             finished = sizes[~clipped]
             if not finished.size and not self._pools_completion_metrics:
@@ -11455,8 +11471,12 @@ class MLXDistillationTrainer(MLXGKDTrainer):
             if finished.size:
                 values.update(mean_terminated_length=finished.mean(), min_terminated_length=finished.min(),
                               max_terminated_length=finished.max())
+            values = {f"completions/{name}": value for name, value in values.items()}
+            if self._tool_loop is not None:
+                values["tools/call_frequency"] = used["calls"] / len(sizes)
+                values["tools/failure_frequency"] = used["failures"] / max(used["calls"], 1)
             for name, value in values.items():
-                series.setdefault(f"completions/{name}", []).append(float(value))
+                series.setdefault(name, []).append(float(value))
         return {name: sum(values) / len(values) for name, values in series.items()}
 
     def _save_distillation_completions(self, step, completions):
@@ -11552,6 +11572,7 @@ class MLXServerDistillationTrainer(MLXDistillationTrainer):
 
     config_class = MLXServerDistillationConfig
     _averages_micro_batches = True  # so moving a row between them changes its weight
+    _accepts_tools = False
 
     def __init__(self, *args, **kwargs):
         if kwargs.get("teacher_model") is not None:
@@ -11626,6 +11647,7 @@ class MLXAsyncDistillationTrainer(MLXDistillationTrainer):
 
     config_class = MLXAsyncDistillationConfig
     _averages_micro_batches = property(lambda self: not self._unsloth_ga_token_mean)
+    _accepts_tools = False
     _trains_empty_batches = True  # every rollout of a step may exceed token_budget
     _saves_completion_rows = False  # TRL's Async prints samples and writes no parquet
     _pools_completion_metrics = True
@@ -11848,6 +11870,7 @@ class MLXGOLDTrainer(MLXDistillationTrainer):
 
     config_class = MLXGOLDConfig
     _averages_micro_batches = property(lambda self: _gold_crosses(self.args))
+    _accepts_tools = False
     _saves_completion_parquet = False
 
     def __init__(self, *args, **kwargs):
@@ -11969,6 +11992,7 @@ class MLXIWOPDTrainer(MLXDistillationTrainer):
     config_class = MLXIWOPDConfig
     _averages_micro_batches = property(lambda self: self.args.use_teacher_server and self.args.distillation_objective == "jsd")
     _trains_empty_batches = True  # an off-policy step of prompt-only rows
+    _accepts_tools = False
     _saves_completion_parquet = False
 
     def __init__(self, *args, teacher_model=None, **kwargs):

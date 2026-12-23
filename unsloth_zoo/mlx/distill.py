@@ -804,11 +804,12 @@ def teacher_context(teacher_model, teacher_policy):
 
 
 def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcontext, teacher_of = None,
-                               vllm_params = None):
+                               vllm_params = None, tools = None):
     """TRL GKDTrainer's on-policy branch: with probability lmbda, a micro-batch's completions are replaced by the
     student's own (else, with seq_kd, by the teacher's), sampled from each row's prompt (the tokens before its last
     supervised span) as the spec says, through the first of the tokenizer's EOS ids; the draw is seeded per
-    micro-step. ``vllm_params`` samples the student's through its vLLM engine. Returns (batch, sampled)."""
+    micro-step. ``vllm_params`` samples the student's through its vLLM engine; ``tools`` (a ToolLoop) runs the calls it
+    makes. Returns (batch, sampled)."""
     from . import generate as generate_module
     from .generate import GenerationDefaults, GenerationRequest, SamplingParams
     from .grpo import _derived_seed, _rollout_sampling
@@ -821,12 +822,47 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
     pad_id = getattr(tokenizer, "pad_token_id", None)
     fill_id = eos_id if pad_id is None else int(pad_id)
 
+    def complete(prompts, visit, writer, budgets = None, turn = 0):
+        if not prompts:
+            return {}
+        requests = [
+            GenerationRequest(
+                prompt_token_ids = prompt, max_tokens = min(
+                    max_new_tokens, max_seq_length - len(prompt), max_new_tokens if budgets is None else budgets[row]),
+                sampling = SamplingParams(temperature = 1.0, seed = _derived_seed(seed, visit, row, *([turn] if turn else []))),
+                logits_processors = _rollout_sampling(sampling, prompt)[0],
+            )
+            for row, prompt in prompts.items()
+        ]
+        if writer is None:
+            from vllm import SamplingParams as VLLMSamplingParams
+
+            from .vllm_utils import generate_with_live_adapter
+
+            extra = dict(vllm_params)  # the caller's keys win, as TRL updates SamplingParams with them
+            eos = () if extra.get("ignore_eos") else stop_ids
+            stops = list(dict.fromkeys([*eos, *(extra.pop("stop_token_ids", None) or ())]))
+            cap = extra.pop("max_tokens", None)
+            params = [VLLMSamplingParams(**{"seed": request.sampling.seed, **extra}, stop_token_ids=stops, max_tokens=(
+                request.max_tokens if cap is None else min(cap, max_seq_length - len(request.prompt_token_ids))))
+                for request in requests]
+            with rollout_context():  # an in-process engine runs its MLX layers on this thread
+                return dict(zip(prompts, generate_with_live_adapter(model, [r.prompt_token_ids for r in requests], params)))
+        with rollout_context(), writer() as writing_model:
+            results = generate_module.generate_batch(writing_model, tokenizer, requests, defaults=GenerationDefaults(
+                stop_token_ids=stop_ids, token_ids_only=True, completion_batch_size=len(requests),
+                logits_warp=_rollout_sampling(sampling, ())[1],
+                prefill_batch_size=min(len(requests), GenerationDefaults.prefill_batch_size),  # mlx-vlm needs <=
+            ))
+        return {row: list(result.token_ids) + ([] if result.finish_reason != "stop" else [
+            eos_id if result.stop_token_id is None else result.stop_token_id]) for row, result in zip(prompts, results)}
+
     def sample(batch, visit):
         student = np.random.default_rng([seed, int(visit), 0x6B6B64]).random() < lmbda
         if student:
-            writer = nullcontext(model)
+            writer = (lambda: nullcontext(model)) if vllm_params is None else None
         elif spec.seq_kd and teacher_of is not None:
-            writer = teacher_of(model)
+            writer = lambda: teacher_of(model)  # noqa: E731
         else:
             return batch, False
         ids, lengths, labels = batch
@@ -851,40 +887,11 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
                     "dataset trained on completions only."
                 )
             prompts.append(ids[row, max(0, boundary - budget) if budget else 0:boundary].tolist())
-        live = [row for row, prompt in enumerate(prompts) if prompt is not None and len(prompt) < max_seq_length]
-        requests = [
-            GenerationRequest(
-                prompt_token_ids=prompts[row], max_tokens=min(max_new_tokens, max_seq_length - len(prompts[row])),
-                sampling=SamplingParams(temperature=1.0, seed=_derived_seed(seed, visit, row)),
-                logits_processors=_rollout_sampling(sampling, prompts[row])[0],
-            )
-            for row in live
-        ]
-        completions = {}
-        if requests and student and vllm_params is not None:
-            from vllm import SamplingParams as VLLMSamplingParams
-
-            from .vllm_utils import generate_with_live_adapter
-
-            extra = dict(vllm_params)  # the caller's keys win, as TRL updates SamplingParams with them
-            eos = () if extra.get("ignore_eos") else stop_ids
-            stops = list(dict.fromkeys([*eos, *(extra.pop("stop_token_ids", None) or ())]))
-            cap = extra.pop("max_tokens", None)
-            params = [VLLMSamplingParams(**{"seed": request.sampling.seed, **extra}, stop_token_ids=stops, max_tokens=(
-                request.max_tokens if cap is None else min(cap, max_seq_length - len(request.prompt_token_ids))))
-                for request in requests]
-            with rollout_context():  # an in-process engine runs its MLX layers on this thread
-                completions = dict(zip(live, generate_with_live_adapter(model, [r.prompt_token_ids for r in requests], params)))
-        elif requests:
-            with rollout_context(), writer as writing_model:
-                results = generate_module.generate_batch(writing_model, tokenizer, requests, defaults=GenerationDefaults(
-                    stop_token_ids=stop_ids, token_ids_only=True, completion_batch_size=len(requests),
-                    logits_warp=_rollout_sampling(sampling, ())[1],
-                    prefill_batch_size=min(len(requests), GenerationDefaults.prefill_batch_size),  # mlx-vlm needs <=
-                ))
-            for row, result in zip(live, results):
-                stop = [] if result.finish_reason != "stop" else [eos_id if result.stop_token_id is None else result.stop_token_id]
-                completions[row] = list(result.token_ids) + stop
+        live = {row: prompt for row, prompt in enumerate(prompts) if prompt is not None and len(prompt) < max_seq_length}
+        completions, trained = complete(live, visit, writer), {}
+        if tools is not None:
+            completions, trained = tools.run(
+                live, completions, lambda asked, budgets, turn: complete(asked, visit, writer, budgets, turn), max_seq_length)
         rows = [
             [] if prompt is None else prompt + completions.get(row, [])
             for row, prompt in enumerate(prompts)
@@ -898,6 +905,8 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
             new_lengths[row, 1] = len(tokens)
             if prompt is not None:  # TRL supervises the completion through its first EOS
                 new_labels[row, len(prompt):len(tokens)] = tokens[len(prompt):]
+                if row in trained:
+                    new_labels[row, len(prompt):len(tokens)][np.array(trained[row]) == 0] = -100
         if not (new_labels != -100).any():  # no row had room to sample: keep the dataset rows
             return batch, False
         return (mx.array(new_ids), mx.array(new_lengths), mx.array(new_labels)), True
