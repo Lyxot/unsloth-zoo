@@ -15266,9 +15266,34 @@ def _packed_only_modules(model):
     return {id(experts[name]) for _, experts in model.named_modules() if isinstance(experts, packed) for name in ("fc1", "fc2")}
 
 
+def _per_expert_scale_weight(module, dtype=None):
+    """The dense weight of an mlx-lm nvfp4 expert layer with one tensor scale per expert, else None. mlx-lm's fuse and
+    dequantize_model leave the scale out."""
+    scales = getattr(module, "global_scale", None)
+    if scales is None or type(module).__name__ != "QuantizedSwitchLinear":
+        return None
+    return mx.stack([
+        mx.dequantize(module.weight[i], module.scales[i], group_size=module.group_size, bits=module.bits,
+                      mode=module.mode, global_scale=scales[i], dtype=dtype)
+        for i in range(module.weight.shape[0])])
+
+
+def _quantized_module_grids(model):
+    """The to_quantized arguments that rebuild each quantized layer, by the path it has once its LoRA is fused."""
+    grids, adapters = {}, {name for name, _ in iter_mlx_lora_modules(model)}
+    for name, module in model.named_modules():
+        if all(hasattr(module, key) for key in ("scales", "group_size", "bits", "mode")):
+            grid = {key: getattr(module, key) for key in ("group_size", "bits", "mode")}
+            if getattr(module, "global_scale", None) is not None:
+                grid["global_scale"] = True
+            parent = name.rpartition(".")[0]  # Nemotron-NAS also names a layer of its own "linear"
+            grids[parent if parent in adapters else name] = grid
+    return grids
+
+
 def _dense_quantized_modules_mlx_lm_skips(model):
-    """Dequantize what mlx-lm's dequantize_model skips and would save packed (global-scale NVFP4, mlx-vlm's
-    QuantizedSwitchLinear), folding in the global scale and any AWQ pre_quant_scale."""
+    """Dequantize what mlx-lm's dequantize_model skips and would save packed (global-scale NVFP4, MLA's
+    QuantizedMultiLinear, mlx-vlm's QuantizedSwitchLinear), folding in the global scale and any AWQ pre_quant_scale."""
     vlm_switch = getattr(sys.modules.get("mlx_vlm.models.switch_layers"), "QuantizedSwitchLinear", None)
     vlm_switch = vlm_switch if isinstance(vlm_switch, type) else ()
     kept = _packed_only_modules(model)
@@ -15279,7 +15304,9 @@ def _dense_quantized_modules_mlx_lm_skips(model):
         components = _scaled_quantized_weight_components(module)
         if components is not None:
             weight = components[1].astype(mx.bfloat16)
-        elif isinstance(module, vlm_switch) and getattr(module.weight, "dtype", None) == mx.uint32:
+        elif (weight := _per_expert_scale_weight(module)) is not None:
+            pass
+        elif (isinstance(module, vlm_switch) or type(module).__name__ == "QuantizedMultiLinear") and getattr(module.weight, "dtype", None) == mx.uint32:
             weight = mx.dequantize(module.weight, module.scales, getattr(module, "biases", None),
                                    module.group_size, module.bits, module.mode)
         else:
@@ -15287,6 +15314,8 @@ def _dense_quantized_modules_mlx_lm_skips(model):
         bias = getattr(module, "bias", None)
         if hasattr(module, "num_embeddings"):
             layer = nn.Embedding(*weight.shape)
+        elif type(module).__name__ == "QuantizedMultiLinear":
+            layer = sys.modules[type(module).__module__].MultiLinear(weight.shape[2], weight.shape[1], weight.shape[0])
         elif weight.ndim == 3:
             switch_cls = _scaled_switch_linear_class(module)
             layer = switch_cls(weight.shape[2], weight.shape[1], weight.shape[0], bias=bias is not None)
@@ -16077,6 +16106,8 @@ def _effective_mlx_quantization_map(model):
                 except (TypeError, ValueError):
                     pass
                 entry[key] = value
+        if getattr(module, "global_scale", None) is not None:
+            entry["global_scale"] = True
         quantized[name] = entry
     return quantized
 
@@ -19158,15 +19189,18 @@ def _fuse_mlx_lora_float32(module, dequantize, key):
                    LoRAEmbedding: nn.Embedding, DoRAEmbedding: nn.Embedding}
     quant_types = {LoRALinear: nn.QuantizedLinear, DoRALinear: nn.QuantizedLinear,
                    LoRASwitchLinear: QuantizedSwitchLinear, LoRAEmbedding: nn.QuantizedEmbedding}
+    qat_grid = not dequantize and getattr(module, "_unsloth_mlx_qat_trained", False)
     if type(base) is dense_types[kind]:
         weight = base.weight
         if not mx.issubdtype(weight.dtype, mx.floating):
             return None
         out_dtype, weight = weight.dtype, weight.astype(mx.float32)
+    elif (weight := _per_expert_scale_weight(base, None if qat_grid else mx.float32)) is not None:
+        args, out_dtype = dict(group_size = base.group_size, bits = base.bits, mode = base.mode), mx.bfloat16 if dequantize else mx.float32
     elif type(base) is quant_types.get(kind):
         args = dict(group_size = base.group_size, bits = base.bits, mode = getattr(base, "mode", "affine"))
         if not dequantize and (args["mode"] != "affine" or _mlx_merge_rounding_mode() != "stochastic"
-                               or getattr(module, "_unsloth_mlx_qat_trained", False)):
+                               or qat_grid):
             return None
         try:
             # The dtype mlx-lm's fuse writes (the scales dtype, else bf16), taken lazily, and the same weights in float32.
@@ -19194,15 +19228,16 @@ def _fuse_mlx_lora_float32(module, dequantize, key):
         output_dims, input_dims = weight.shape
         fused = nn.Linear(input_dims, output_dims, bias = "bias" in base)
     magnitude = module.m.astype(mx.float32) if kind in (DoRALinear, DoRAEmbedding) else None
-    if not dequantize and type(base) is not dense_types[kind]:
+    per_expert = getattr(base, "global_scale", None) is not None
+    if not dequantize and type(base) is not dense_types[kind] and not per_expert:
         return _merge_on_quantized_grid(base, delta, magnitude, key)
-    weight = weight + delta
+    weight = weight + (delta.astype(weight.dtype) if per_expert and qat_grid else delta)
     if magnitude is not None:
         weight = (magnitude / mx.linalg.norm(weight, axis = 1))[:, None] * weight
     fused.weight = _mlx_round_merged_weight(weight, out_dtype, key) if out_dtype != mx.float32 else weight
     if "bias" in base and not isinstance(fused, nn.Embedding):
         fused.bias = base.bias
-    return fused
+    return fused.to_quantized(**args, global_scale = True) if per_expert and not dequantize else fused
 
 
 def _fuse_mlx_module(module, dequantize, key=None):
@@ -19320,7 +19355,7 @@ def _quantize_merged_model_for_save(model):
     if trained_grids:
         # quantize_model skips a layer the global group size does not divide, so take the smallest.
         grid = min(trained_grids.values(), key=lambda g: g["group_size"])
-        group_size, bits, mode = grid["group_size"], grid["bits"], grid.get("mode", "affine")
+        group_size, bits, mode = grid["group_size"], grid["bits"], grid["mode"]
     spec = _MLXQuantizationSpec(
         enabled=True,
         bits=bits,
@@ -19436,7 +19471,7 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
         if hasattr(m, "fuse")
     ]
     if dequantize and any(getattr(m, "_unsloth_mlx_qat_trained", False) for _, m in iter_mlx_lora_modules(model)):
-        model._unsloth_lora_qat_grids = _effective_mlx_quantization_map(model)
+        model._unsloth_lora_qat_grids = _quantized_module_grids(model)
     if fused_linears:
         model.update_modules(tree_unflatten(fused_linears))
 
@@ -19452,7 +19487,8 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
                 model._config = _dense_hadamard_pack_config(model._config)
     elif quantize_unquantized and not _model_has_quantized_module(model):
         # If the fuse left nothing to requantize, quantize now or print a notice; never write a full-precision save in silence.
-        if _is_vlm_model(model) or _has_vision_config(_get_model_config(model)):
+        if not getattr(model, "_unsloth_lora_qat_grids", None) and (
+                _is_vlm_model(model) or _has_vision_config(_get_model_config(model))):
             print(
                 "Unsloth: save_method='merged_4bit' on an unquantized VLM is "
                 "not supported yet — saving at full precision instead. Load "

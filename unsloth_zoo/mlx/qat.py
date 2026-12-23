@@ -76,8 +76,7 @@ def validate_mlx_qat_targets(named_modules, qat_scheme, *, merged=True):
     named_modules = list(named_modules)
     if not named_modules:
         raise ValueError("Unsloth: qat_scheme needs LoRA targets on the language layers; none were selected.")
-    merges = lambda m: isinstance(m, nn.QuantizedLinear) or (
-        type(m) is QuantizedSwitchLinear and getattr(m, "global_scale", None) is None)
+    merges = lambda m: isinstance(m, nn.QuantizedLinear) or type(m) is QuantizedSwitchLinear
     quantized = lambda m: all(hasattr(m, a) for a in ("scales", "group_size", "bits"))
     bad = [n for n, m in named_modules if not (merges(m) if merged else quantized(m))]
     if bad:
@@ -149,8 +148,15 @@ def _ste_multi_qmm(group_size, bits, mode, transpose):
     return fn
 
 
-def _ste_gather_qmm(group_size, bits, mode, sorted_indices):
-    key = ("gather", group_size, bits, mode, sorted_indices)
+def _dequantized_experts(packed, scales, global_scale, grid):
+    """mlx dequantizes with one global scale at a time."""
+    import mlx.core as mx
+
+    return mx.stack([mx.dequantize(packed[i], scales[i], global_scale=global_scale[i], **grid) for i in range(len(packed))])
+
+
+def _ste_gather_qmm(group_size, bits, mode, sorted_indices, per_expert_scale=False):
+    key = ("gather", group_size, bits, mode, sorted_indices, per_expert_scale)
     if key in _STE_QMM:
         return _STE_QMM[key]
     import mlx.core as mx
@@ -159,13 +165,16 @@ def _ste_gather_qmm(group_size, bits, mode, sorted_indices):
 
     @mx.custom_function
     def fn(x, merged, indices, *quantized):
-        return mx.gather_qmm(x, *quantized, rhs_indices=indices, transpose=True, sorted_indices=sorted_indices, **grid)
+        scale = {"global_scale": quantized[2]} if per_expert_scale else {}
+        return mx.gather_qmm(x, *quantized[:2 if per_expert_scale else None], rhs_indices=indices, transpose=True,
+                             sorted_indices=sorted_indices, **grid, **scale)
 
     @fn.vjp
     def fn_vjp(primals, cotangent, output):
         x, merged, indices, *quantized = primals
         dense = lambda xx, w: mx.gather_mm(xx, w.swapaxes(-1, -2), rhs_indices=indices, sorted_indices=sorted_indices)
-        _, (dx, d_merged) = mx.vjp(dense, [x, mx.dequantize(*quantized, **grid)], [cotangent])
+        weight = _dequantized_experts(*quantized, grid) if per_expert_scale else mx.dequantize(*quantized, **grid)
+        _, (dx, d_merged) = mx.vjp(dense, [x, weight], [cotangent])
         return (dx.astype(x.dtype), d_merged.astype(merged.dtype), mx.zeros_like(indices), *map(mx.zeros_like, quantized))
 
     _STE_QMM[key] = fn
@@ -178,11 +187,17 @@ def _qat_switch_call(self, x, indices, sorted_indices=False):
     base = self.linear
     group_size, bits, mode = _quantization_grid(base)
     grid = {"group_size": group_size, "bits": bits, "mode": mode}
-    weight = mx.dequantize(base.weight, base.scales, base.get("biases"), **grid)
+    scaled = getattr(base, "global_scale", None) is not None
+    weight = (_dequantized_experts(base.weight, base.scales, base.global_scale, grid) if scaled else
+              mx.dequantize(base.weight, base.scales, base.get("biases"), **grid))
     lora_a = self.lora_a.reshape(self.num_experts, -1, weight.shape[-1])
     merged = weight + ((self.scale * self.lora_b) @ lora_a).astype(weight.dtype)
-    y = _ste_gather_qmm(group_size, bits, mode, sorted_indices)(
-        x, merged, indices, *mx.quantize(mx.stop_gradient(merged), **grid))
+    if scaled:
+        from mlx_lm.models.switch_layers import _quantize_experts as quantize
+    else:
+        quantize = mx.quantize
+    y = _ste_gather_qmm(group_size, bits, mode, sorted_indices, scaled)(
+        x, merged, indices, *quantize(mx.stop_gradient(merged), **grid))
     return y + mx.expand_dims(base.bias[indices], -2) if "bias" in base else y
 
 

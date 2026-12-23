@@ -81,6 +81,31 @@ def nearest(monkeypatch):
     monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", "nearest")
 
 
+def test_nvfp4_experts_merge_with_their_own_tensor_scale(nearest):
+    from unsloth_zoo.mlx.utils import _dense_quantized_modules_mlx_lm_skips
+
+    def off(weight, want):  # the largest error of each expert, in its tensor scale; nvfp4's widest gap rounds by 1/6
+        return (mx.abs(weight.astype(mx.float32) - want).max(axis=(1, 2)) / mx.abs(want).max(axis=(1, 2))).max().item()
+
+    def unpacked(experts):  # as merged_16bit saves an expert layer without adapters
+        model = nn.Module()
+        model.experts = experts
+        _dense_quantized_modules_mlx_lm_skips(model)
+        assert type(model.experts) is SwitchLinear and mx.array_equal(model.experts.bias, dense.bias).item()
+        return model.experts.weight
+
+    mx.random.seed(1)
+    dense = SwitchLinear(64, 32, 3, bias=True)
+    dense.weight, dense.bias = dense.weight * mx.array([1.0, 9.0, 0.2])[:, None, None], mx.random.normal((3, 32))
+    lora = LoRASwitchLinear.from_base(dense.to_quantized(16, 4, "nvfp4", global_scale=True), r=2, scale=1.0)
+    lora.lora_b = mx.random.normal(lora.lora_b.shape) * 0.05
+    want = dense.weight + lora.lora_b @ lora.lora_a.reshape(3, -1, 64)
+    assert off(want, dense.weight) > 0.1 and off(unpacked(lora.linear), dense.weight) < 0.18
+    merged, packed = _fuse_mlx_module(lora, True), _fuse_mlx_module(lora, False)
+    assert type(merged) is SwitchLinear and merged.weight.dtype == mx.bfloat16 and off(merged.weight, want) < 0.18
+    assert packed.global_scale.shape == (3,) and off(unpacked(packed), want) < 0.36
+
+
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_dense_lora_is_the_float32_sum_rounded_once(nearest, dtype):
     lora = _factors(LoRALinear.from_base(_linear(dtype, bias=True), r=R, scale=2.0), rel=0.01)

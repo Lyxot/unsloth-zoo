@@ -5883,6 +5883,8 @@ def _validate_mlx_adapter_base(model, adapter_cfg):
 
 
 def _quant_config_from_resolved_map(resolved_map):
+    if any(isinstance(entry, dict) and entry.get("global_scale") for entry in (resolved_map or {}).values()):
+        return None  # nvfp4 experts with a scale each: no loader option asks for them
     resolved_map = _normalize_quantization_map(resolved_map)
     if not resolved_map:
         return None

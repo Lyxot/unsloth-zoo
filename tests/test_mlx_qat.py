@@ -118,27 +118,43 @@ def test_straight_through_gradients_match_the_dense_reference():
         assert float(mx.abs(g).max()) > 0
 
 
-def test_moe_expert_qat_forward_is_the_fused_module_and_its_gradients_are_straight_through():
+@pytest.mark.parametrize("scaled", [False, pytest.param(True, marks=pytest.mark.skipif(
+    mx.default_device() != mx.gpu, reason="mlx multiplies with a global scale on the GPU only"))])
+def test_moe_expert_qat_forward_is_the_fused_module_and_its_gradients_are_straight_through(scaled):
+    from mlx_lm.models.switch_layers import _quantize_experts
     from mlx_lm.models.switch_layers import SwitchLinear
     from mlx_lm.tuner.lora import LoRASwitchLinear
     from unsloth_zoo.mlx import qat
+    from unsloth_zoo.mlx.utils import _fuse_mlx_module
 
     mx.random.seed(2)
-    layer = LoRASwitchLinear.from_base(SwitchLinear(128, 64, 4).to_quantized(group_size=64, bits=4), r=4, scale=2.0)
+    grid = dict(group_size=16, bits=4, mode="nvfp4") if scaled else dict(group_size=64, bits=4)
+    dense = SwitchLinear(128, 64, 4)
+    dense.weight = dense.weight * mx.array([1.0, 9.0, 0.2, 3.0])[:, None, None]
+    layer = LoRASwitchLinear.from_base(dense.to_quantized(**grid, **({"global_scale": True} if scaled else {})), r=4, scale=2.0)
     layer.lora_b = mx.random.normal(layer.lora_b.shape) * 0.05
-    fused = layer.fuse(dequantize=False)
+
+    def unpacked(packed, scales, third):
+        if not scaled:
+            return mx.dequantize(packed, scales, third, **grid)
+        return mx.stack([mx.dequantize(packed[i], scales[i], global_scale=third[i], **grid) for i in range(4)])
+
     x, indices = mx.random.normal((5, 1, 1, 128)), mx.array([[0, 3], [1, 1], [2, 0], [3, 2], [1, 3]])
 
     def dense_ste(a, b, base=layer.linear):
-        merged = mx.dequantize(base.weight, base.scales, base.biases, group_size=64, bits=4) + (2.0 * b) @ a
-        fake = mx.dequantize(*mx.quantize(merged, group_size=64, bits=4), group_size=64, bits=4)
+        merged = unpacked(base.weight, base.scales, base.global_scale if scaled else base.biases)
+        merged = merged + ((2.0 * b) @ a).astype(merged.dtype)
+        fake = unpacked(*(_quantize_experts if scaled else mx.quantize)(mx.stop_gradient(merged), **grid))
         return mx.gather_mm(x, (merged + mx.stop_gradient(fake - merged)).swapaxes(-1, -2), rhs_indices=indices).sum()
 
     def ours(a, b):
         layer.lora_a, layer.lora_b = a, b
         return layer(x, indices).sum()
 
-    ref, _ = mx.grad(dense_ste, argnums=(0, 1))(layer.lora_a, layer.lora_b), qat.apply_mlx_qat(layer)
+    ref = mx.grad(dense_ste, argnums=(0, 1))(layer.lora_a, layer.lora_b)
+    qat.validate_mlx_qat_targets([("experts", layer.linear)], "nvfp4" if scaled else "int4")
+    qat.apply_mlx_qat(layer)
+    fused = _fuse_mlx_module(layer, False)
     assert mx.array_equal(layer(x, indices), fused(x, indices)).item()
     got = mx.grad(ours, argnums=(0, 1))(layer.lora_a, layer.lora_b)
     assert all(mx.allclose(g, r, rtol=1e-4, atol=1e-4).item() and float(mx.abs(g).max()) > 0 for g, r in zip(got, ref))
@@ -203,8 +219,36 @@ def test_merged_4bit_after_a_16bit_save_returns_to_the_qat_grids(tmp_path, grid,
     model, tok = _peft(model, target_modules=["q_proj", "o_proj"]), type("Tok", (), {"save_pretrained": lambda self, path: None})()
     save_merged_model(model, tok, tmp_path / "dense", dequantize=True)
     assert not grids(load_model(tmp_path / "dense")[0])
+    if o_proj_bits == 8:  # a language tower trained through mlx-vlm keeps its grids too
+        model._config["vision_config"] = {}
     save_merged_model(model, tok, tmp_path / "packed", quantize_unquantized=True)
     assert grids(load_model(tmp_path / "packed")[0]) == trained
+
+
+def test_a_16bit_save_unpacks_multi_head_layers_and_keeps_expert_scales(tmp_path):
+    from mlx_lm.models.mla import MultiLinear, QuantizedMultiLinear
+    from mlx_lm.models.switch_layers import QuantizedSwitchLinear, SwitchLinear
+    from unsloth_zoo.mlx.loader import _quant_config_from_resolved_map
+    from unsloth_zoo.mlx.utils import _effective_mlx_quantization_map, _quantize_merged_model_for_save, save_merged_model
+
+    model, tok = _tiny_llama(), type("Tok", (), {"save_pretrained": lambda self, path: None})()
+    model.heads = MultiLinear(128, 64, 2).to_quantized(64, 4)
+    model.block = nn.Module()
+    model.block.linear = nn.QuantizedLinear(128, 64, group_size=64, bits=4)
+    model.experts = SwitchLinear(128, 64, 3, bias=False).to_quantized(16, 4, "nvfp4", global_scale=True)
+    recorded, plain = _effective_mlx_quantization_map(model)["experts"], {"group_size": 16, "bits": 4, "mode": "nvfp4"}
+    # An adapter cannot have its base rebuilt with these scales, so its reload asks for the quant_predicate instead.
+    assert _quant_config_from_resolved_map({"experts": recorded}) is None and _quant_config_from_resolved_map({"experts": plain})
+    want = mx.dequantize(model.heads.weight, model.heads.scales, model.heads.biases, 64, 4)
+    model = _peft(model, target_modules=["q_proj"])
+    save_merged_model(model, tok, tmp_path / "dense", dequantize=True)
+    dense = mx.load(str(tmp_path / "dense" / "model.safetensors"))
+    assert not any(k.endswith(".scales") for k in dense) and mx.array_equal(dense["heads.weight"], want).item()
+    assert type(model.heads) is MultiLinear
+    packed = _quantize_merged_model_for_save(model)
+    assert type(packed.block.linear) is nn.QuantizedLinear and type(packed.heads) is QuantizedMultiLinear and packed.heads.group_size == 64
+    assert type(packed.experts) is QuantizedSwitchLinear and packed.experts.global_scale.shape == (3,)
+    assert packed._config["quantization"]["experts"] == {"group_size": 16, "bits": 4, "mode": "nvfp4", "global_scale": True}
 
 
 @pytest.mark.parametrize("scheme", [True, "nvfp4"])
@@ -348,7 +392,7 @@ def test_the_fallback_needs_only_targets_quantized_on_the_scheme():
     expert.global_scale = mx.ones((2,))
     scaled = ScaledQuantizedLinear(nn.QuantizedLinear(64, 32, group_size=16, bits=4, mode="nvfp4"), mx.ones(()), "weight_global_scale")
     validate_mlx_qat_targets([("experts", expert), ("q", scaled)], "nvfp4", merged=False)
-    for rest, scheme, merged, error in (([], "nvfp4", True, "1 are not"), ([("q", nn.QuantizedLinear(64, 32))], "mxfp8", False, "load as 4-bit affine")):
+    for rest, scheme, merged, error in (([("q", scaled)], "nvfp4", True, "1 are not"), ([("q", nn.QuantizedLinear(64, 32))], "mxfp8", False, "load as 4-bit affine")):
         with pytest.raises(ValueError, match=error):
             validate_mlx_qat_targets([("experts", expert), *rest], scheme, merged=merged)
 
