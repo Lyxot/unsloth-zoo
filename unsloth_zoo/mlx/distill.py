@@ -730,6 +730,7 @@ class GKDSpec(NamedTuple):
     seq_kd: bool = False  # on steps the student does not sample, the teacher writes the completions
     report_entropy: bool = False
     prompt_budget: int | None = None  # sample from each prompt's last this many tokens
+    ce_weight: float = 0.0  # the labels' cross-entropy share of the loss
 
 
 def gkd_spec(args):
@@ -1505,6 +1506,27 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
 
     teacher_of = teacher_context(teacher_model, teacher_policy)
 
+    def mixed_loss(model, inputs, targets, mask):
+        (student, teacher), step = hidden_route or (None, None), chunk_size * inputs.shape[0]
+        with teacher_of(model) as scored:
+            teacher_rows, teacher_head = score_rows(scored, teacher, inputs)
+        teacher_rows, teacher_head = mx.stop_gradient(teacher_rows), tuple(map(mx.stop_gradient, teacher_head))
+
+        def score(logits, positions, tokens):
+            other = row_scores(teacher_rows[positions], teacher_head, teacher) / temperature
+            ce = mx.logsumexp(logits, axis = -1) - mx.take_along_axis(logits, tokens[:, None], axis = -1)[:, 0]
+            logits = logits / temperature
+            if candidate_k:
+                top = mx.argpartition(-other, candidate_k - 1, axis = -1)[:, :candidate_k]
+                logits, other = (mx.take_along_axis(z, top, axis = -1) for z in (logits, other))
+            kd = _log_prob_divergence(nn.log_softmax(logits, axis = -1), nn.log_softmax(other, axis = -1), beta)
+            return spec.ce_weight * ce + (1 - spec.ce_weight) * kd
+
+        mask, targets = mask.reshape(-1), mx.where(mask, targets, 0).reshape(-1)
+        chunks = [(mx.arange(a, b), mx.arange(a, b), targets[a:b]) for a, b in _spans(step, targets.size)]
+        losses = scored_in_chunks(score_rows(model, student, inputs), student, chunks, score)
+        return (losses * mask).sum() / mx.maximum(mask.sum(), 1), mask.sum()
+
     def loss_fn(model, batch, lengths, labels=None, teacher_view=None):
         # Same positions as make_baseline_loss_fn: lengths window AND labels != -100.
         inputs = batch[:, :-1]
@@ -1513,6 +1535,8 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
         mask = mx.logical_and(steps >= lengths[:, 0:1], steps < lengths[:, 1:])
         if labels is not None:
             mask = mx.logical_and(mask, _normalize_cce_label_dtype(labels[:, 1:]) != -100)
+        if spec.ce_weight:
+            return mixed_loss(model, inputs, batch[:, 1:] if labels is None else _normalize_cce_label_dtype(labels[:, 1:]), mask)
         if hidden_route is not None:
             weights = mask.astype(mx.float32) / mx.maximum(mask.sum(), 1)
             with teacher_of(model) as teacher:

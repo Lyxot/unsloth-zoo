@@ -6237,7 +6237,7 @@ class MLXTrainer:
         sft_loss_type = "nll" if preference_kind else _resolve_sft_loss_type(
             args, fused=use_cce and label_smoothing == 0.0 and _distill_spec is None,
         )
-        _teacher_policy = None
+        _teacher_policy = _qat_eval_fn = None
         _vlm_ignore_token_ids = None
         _gkd_on_policy = None
 
@@ -6251,6 +6251,7 @@ class MLXTrainer:
         elif _distill_spec is not None:
             import psutil as _psutil
             from .distill import make_gkd_on_policy_sampler, teacher_context
+            from .qat import check_qat_teacher
             _spec = _distill_spec
             if is_vlm:
                 raise ValueError(
@@ -6281,6 +6282,10 @@ class MLXTrainer:
                 student_model = model,
                 teacher_policy = _teacher_policy,
             )
+            if type(self)._distillation_spec is MLXTrainer._distillation_spec and self._qat_distillation():
+                check_qat_teacher(_teacher)
+                _qat_eval_fn = make_cce_loss_fn(model, label_smoothing=label_smoothing) if use_cce else (
+                    make_baseline_loss_fn(label_smoothing=label_smoothing))
             use_cce = False
             _vllm_params = self._distillation_vllm_params(model) if _spec.lmbda else None
             _sampler = _eval_sampler = None
@@ -6309,6 +6314,7 @@ class MLXTrainer:
                 + (" (sequence-level KD on the other steps)" if _spec.seq_kd else "")
                 + f" (beta={_spec.beta}, temperature={_spec.loss_temperature}"
                 + (f", over the teacher's top {_spec.candidate_k} tokens" if _spec.candidate_k else "")
+                + (f", mixed with {_spec.ce_weight:g} cross-entropy" if _spec.ce_weight else "")
                 + ")."
             )
         elif is_vlm:
@@ -6753,7 +6759,7 @@ class MLXTrainer:
                 ) from e
 
         _sampling_reference = None
-        preference_eval_fn = None
+        preference_eval_fn = _qat_eval_fn
         _returns_step_logps = False
         if preference_kind:
             if preference_kind == "orpo":
@@ -9814,17 +9820,30 @@ class MLXTrainer:
 
     def _distillation_spec(self):
         """The GKD spec this run distills with, or None; an SFT config distills when it names a teacher."""
-        if not getattr(self.args, "teacher_model_name_or_path", None):
+        named, qat = getattr(self.args, "teacher_model_name_or_path", None), self._qat_distillation()
+        if not named and qat is None:
             return None
         from .distill import gkd_spec
 
-        return gkd_spec(self.args)
+        spec = gkd_spec(self.args)
+        if named:
+            return spec
+        return spec._replace(
+            beta=qat["beta"], loss_temperature=qat["temperature"], candidate_k=qat["candidate_k"], lmbda=0.0,
+            ce_weight=1 - qat["coef"])
+
+    def _qat_distillation(self):
+        """get_peft_model's qat_distill, which SFT trains with and evaluates without."""
+        config = getattr(self.model, "_unsloth_qat_distill", None)
+        return config if config and config["coef"] and not getattr(self.args, "teacher_model_name_or_path", None) else None
 
     def _distillation_teacher(self):
-        return self.args.teacher_model_name_or_path
+        return self.args.teacher_model_name_or_path or self._qat_distillation()["teacher"]
 
     def _distillation_teacher_load_kwargs(self):
-        return {}
+        if self.args.teacher_model_name_or_path:
+            return {}
+        return {"dtype": "float16" if _model_computes_in_float16(self.model) else "bfloat16"}
 
     def _distillation_disables_dropout(self):
         return False
