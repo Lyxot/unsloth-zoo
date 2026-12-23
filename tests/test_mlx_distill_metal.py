@@ -195,3 +195,33 @@ def test_iw_opd_off_policy_steps_skip_prompt_only_rows(tmp_path):
 def test_iw_opd_trains_on_sampled_completions(tmp_path, options, metric):
     logged, _ = _policy_run(tmp_path, "IWOPD", "base", [{"messages": row["messages"][:1]} for row in _ROWS], **options)
     assert {metric, "completions/on_policy_mean_length"} <= logged
+
+
+def test_a_vllm_completion_is_kept_past_an_eos():
+    from unsloth_zoo.mlx.grpo import _VLLMRollout
+
+    model = _lora_llama()
+    plan = _grpo_plan(model, (1.0, grpo_distillation_teacher(teacher_policy=adapter_off_teacher(model)), None))
+    plan._vllm_params, tokens = {}, [5, plan.stop_ids[0], 7]  # as with ignore_eos
+    plan._generate_vllm = lambda visit, prompts: [_VLLMRollout(SimpleNamespace(token_ids=tokens)) for _ in prompts]
+    plan.materialize(0)
+    assert all(list(row[-3:]) == tokens for row in plan._current.sequences)
+
+
+@pytest.mark.parametrize("kind", ["base", "ema"])
+def test_sdft_and_sdpo_train_from_the_model_itself(tmp_path, monkeypatch, kind):
+    from unsloth_zoo.mlx.trainer import MLXSDFTTrainer
+
+    built, build = [], MLXSDFTTrainer._build_reference
+    monkeypatch.setattr(MLXSDFTTrainer, "_build_reference", lambda *args, **kwargs: built.append(build(*args, **kwargs)) or built[-1])
+    logged, trainer = _policy_run(tmp_path, "SDFT", None, teacher_model_kind=kind, num_generations=2, per_device_eval_batch_size=3,
+                                  trainer_options={"eval_dataset": _ROWS},  # uneven groups, but nothing evaluates it
+                                  teacher_update_rate=0.25, teacher_sync_steps=2)
+    assert "sdft/distillation_loss" in logged
+    if kind == "ema":  # from zero adapters, one sync after both steps
+        teacher, student = built[0][0], dict(tree_flatten(trainer.model.trainable_parameters()))
+        assert all(mx.allclose(value, 0.25 * student[path], atol=1e-6).item() for path, value in zip(teacher.paths, teacher.values))
+    logged, _ = _policy_run(
+        tmp_path, "SDPO", None, teacher_model_kind=kind, num_generations=2, distillation_weight=0.5,
+        include_environment_feedback=True, trainer_options={"reward_funcs": lambda completions, **_: [len(c) % 3 for c in completions]})
+    assert {"self_distillation/policy_loss", "self_distillation/distillation_loss", "self_distillation/reward_mean"} <= logged

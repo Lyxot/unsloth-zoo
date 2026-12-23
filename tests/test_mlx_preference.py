@@ -4480,8 +4480,8 @@ def test_grpo_reward_models_are_scored_as_trl_scores_them(monkeypatch):
         pad_token = property(lambda self: None, lambda self, token: setattr(self, "pad_token_id", ord(token)))
 
         def apply_chat_template(self, messages, tools, tokenize):
-            assert tools is None and tokenize is False
-            return "|".join(f"{message['role']}:{message['content']}" for message in messages)
+            assert tokenize is False
+            return ("|" if tools is None else f"~{tools}~").join(f"{message['role']}:{message['content']}" for message in messages)
 
         def __call__(self, text, **kwargs):
             self.calls.append(kwargs)
@@ -4512,6 +4512,10 @@ def test_grpo_reward_models_are_scored_as_trl_scores_them(monkeypatch):
             expected = judge(**tokenizer(texts)).logits[:, 0]
         assert np.allclose(rewards, np.stack([np.ones(2), expected.numpy()], axis=1)) and expected[0] != expected[1]
     assert set(map(repr, tokenizer.calls[:-1:2])) == {repr(dict(return_tensors="pt", padding=True, padding_side="right", add_special_tokens=False))}
+    for tools, between in (["x"], "~['x']~"), ([], "|"):  # SDPO's chat_template_kwargs; TRL reads an empty list as None
+        funcs[1].template_kwargs = {"tools": tools}
+        with torch.inference_mode():
+            assert funcs[1]([chat[:1]], [chat[1:]]) == judge(**tokenizer([f"user:2+2?{between}assistant:It is "])).logits[:, 0].tolist()
 
 
 def test_grpo_rewards_advantages_and_reward_inputs_follow_trl():
@@ -5231,8 +5235,18 @@ def test_grpo_samples_through_a_vllm_engine_only_with_lora(tmp_path, monkeypatch
         return
     trainer = build()
     assert trainer._grpo_vllm is outcome
-    params = trainer._grpo_vllm_params(types.SimpleNamespace(eos_id=2, stop_ids=(2, 9)))
+    model.config = types.SimpleNamespace(eos_token_id=[2, 9])  # as mlx-vlm loads a checkpoint with several
+    plans = trainer._create_grpo_plan(trainer.train_dataset, 2, None), trainer._create_grpo_eval_plan(_grpo_rows(), 2)
+    params = trainer._grpo_vllm_params(plans[0])
     assert (params is not None) is outcome and (not params or params["stop_token_ids"] == [2, 9])
+
+    class Params:  # vLLM's SamplingParams
+        def __init__(self, ignore_eos=False):
+            self.ignore_eos = ignore_eos
+
+    trainer.args.vllm_sampling_params = Params(True)
+    params = trainer._grpo_vllm_params(plans[1])
+    assert plans[1].stop_ids == (2, 9) and (not outcome or params["stop_token_ids"] == [2])  # the model's others are ignored too
 
 
 def test_grpo_trains_and_evaluates_through_the_vllm_engine(tmp_path, monkeypatch):

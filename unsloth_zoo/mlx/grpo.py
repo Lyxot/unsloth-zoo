@@ -209,12 +209,14 @@ def calculate_rewards(
     reward_funcs, rows, *, prompts, completions, completion_ids, trainer_state,
 ):
     """(len(rows), len(reward_funcs)) float32 rewards, NaN where a function returned None; functions are called as TRL calls them."""
+    rewards = np.full((len(rows), len(reward_funcs)), np.nan, dtype=np.float32)
+    if not reward_funcs:  # SDFT has none
+        return rewards
     columns = [
         key for key in rows[0] if key not in ("prompt", "completion", "completion_ids")
     ]
     kwargs = {key: [row[key] for row in rows] for key in columns}
     kwargs["trainer_state"] = trainer_state
-    rewards = np.full((len(rows), len(reward_funcs)), np.nan, dtype=np.float32)
     for index, reward_func in enumerate(reward_funcs):
         output = reward_func(
             prompts=prompts, completions=completions,
@@ -941,6 +943,7 @@ class _Generation:
     features: list | None = None
     vision_inputs: dict | None = None  # (first row, width) -> that micro-batch's vision inputs
     token_advantages: list | None = None  # on-policy distillation's per-token term, laid out as log-probs
+    teacher: tuple | None = None  # self-distillation's teacher sequences and which rows distill
 
 
 class GRPOBatchPlan:
@@ -965,7 +968,7 @@ class GRPOBatchPlan:
         self._processor = processor
         self._model_config = model_config
         self.vision = vision
-        self._prompt_ids = prompt_ids
+        self._prompt_ids = self.rollout_ids = prompt_ids  # rollout_ids: what completions are sampled from
         self._max_tokens = max_tokens
         self._schedule = schedule
         self._cycle_length = cycle_length
@@ -1342,11 +1345,11 @@ class GRPOBatchPlan:
         text = engine is not None
         requests = [
             GenerationRequest(
-                prompt_token_ids=self._prompt_ids[prompt],
+                prompt_token_ids=self.rollout_ids[prompt],
                 vision_inputs=encoded[prompt][3] if encoded else None,
                 max_tokens=self._max_tokens[prompt],
                 sampling=SamplingParams(temperature=1.0, seed=_derived_seed(self.seed, visit, 0, row)),
-                logits_processors=_rollout_sampling(self.sampling, self._prompt_ids[prompt])[0],
+                logits_processors=_rollout_sampling(self.sampling, self.rollout_ids[prompt])[0],
             )
             for row, prompt in enumerate(prompts)
         ]
@@ -1390,12 +1393,14 @@ class GRPOBatchPlan:
         try:
             with self._rollout_context():  # an in-process engine runs its MLX layers on this thread
                 outputs = self._model.vllm_engine.generate(
-                    [{"prompt_token_ids": list(self._prompt_ids[prompt])} for prompt in prompts],
+                    [{"prompt_token_ids": list(self.rollout_ids[prompt])} for prompt in prompts],
                     params, lora_request=request, use_tqdm=False,
                 )
         finally:
             release_lora(self._model, request)
         return [_VLLMRollout(output.outputs[0]) for output in outputs]
+
+    _reward_inputs = staticmethod(reward_prompts_and_completions)
 
     def _finish_generation(self, visit, prompts, read, encoded, results):
         cut = [
@@ -1415,7 +1420,7 @@ class GRPOBatchPlan:
             self._trainer_state.num_input_tokens_seen += int(prompt_lengths.sum() + lengths.sum())
         self._metrics["num_tokens"] = [self._trainer_state.num_input_tokens_seen]
         # TRL's placeholders reach the reward functions: it structures the prompts in place.
-        reward_prompts, completions = reward_prompts_and_completions([
+        reward_prompts, completions = self._reward_inputs([
             _trl_multimodal_messages(
                 read[prompt]["prompt"], sum(not isinstance(item, PromptVideo) for item in encoded[prompt][2]),
             )
@@ -1426,9 +1431,7 @@ class GRPOBatchPlan:
             self._reward_funcs, rows, prompts=reward_prompts, completions=completions,
             completion_ids=completion_ids, trainer_state=self._trainer_state,
         )
-        advantages, reward_stats = group_advantages(
-            rewards, self._reward_weights, self.num_generations, self.scale_rewards,
-        )
+        advantages, reward_stats = self._group_advantages(rewards)
         self._record_generation(lengths, truncated, rewards, reward_stats)
         kept = ~truncated if self.mask_truncated_completions else np.ones_like(truncated)
         weights = None
@@ -1534,6 +1537,9 @@ class GRPOBatchPlan:
             token_advantages=token_advantages,
         )
 
+    def _group_advantages(self, rewards):
+        return group_advantages(rewards, self._reward_weights, self.num_generations, self.scale_rewards)
+
     def _distillation_advantages(self, visit, sequences, prompt_lengths, sampler=None, kept=None):
         """Tinker's on-policy distillation term per sampled token, ``-coef * (log q - log p_teacher)``, zero over the
         prompt and where either is not finite; q is the sampler's (sampler, else the policy at the scoring
@@ -1588,12 +1594,7 @@ class GRPOBatchPlan:
         return encoded
 
     def _record_generation(self, lengths, truncated, rewards, reward_stats):
-        terminated = lengths[~truncated] if (~truncated).any() else np.zeros(1)
-        for name, values in (("length", lengths), ("terminated_length", terminated)):
-            self._record(f"completions/mean_{name}", values.mean())
-            self._record(f"completions/min_{name}", values.min())
-            self._record(f"completions/max_{name}", values.max())
-        self._record("completions/clipped_ratio", truncated.mean())
+        self._record_lengths(lengths, truncated)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             for column, reward_func in enumerate(self._reward_funcs):
@@ -1602,6 +1603,14 @@ class GRPOBatchPlan:
                 self._record(f"rewards/{name}/std", np.nanstd(rewards[:, column], ddof=1))
         for name, value in reward_stats.items():
             self._record(name, value)
+
+    def _record_lengths(self, lengths, truncated):
+        terminated = lengths[~truncated] if (~truncated).any() else np.zeros(1)
+        for name, values in (("length", lengths), ("terminated_length", terminated)):
+            self._record(f"completions/mean_{name}", values.mean())
+            self._record(f"completions/min_{name}", values.min())
+            self._record(f"completions/max_{name}", values.max())
+        self._record("completions/clipped_ratio", truncated.mean())
 
     def batch_family(self, index):
         rows = self.batch_size
@@ -1709,7 +1718,7 @@ class GRPOBatchPlan:
 
 
 def _encode_grpo_prompts(
-    dataset, tokenizer, sampling, max_seq_length, max_prompt_length, processor=None, vision=None,
+    dataset, tokenizer, sampling, max_seq_length, max_prompt_length, processor=None, vision=None, encode=None,
 ):
     """Prompt ids, completion budgets and whether this is a vision dataset: as TRL reads it, an image column in the first row, here also holding an image."""
     if getattr(tokenizer, "eos_token_id", None) is None:
@@ -1735,7 +1744,8 @@ def _encode_grpo_prompts(
                 "is text or vision. Give the first row an `images` field, empty if it has none."
             )
         # TRL tokenizes prompts with add_special_tokens=False: a chat template supplies its own BOS.
-        ids, _, images, inputs = _encode_grpo_prompt(tokenizer, row, processor, vision)
+        ids, _, images, inputs = (
+            (encode(row), None, (), None) if encode else _encode_grpo_prompt(tokenizer, row, processor, vision))
         signatures.append(None if inputs is None else _media_signature(inputs, len(ids)))
         holds_images = holds_images or bool(images)
         if not ids or len(ids) >= max_seq_length:
@@ -1777,7 +1787,7 @@ def create_grpo_batch_plan(
     shuffle=True, seed=None, num_batches=None, num_epochs=None, processor=None, model_config=None, model=None,
     group_by_length=False, skip_zero_advantage=False, sample_weighting=None, prefix_grouping=False,
     first_pass_old_logps=False,
-    rollout_logprobs_as_old=False, token_advantages=False,
+    rollout_logprobs_as_old=False, token_advantages=False, encode=None, plan_type=GRPOBatchPlan,
 ):
     """Encode prompts once; TRL RepeatSampler schedule; batch_size counts completions;
     group_by_length sorts rows by length within each optimizer step; skip_zero_advantage puts
@@ -1785,7 +1795,7 @@ def create_grpo_batch_plan(
     if processor is not None:
         tokenizer = _get_processor_tokenizer(processor)
     prompt_ids, max_tokens, vision, signatures = _encode_grpo_prompts(
-        dataset, tokenizer, sampling, max_seq_length, max_prompt_length, processor,
+        dataset, tokenizer, sampling, max_seq_length, max_prompt_length, processor, encode=encode,
     )
     if batch_size * steps_per_generation % num_generations:
         raise ValueError(
@@ -1828,7 +1838,7 @@ def create_grpo_batch_plan(
             f"Unsloth MLX GRPO: the dataset has {len(prompt_ids)} prompt(s), fewer "
             f"than the {chunk} one generation samples from."
         )
-    return GRPOBatchPlan(
+    return plan_type(
         dataset, tokenizer, prompt_ids, max_tokens, schedule,
         cycle_length=cycle_length, num_generations=num_generations,
         batch_size=batch_size, steps_per_generation=steps_per_generation,
@@ -1845,24 +1855,34 @@ def create_grpo_batch_plan(
 
 
 
+def check_grpo_eval_groups(batch_size, num_generations):
+    if batch_size % num_generations:
+        raise ValueError(
+            f"Unsloth MLX GRPO: per_device_eval_batch_size={batch_size} must be "
+            f"divisible by num_generations={num_generations}, so each "
+            "evaluation batch holds whole groups."
+        )
+
+
 def create_grpo_eval_plan(
     dataset, tokenizer, *, num_generations, batch_size, sampling, max_seq_length,
     score_temperature=None, scale_rewards="group", mask_truncated_completions=False,
     with_reference=False, max_prompt_length=None, seed=None, processor=None, model_config=None, model=None, sample_weighting=None,
-    token_advantages=False,
+    token_advantages=False, encode=None, plan_type=GRPOBatchPlan,
 ):
     """TRL's eval RepeatSampler order, one generation per batch_size completions (last batch may be short), on its own
     seed stream without advancing num_input_tokens_seen; sample_weighting is training's, so eval_loss scores it."""
+    check_grpo_eval_groups(batch_size, num_generations)
     if processor is not None:
         tokenizer = _get_processor_tokenizer(processor)
     prompt_ids, max_tokens, vision, _ = _encode_grpo_prompts(
-        dataset, tokenizer, sampling, max_seq_length, max_prompt_length, processor,
+        dataset, tokenizer, sampling, max_seq_length, max_prompt_length, processor, encode=encode,
     )
     seed = _normalize_seed(seed)
     order = _RepeatSamplerOrder(len(prompt_ids), seed, True)(0)
     chunk = batch_size // num_generations
     schedule = tuple(tuple(order[start:start + chunk]) for start in range(0, len(order), chunk))
-    return GRPOBatchPlan(
+    return plan_type(
         dataset, tokenizer, prompt_ids, max_tokens, schedule,
         cycle_length=len(schedule), num_generations=num_generations,
         batch_size=batch_size, steps_per_generation=1, num_iterations=1,
@@ -2020,6 +2040,8 @@ def _is_torch_module(func):
 class _RewardModel:
     """A Hugging Face sequence-classification reward model scored as TRL scores one: logit 0 of each rendered prompt + completion, on the device it was given."""
 
+    template_kwargs = {}
+
     def __init__(self, model, tokenizer):
         if tokenizer is None:
             from transformers import AutoTokenizer
@@ -2035,7 +2057,7 @@ class _RewardModel:
         # The completion, not the prompt: an assistant-only prompt is empty once its turn moves into the completion.
         if _is_conversational_prompt(completions[0]):
             texts = [
-                self.tokenizer.apply_chat_template(prompt + completion, tools=None, tokenize=False)
+                self.tokenizer.apply_chat_template(prompt + completion, tokenize=False, **{**self.template_kwargs, "tools": self.template_kwargs.get("tools") or None})
                 for prompt, completion in zip(prompts, completions)
             ]
         else:
