@@ -19343,19 +19343,11 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
         )
 
 
-def save_merged_model(model, tokenizer, path, dequantize=False,
-                      quantize_unquantized=False):
-    """Fuse LoRA and save an HF-style merged dir (sharded safetensors, config, tokenizer, card); dequantize=True writes
-    fp16/bf16 for GGUF; quantize_unquantized is only set by merged_4bit, never inferred from dequantize=False
-    (push_to_hub_merged's default, which must keep precision)."""
-    from mlx_lm.utils import save_model, create_model_card, dequantize_model
+def _save_merged_weights(model, path, dequantize, quantize_unquantized):
+    """Fuse `model` and write its shards into `path`; returns the saved model and its config."""
+    from mlx_lm.utils import save_model, dequantize_model
     from mlx.utils import tree_unflatten
 
-    refuse_released_vision(model, "saving")
-    if (repack := sys.modules.get(f"{__package__}.repack")) is not None:
-        repack.restore_model(model)   # Fast Verify layouts are not a checkpoint format
-    path = Path(path)
-    path.mkdir(parents=True, exist_ok=True)
     restore_after_save = None
 
     # Fuse LoRA weights into base model (mlx-lm pattern)
@@ -19426,6 +19418,23 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
             restore_after_save = None
         for m, params in full_module_params:
             m.update(params)
+    return model, config
+
+
+def save_merged_model(model, tokenizer, path, dequantize=False,
+                      quantize_unquantized=False):
+    """Fuse LoRA and save an HF-style merged dir (sharded safetensors, config, tokenizer, card); dequantize=True writes
+    fp16/bf16 for GGUF; quantize_unquantized is only set by merged_4bit, never inferred from dequantize=False
+    (push_to_hub_merged's default, which must keep precision)."""
+    from mlx_lm.utils import create_model_card
+    from . import repack
+
+    refuse_released_vision(model, "saving")
+    path = Path(path)
+    with repack.conversion_lock:
+        repack.restore_model(model)   # Fast Verify layouts are not a checkpoint format
+        path.mkdir(parents=True, exist_ok=True)
+        model, config = _save_merged_weights(model, path, dequantize, quantize_unquantized)
 
     if config:
         is_vlm = _is_vlm_model(model) or _has_vision_config(config)
