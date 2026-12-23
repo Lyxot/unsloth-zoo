@@ -421,7 +421,7 @@ def test_gkd_trainer_takes_trl_names_and_defaults(monkeypatch):
 
 def test_distillation_rows_with_media_are_refused():
     from unsloth_zoo.mlx.trainer import (
-        MLXGOLDConfig, MLXGOLDTrainer, MLXIWOPDConfig, MLXIWOPDTrainer, _chatml_rows, _distillation_prompt_rows,
+        MLXGOLDConfig, MLXGOLDTrainer, MLXIWOPDConfig, MLXIWOPDTrainer, MLXSDFTConfig, MLXSDFTTrainer, _chatml_rows, _distillation_prompt_rows,
     )
 
     asked = [{"role": "user", "content": [{"type": "image", "image": "a"}, {"type": "text", "text": "what"}]}]
@@ -435,10 +435,12 @@ def test_distillation_rows_with_media_are_refused():
                 _chatml_rows(data, None)
     pair = {"prompt": "a", "completion": "b"}
     assert list(_chatml_rows(table([pair]), None)) == _chatml_rows([pair], None) == [pair]
+    vars(own := object.__new__(MLXSDFTTrainer)).update(args=MLXSDFTConfig(output_dir="o"), model=None, tokenizer=None)
     for stage in (
         lambda row: _distillation_prompt_rows([row], types.SimpleNamespace(eos_token_id=0)),
         lambda row: object.__new__(MLXGOLDTrainer)._distillation_dataset([row], None, MLXGOLDConfig(output_dir="o")),
         lambda row: object.__new__(MLXIWOPDTrainer)._distillation_dataset([row], types.SimpleNamespace(eos_token_id=0), MLXIWOPDConfig(output_dir="o")),
+        lambda row: own._plan_options()["encode"](row),
     ):
         with pytest.raises(ValueError, match="holds images"):
             stage({"prompt": asked, "messages": asked})

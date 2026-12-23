@@ -16,8 +16,9 @@
 
 """GOLD, IW-OPD, SDFT, SDPO, qat_distill and tool-calling distillation on real MLX, each loss against its definition."""
 
-import numpy as np
 from types import SimpleNamespace
+
+import numpy as np
 import pytest
 
 mx = pytest.importorskip("mlx.core", reason="needs real MLX")
@@ -460,3 +461,208 @@ def test_iw_opd_rows_follow_trls_collator(monkeypatch):
     batch = mx.array([row["input_ids"], answered["input_ids"]]), None, mx.array([row["labels"], answered["labels"]])
     (_, _, kept, _), _ = trainer._distillation_batch_hook(None, None)(batch, 0)
     assert kept.tolist() == [[-100] * 4, [-100] * 3 + [tokenizer.eos_token_id]]
+
+
+def _self_distilled(mode, chunk_size=2, **options):
+    from unsloth_zoo.mlx import self_distill
+
+    fields = dict(mode=mode, alpha=1.0 if mode == "sampled_token" else 0.3, top_k=3, add_tail=False, is_clip=None, temperature=2.0)
+    settings = self_distill.SelfDistillation(**{**fields, **options})
+    teacher = _Table(8, 1)
+    loss_fn = self_distill.build_self_distillation_loss_fn(settings, lambda model: distill.teacher_context(teacher, None)(model),
+                                                           None, "sdft", chunk_size)
+    rows, prompts = [([1, 2, 3, 4, 5], 2), ([6, 7, 1], 1)], [[7, 1, 2], [6, 5, 4, 3]]
+    ids, _, _ = _batch(*rows)
+    view_ids, _, _ = _batch(*((prompt + row[cut:], 0) for prompt, (row, cut) in zip(prompts, rows)))
+    view = self_distill.TeacherView(view_ids, np.array([3, 4]), np.array([True, True]))
+    lengths = mx.array([[cut, len(row)] for row, cut in rows])
+    return loss_fn, teacher, view, (ids, lengths, None, mx.array([1.0, -0.5]), mx.array([True, True]))
+
+
+@pytest.mark.parametrize("mode, options", [
+    ("sampled_token", {}), ("full_logits", {}), ("topk_logits", {}), ("topk_logits", {"add_tail": True}),
+    ("full_logits", {"is_clip": 1.1}), ("full_logits", {"skip": 1}),
+])
+def test_self_distillation_reads_the_teachers_own_prompt(mode, options):
+    student = _Table(8, 0)
+    loss_fn, teacher, view, batch = _self_distilled(mode, **options)
+    ids, logs_t = np.array(batch[0]), nn.log_softmax(teacher(view.inputs) / 2.0, axis=-1)
+    old = nn.log_softmax(student(batch[0]) / 2.0, axis=-1) - 0.2  # the clip's ratio is e^0.2
+    old = mx.take_along_axis(old[:, :-1], batch[0][:, 1:, None], axis=-1)[..., 0] if "is_clip" in options else None
+    skip = options.get("skip", 0)
+
+    def reference(logits):
+        logs, means = nn.log_softmax(logits / 2.0, axis=-1), []
+        for row, start, end, shift in ((0, 2, 5, 1), (1, 1, 3, 3)):
+            parts = []
+            for k in range(start + skip, end):
+                s, t = logs[row, k - 1], logs_t[row, k - 1 + shift]
+                if mode == "sampled_token":
+                    s, t = s[ids[row, k]], t[ids[row, k]]
+                    parts.append(mx.stop_gradient(s - t) * s)
+                    continue
+                if mode == "topk_logits":
+                    top = mx.argsort(-mx.stop_gradient(s))[:3]
+                    s, t = mx.exp(s[top]), mx.exp(t[top])
+                    if options:
+                        s, t = (mx.concatenate([p, 1 - p.sum(keepdims=True)]) for p in (s, t))
+                    s, t = mx.log(s / s.sum()), mx.log(t / t.sum())
+                mix = mx.logaddexp(s + np.log(0.7), t + np.log(0.3))
+                parts.append((0.3 * mx.exp(t) * (t - mix) + 0.7 * mx.exp(s) * (s - mix)).sum())
+            means.append(mx.stack(parts).mean())
+        return mx.stack(means).mean() * min(np.exp(0.2), options.get("is_clip", 9.0)) ** ("is_clip" in options)
+
+    _agree(loss_fn, reference, student, *batch, old, view)
+
+
+def test_sdpo_mixes_a_clipped_policy_term_with_distillation_of_active_rows():
+    from unsloth_zoo.mlx.trainer import MLXSDPOConfig, grpo_objective
+
+    config = MLXSDPOConfig(output_dir="o", per_device_train_batch_size=2, num_generations=2, distillation_weight=0.25)
+    student = _Table(8, 0)
+    loss_fn, teacher, view, batch = _self_distilled("full_logits", policy=grpo_objective(config), weight=0.25)
+    alone = _self_distilled("full_logits")[0]
+    view = view._replace(active=np.array([False, True]))
+    logs = nn.log_softmax(student(batch[0]) / 2.0, axis=-1)
+    ids = np.array(batch[0])
+    old = mx.zeros((2, 4)) + mx.take_along_axis(logs[:, :-1], batch[0][:, 1:, None], axis=-1)[..., 0] - 0.4
+    old = old.at[1, 3].add(-100)  # a reused rollout's cover positions outside the completion, here with a negative advantage
+
+    def reference(logits):
+        new, parts = nn.log_softmax(logits / 2.0, axis=-1), []
+        for row, steps, advantage in ((0, range(1, 4), 1.0), (1, range(0, 2), -0.5)):
+            for k in steps:
+                ratio = mx.exp(new[row, k, ids[row, k + 1]] - old[row, k])
+                parts.append(-mx.minimum(ratio * advantage, mx.clip(ratio, 1 - config.epsilon, 1 + (
+                    config.epsilon if config.epsilon_high is None else config.epsilon_high)) * advantage))
+        return 0.75 * mx.stack(parts).mean() + 0.25 * alone(
+            _Given(logits), *batch[:4], mx.array([False, True]), old, view._replace(active=np.array([True, True])))[0]
+
+    _agree(loss_fn, reference, student, *batch, old, view)
+
+
+class _Given(nn.Module):
+    """A model whose logits are already known."""
+
+    def __init__(self, logits):
+        super().__init__()
+        object.__setattr__(self, "logits", logits)
+
+    def __call__(self, ids):
+        return self.logits
+
+
+def test_self_distillation_prompts_keep_one_bos():
+    from unsloth_zoo.mlx.self_distill import prompt_ids
+
+    tokenizer = SimpleNamespace(bos_token="^", encode=lambda text, add_special_tokens: list(b"^" * add_special_tokens + text.encode()))
+    assert prompt_ids(tokenizer, "a") == prompt_ids(tokenizer, "^a") == tuple(b"^a")
+
+
+def test_sdpo_teacher_prompts_hold_a_groups_success_and_feedback():
+    from unsloth_zoo.mlx import self_distill
+    from unsloth_zoo.mlx.trainer import MLXSDPOConfig
+
+    plan = self_distill.SDPOPlan.__new__(self_distill.SDPOPlan)
+    plan.options = MLXSDPOConfig(output_dir="o", per_device_train_batch_size=2, num_generations=2, include_environment_feedback=True)
+    plan.num_generations, plan.scale_rewards, plan._reward_weights, plan.pad_id = 2, "group", [1.0, 0.5], 0
+    values = {}
+    plan._record, plan._decode = values.__setitem__, lambda ids: "".join(map(chr, ids))
+    plan._tokenizer = SimpleNamespace(encode=lambda text, **_: [ord(c) for c in text], bos_token=None)
+    rewards = np.array([[1.0, 0.0], [0.0, 0.0], [0.2, np.nan], [0.0, 0.4]], np.float32)
+    advantages, _ = plan._group_advantages(rewards)
+    assert advantages[0] == pytest.approx(0.5 / (np.std([1.0, 0.0], ddof=1) + 1e-4)) and advantages[2] == pytest.approx(0, abs=1e-5)
+    rows = [{"prompt": "Q"}, {"prompt": "Q"}, {"prompt": "R"}, {"prompt": "R", "privileged_context": "bad"}]
+    contexts, active = plan._teacher_prompts([0, 0, 1, 1], rows, [[72, 105, 0], [111], [112], [113]])
+    texts = ["".join(map(chr, ids)) for ids in contexts]
+    assert active.tolist() == [False, True, False, True]  # a success does not teach itself
+    assert texts[0] == "Q" and texts[2] == "R" and "Correct solution:\n\nHi\n" in texts[1] and "\n\nbad\n" in texts[3]
+    chat = [{"role": "user", "content": "2+2"}, {"role": "assistant", "content": "It is "}]
+    assert plan._reward_inputs([chat], ["4"]) == ([chat], [[{"role": "assistant", "content": "4"}]])
+    assert plan._reward_inputs(["2+2"], ["4"]) == (["2+2"], ["4"])
+    assert values["self_distillation/success_group_fraction"] == 0.5 and values["self_distillation/feedback_used_fraction"] == 0.25
+
+
+def test_sdpo_judges_as_trl_and_refuses_streams(monkeypatch):
+    from datasets import Dataset
+
+    from unsloth_zoo.mlx import grpo, trainer as trainers
+
+    def built(self, train, held, *, args, reward_funcs):
+        self.args, self.reward_funcs, self.train_dataset, self.eval_dataset = args, reward_funcs, train, held
+        self.model, self.tokenizer, self._is_vlm = None, None, False
+
+    with pytest.raises(ValueError, match="whole groups"):  # however the evaluation came about
+        grpo.create_grpo_eval_plan(None, None, batch_size=3, num_generations=2, sampling=None, max_seq_length=8)
+    monkeypatch.setattr(trainers.MLXGRPOTrainer, "__init__", built)
+    monkeypatch.setattr(trainers, "create_grpo_eval_plan", lambda *_, **__: SimpleNamespace(with_old_logps=False))
+    judge, own = object.__new__(grpo._RewardModel), SimpleNamespace(template_kwargs="its own")
+    rows, splits = Dataset.from_list([{"prompt": "a"}] * 2), {"a": [{"prompt": "b"}]}
+    for clip, iterations, scored in ((0.5, 2, True), (2.0, 2, False), (0.5, 1, False)):
+        config = trainers.MLXSDPOConfig(output_dir="o", per_device_train_batch_size=4, num_generations=2, distillation_is_clip=clip,
+                                        num_iterations=iterations, chat_template_kwargs={"style": 1})
+        trainer = trainers.MLXSDPOTrainer(rows, splits, args=config, reward_funcs=[judge, own])
+        assert trainer.train_dataset is rows and trainer.eval_dataset is splits
+        assert judge.template_kwargs == {"style": 1} and own.template_kwargs == "its own"
+        assert trainer._create_grpo_eval_plan(None, 2).with_old_logps is scored  # TRL caps the ratio of 1 at a clip below it
+    planned = []
+    for trainer.args.eval_steps in (0, 5):
+        trainer._static_cadence_enabled = lambda _: True
+        planned.append(trainer._plans_eval())
+    assert planned == [False, True] and trainers.MLXGRPOTrainer._plans_eval(None)
+    with pytest.raises(ValueError, match="its own length"):
+        trainers.MLXSDPOTrainer(rows.to_iterable_dataset(), None, args=config, reward_funcs=[judge])
+
+
+def test_sdft_prompts_and_config_checks():
+    from unsloth_zoo.mlx import grpo
+    from unsloth_zoo.mlx.self_distill import sdft_teacher_ids
+    from unsloth_zoo.mlx.trainer import MLXSDFTConfig, MLXSDFTTrainer
+
+    tokenizer = _tokenizer("the café and the naïve cat sat there", 280)
+    turns = [{"role": "user", "content": "the cat"}]
+    config = MLXSDFTConfig(output_dir="o", per_device_train_batch_size=2, num_generations=2)
+    (ids,) = sdft_teacher_ids(tokenizer, [{"prompt": turns, "privileged_context": "a fact"}], config)
+    assert tokenizer.decode(ids) == "u:the cat\n\na fact<eos>a:"
+    with pytest.raises(ValueError, match="end with a user message"):
+        sdft_teacher_ids(tokenizer, [{"prompt": [{"role": "assistant", "content": ""}], "privileged_context": "x"}], config)
+    for bad, match in (({"beta": 0.1}, "unexpected arguments: beta"), ({"distillation_mode": "sampled_token"}, "distillation_alpha=1.0"),
+                       ({"num_generations": 3}, "divisible"), ({"use_teacher_server": True}, "NCCL"), ({"teacher_model_kind": "x"}, "one of"),
+                       ({"temperature": 0.0}, "temperature must be positive")):
+        with pytest.raises((TypeError, ValueError, NotImplementedError), match=match):
+            MLXSDFTConfig(output_dir="o", per_device_train_batch_size=2, **{"num_generations": 2, **bad})
+    trainer = object.__new__(MLXSDFTTrainer)
+    trainer._grpo_vllm = True  # the model has an engine
+    vllm = {"temperature": 0, "frequency_penalty": 0.2, "max_tokens": 5, "stop_token_ids": [3]}
+    for use_vllm, options in ((False, {"do_sample": False}), (True, vllm)):
+        trainer.args = MLXSDFTConfig(output_dir="o", num_generations=8, gradient_accumulation_steps=8, per_device_train_batch_size=1,
+                                     top_p=0.5, use_vllm=use_vllm, generation_kwargs=options)
+        greedy = trainer._grpo_sampling()
+        assert mx.argmax(grpo.hf_logits_filter(greedy, mx.array([[2.0, 2.0, 0.0]]))).item() == 0  # one of a tie
+        params = trainer._grpo_vllm_params(SimpleNamespace(stop_ids=(2,)))
+        assert greedy.max_tokens == (5 if use_vllm else trainer.args.max_completion_length)
+        assert [params[k] for k in ("temperature", "frequency_penalty", "stop_token_ids")] == [0, 0.2, [2, 3]] if use_vllm else params is None
+        assert trainer.args.per_device_eval_batch_size == 8  # one whole group
+    trainer.args = MLXSDFTConfig(output_dir="o", num_generations=2, per_device_train_batch_size=2, use_vllm=True,
+                                 max_seq_length=len(ids) + 5, generate_from_teacher=True, generation_kwargs={"ignore_eos": True})
+    trainer.tokenizer, rows = tokenizer, [{"prompt": turns, "privileged_context": "a fact"}] * 2
+    plan = trainer._with_teacher(SimpleNamespace(_max_tokens=[9, 3], stop_ids=(2,)), rows)
+    assert plan._max_tokens == [5, 3] and trainer._grpo_vllm_params(plan)["stop_token_ids"] == []
+    class Params:  # vLLM's SamplingParams
+        def __init__(self, stop_token_ids=None, ignore_eos=False, top_p=1.0):
+            self.stop_token_ids, self.ignore_eos, self.top_p = stop_token_ids, ignore_eos, top_p
+
+    trainer.args.vllm_sampling_params = Params([2], True, 0.9)
+    trainer.args.generation_kwargs = {"stop_token_ids": [43], "temperature": 0}
+    params = trainer._grpo_vllm_params(plan)
+    assert [params[k] for k in ("stop_token_ids", "temperature", "top_p")] == [[2, 43], 0, 1]  # the caller's stop, though an EOS
+    trainer.args.vllm_sampling_params = Params(None, True)
+    params = trainer._grpo_vllm_params(plan)
+    assert params["ignore_eos"] and params["stop_token_ids"] == [43]  # no EOS of the model's either
+    trainer.args.max_seq_length = len(ids)
+    with pytest.raises(ValueError, match="no room to generate"):
+        trainer._with_teacher(SimpleNamespace(_max_tokens=[9, 3]), rows)
+    for tokens, truncated in (([7, 2, 8, 2], False), ([7, 2, 8], True)):  # through an EOS, which still ends a whole one
+        assert grpo.cut_completion(tokens, "length", eos_id=(2,), pad_id=0, whole=True) == (tokens, truncated)
+    rows = [{"prompt": "a", "source": "x"}, {"prompt": "b"}]  # no reward function reads the uneven column
+    assert grpo.calculate_rewards([], rows, prompts=[], completions=[], completion_ids=[], trainer_state=None).shape == (2, 0)

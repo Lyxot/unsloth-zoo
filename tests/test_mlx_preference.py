@@ -4480,8 +4480,8 @@ def test_grpo_reward_models_are_scored_as_trl_scores_them(monkeypatch):
         pad_token = property(lambda self: None, lambda self, token: setattr(self, "pad_token_id", ord(token)))
 
         def apply_chat_template(self, messages, tools, tokenize):
-            assert tools is None and tokenize is False
-            return "|".join(f"{message['role']}:{message['content']}" for message in messages)
+            assert tokenize is False
+            return ("|" if tools is None else f"~{tools}~").join(f"{message['role']}:{message['content']}" for message in messages)
 
         def __call__(self, text, **kwargs):
             self.calls.append(kwargs)
@@ -4512,6 +4512,10 @@ def test_grpo_reward_models_are_scored_as_trl_scores_them(monkeypatch):
             expected = judge(**tokenizer(texts)).logits[:, 0]
         assert np.allclose(rewards, np.stack([np.ones(2), expected.numpy()], axis=1)) and expected[0] != expected[1]
     assert set(map(repr, tokenizer.calls[:-1:2])) == {repr(dict(return_tensors="pt", padding=True, padding_side="right", add_special_tokens=False))}
+    for tools, between in (["x"], "~['x']~"), ([], "|"):  # SDPO's chat_template_kwargs; TRL reads an empty list as None
+        funcs[1].template_kwargs = {"tools": tools}
+        with torch.inference_mode():
+            assert funcs[1]([chat[:1]], [chat[1:]]) == judge(**tokenizer([f"user:2+2?{between}assistant:It is "])).logits[:, 0].tolist()
 
 
 def test_grpo_rewards_advantages_and_reward_inputs_follow_trl():
@@ -5254,6 +5258,7 @@ def test_grpo_samples_through_a_vllm_engine_only_with_lora(tmp_path, monkeypatch
         trainer.args.vllm_sampling_params = Params(True, own)
         params = trainer._grpo_vllm_params(plan)
         assert plan.stop_ids == (2, 9) and (not outcome or params["stop_token_ids"] == stops and params["ignore_eos"])
+    assert trainer._create_grpo_eval_plan(_grpo_rows(), 2).stop_ids == (2, 9)
 
 
 def test_grpo_trains_and_evaluates_through_the_vllm_engine(tmp_path, monkeypatch):
