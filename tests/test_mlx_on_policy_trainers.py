@@ -90,8 +90,8 @@ def test_gold_rows_split_at_the_prompts_bytes():
     tokenizer = _tokenizer("the café and the naïve cat sat there", 280)
     row = {"prompt": "the café", "completion": " naïve cat"}
     got = gold.gold_row(tokenizer, row)
-    assert got.ids[-1] == tokenizer.eos_token_id
-    assert tokenizer.decode(got.ids[:got.cut]) == "the café"
+    assert (got.prompt, got.completion) == tuple(row.values()) and got.ids[-1] == tokenizer.eos_token_id
+    assert tokenizer.decode(got.ids[:got.cut]) == "the café" and got.ends[-2:] == [len(" naïve cat".encode())] * 2
     slow = SimpleNamespace(eos_token_id=9, encode=lambda text, **_: {"a ": [1, 3], "a b": [1, 2]}[text])  # no fast backend
     assert gold.gold_row(slow, {"prompt": "a ", "completion": "b"})[:2] == ([1, 2, 9], 1)
     short = gold.gold_row(tokenizer, row, max_length=len(got.ids) - 1)  # keeps the end
@@ -100,7 +100,7 @@ def test_gold_rows_split_at_the_prompts_bytes():
     chat = gold.gold_row(tokenizer, {"messages": [*turns, {"role": "user", "content": "and"}]})  # up to the last answer
     shared = [{"from": turn["role"], "value": turn["content"]} for turn in turns]  # ShareGPT's names
     assert gold.gold_row(tokenizer, {"conversations": shared}) == gold.gold_row(tokenizer, {"messages": turns})
-    assert [tokenizer.decode(part) for part in (chat.ids[:chat.cut], chat.ids[chat.cut:])] == ["u:the cat<eos>a:", "sat<eos>"]
+    assert (chat.prompt, chat.completion) == ("u:the cat<eos>a:", "sat<eos>")
     with pytest.raises(ValueError, match="no prompt tokens left"):
         gold.gold_row(tokenizer, row, max_length=2)
     hint = {**row, "prompt": turns[:1], "completion": turns[1:], "hint": "a fact"}
@@ -188,3 +188,130 @@ def test_gold_config_checks():
     config.vllm_sync_frequency = 4
     with pytest.warns(UserWarning, match="live weights"):
         _validate_gold_config(config)
+
+
+def _cross_batch():
+    """Two rows whose tokens end on different bytes: groups ([0, 1], [0]), ([2], [1]), ([3], [2, 3]) and ([0], [0, 1])."""
+    rows = [gold.CrossRow([1, 2, 3, 4, 5, 6, 0], 2, [1, 3, 4, 6, 6], [7, 8, 9, 1, 2, 3, 9], 2, [3, 4, 5, 6, 6]),
+            gold.CrossRow([5, 4, 3, 0], 2, [2, 2], [3, 2, 1, 5, 9], 2, [1, 2, 2])]
+    groups = [(0, [0, 1], [0]), (0, [2], [1]), (0, [3], [2, 3]), (1, [0], [0, 1])]
+    ids, lengths, labels = _batch(*((row.ids, row.cut) for row in rows))
+    padding = ((0, 0), (0, 2))  # a batch may be wider than its longest row
+    return rows, groups, (mx.pad(ids, padding), lengths, mx.pad(labels, padding, constant_values=-100))
+
+
+def _merged(probs, row, cut, ids, group, bayesian):
+    base = group[-1] if bayesian else group[0]
+    out = probs[row, cut + base - bayesian]
+    for k in group:
+        out = out if k == base else out * probs[row, cut + k - bayesian, ids[cut + k]]
+    return out
+
+
+@pytest.mark.parametrize("chunk_size", [0, 2])
+@pytest.mark.parametrize("bayesian, hybrid", [(False, False), (True, False), (False, True)])
+def test_uld_compares_sorted_probabilities_of_byte_aligned_groups(bayesian, hybrid, chunk_size):
+    student, teacher, (rows, groups, batch) = _Table(8, 0), _Table(10, 1), _cross_batch()
+    options = gold.ULDOptions(bayesian=bayesian, crossentropy_weight=0.3, student_temperature=2.0, distillation_weight=0.7,
+                              matched=([1, 2], [3, 0]) if hybrid else None)
+    view = gold.GOLDView(gold.uld_view(rows, batch[0].shape[1], options, 9, chunk_size), False)
+    other = mx.softmax(teacher(_batch(*((row.teacher_ids, 0) for row in rows))[0]), axis=-1)
+
+    def l1(a, b):
+        a, b = -mx.sort(-a), -mx.sort(-b)
+        return mx.abs(mx.concatenate([a, mx.zeros(len(b) - len(a))]) - b).sum()
+
+    def reference(logits):
+        probs, total = mx.softmax(logits / 2.0, axis=-1), 0.0
+        for row, mine, theirs in groups:
+            s = _merged(probs, row, rows[row].cut, rows[row].ids, mine, bayesian)
+            t = _merged(other, row, rows[row].teacher_cut, rows[row].teacher_ids, theirs, bayesian)
+            if hybrid:  # the JSD of the shared tokens at their vocabulary share, the L1 of the rest
+                a, b = mx.log(s[mx.array([1, 2])]), mx.log(t[mx.array([3, 0])])
+                mix = mx.logaddexp(a, b) - np.log(2)
+                jsd = 0.5 * (mx.exp(a) * (a - mix) + mx.exp(b) * (b - mix)).sum()
+                rest = l1(s[mx.array([0, 3, 4, 5, 6, 7])], t[mx.array([1, 2, 4, 5, 6, 7, 8, 9])])
+                part = 0.2 * jsd + 0.8 * rest
+            else:
+                part = l1(s, t)
+            total = total + part / (3 if row == 0 else 1) / 2
+        logs = nn.log_softmax(logits, axis=-1)
+        ce = [-logs[i, k - 1, row.ids[k]] for i, row in enumerate(rows) for k in range(row.cut, len(row.ids))]
+        return 0.7 * total + 0.3 * mx.stack(ce).mean()
+
+    loss_fn = gold.build_uld_loss_fn(options, distill.teacher_context(teacher, None), None, None, 8, 10, chunk_size)
+    _agree(loss_fn, reference, student, *batch, view)
+    assert loss_fn(student, *batch, view)[1].item() == 2  # eval_loss weighs rows, as the loss does
+
+
+def test_gold_reads_the_teachers_tokenizer_at_the_teachers_revision(monkeypatch):
+    from transformers import AutoTokenizer
+    from unsloth_zoo.mlx.trainer import MLXGOLDConfig, MLXGOLDTrainer
+
+    asked, trainer = [], object.__new__(MLXGOLDTrainer)
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda name, revision: asked.append((name, revision)) or 1 / 0)
+    trainer.args = MLXGOLDConfig(output_dir="o", use_uld_loss=True, teacher_tokenizer_name_or_path="t",
+                                 teacher_model_init_kwargs={"revision": "r"})
+    for trainer._gkd_teacher in ("t", "other"):
+        with pytest.raises(ZeroDivisionError):
+            trainer._check_distillation_tokenizers(None, 8, 8)
+    assert asked == [("t", "r"), ("t", None)]
+
+
+def test_cross_rows_share_text_and_bytes():
+    ours = _tokenizer("the café and the naïve cat sat there", 280)
+    theirs = _tokenizer("a naïve café: the cat, sat. there there there", 275)
+    row = gold.gold_row(ours, {"prompt": "the café", "completion": " naïve cat"})
+    batch, note = _batch((row.ids, row.cut)), (row.prompt, row.completion, row.ends)
+    (read,) = gold.cross_rows(batch, False, [note], ours, theirs, True)
+    assert theirs.decode(read.teacher_ids) == "the café naïve cat<eos>"
+    assert theirs.decode(read.teacher_ids[:read.teacher_cut]) == "the café"
+    (sampled,) = gold.cross_rows(batch, True, None, ours, theirs, True)  # its text comes from its ids, EOS included
+    assert sampled.teacher_ids == read.teacher_ids[:-1] + [theirs.eos_token_id] * 2
+    assert sampled.ends[:-1] == read.ends[:-1]
+    assert [e for _, group in gold.aligned_groups(read.ends, read.teacher_ends) for e in group] == list(range(len(read.teacher_ends)))
+    assert gold.cross_rows(batch, False, [None], ours, theirs, True)[0].teacher_ids == []  # a masked row
+
+
+@pytest.mark.parametrize("chunk_size", [0, 2])
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_xtoken_reads_the_teacher_through_a_projection(tmp_path, hybrid, chunk_size):
+    torch = pytest.importorskip("torch")
+    student, teacher, (rows, groups, batch) = _Table(8, 0), _Table(10, 1), _cross_batch()
+    weights = np.zeros((8, 10), np.float32)  # student 5 has no teacher token, 6 and 7 share one
+    for s, t, w in ((0, 9, 1.0), (1, 3, 0.7), (1, 4, 0.3), (2, 0, 1.0), (3, 5, 0.5), (3, 6, 0.5), (4, 1, 1.0), (6, 2, 0.8), (7, 2, 0.9)):
+        weights[s, t] = w
+    order = np.argsort(-weights, axis=1, kind="stable")[:, :2]
+    kept = np.take_along_axis(weights, order, 1)
+    path = tmp_path / "projection.pt"
+    torch.save({"indices": torch.tensor(np.where(kept > 0, order, -1)), "likelihoods": torch.tensor(kept)}, path)
+    options = gold.XTokenOptions(8, 10, 0, 9, hybrid=hybrid, temperature=2.0, dynamic_scaling=False, kl_weight=0.6,
+                                 ce_scale=0.3, uncommon_topk=2)
+    view = gold.GOLDView(gold.xtoken_view(rows, batch[0].shape[1], options, 9, chunk_size), None)
+    other = mx.softmax(teacher(_batch(*((row.teacher_ids, 0) for row in rows))[0]) / 2.0, axis=-1)
+    logs_t = mx.log(other)
+    common = [0, 1, 2, 4, 7], [9, 3, 0, 1, 2]
+
+    def reference(logits):
+        probs, total = mx.softmax(logits / 2.0, axis=-1), 0.0
+        for row, mine, theirs in groups:
+            at, there = mx.array(mine) + rows[row].cut - 1, mx.array(theirs) + rows[row].teacher_cut - 1
+            t = logs_t[row, there].mean(0)
+            if hybrid:
+                s, (a, b) = mx.log(probs[row, at]).mean(0), map(mx.array, common)
+                rest = -mx.sort(-mx.exp(s[mx.array([3, 5, 6])]))[:2], -mx.sort(-mx.exp(t[mx.array([4, 5, 6, 7, 8])]))[:2]
+                total = total + (mx.exp(t[b]) * (t[b] - s[a])).sum() + mx.abs(rest[0] - rest[1]).sum()
+            else:
+                s = probs[row, at].mean(0) @ mx.array(weights)
+                total = total + (mx.exp(t) * (t - mx.log(s / (s.sum() + 1e-10) + 1e-10))).sum()
+        logs = nn.log_softmax(logits, axis=-1)
+        ce = [-logs[i, k - 1, row.ids[k]] for i, row in enumerate(rows) for k in range(row.cut, len(row.ids))]
+        return 0.6 * 4 * total / 4 + 0.3 * mx.stack(ce).mean()
+
+    loss_fn = gold.build_xtoken_loss_fn(options, str(path), distill.teacher_context(teacher, None), None, None, chunk_size)
+    _agree(loss_fn, reference, student, *batch, view)
+    scaled = gold.build_xtoken_loss_fn(options._replace(dynamic_scaling=True), str(path),
+                                       distill.teacher_context(teacher, None), None, None)
+    loss, _, stats = scaled(student, *batch, view)
+    report = scaled._unsloth_preference_report(stats.tolist())
+    assert loss.item() == pytest.approx(2 * report["xtoken/ce_loss"], rel=1e-5) and report["xtoken/num_valid_pairs"] == 2
