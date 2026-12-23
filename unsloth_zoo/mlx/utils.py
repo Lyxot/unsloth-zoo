@@ -13140,7 +13140,6 @@ def _finite_epoch_batch_budget(cycle_length, num_epochs, grad_accum):
 
 
 def _finite_row_schedule(
-    row_count,
     batch_size,
     *,
     order_for_epoch,
@@ -13155,7 +13154,7 @@ def _finite_row_schedule(
     def batches_for_epoch(epoch):
         order = list(order_for_epoch(epoch))
         batches = []
-        for start in range(0, row_count, global_batch_size):
+        for start in range(0, len(order), global_batch_size):
             chunk = _rank_slice_distributed_batch(
                 order[start : start + global_batch_size],
                 batch_size,
@@ -13296,6 +13295,7 @@ def _create_ordered_text_plan(
     assistant_only_loss=False,
     comm_group=None,
     length_sorted_windows=False,
+    row_copies=1,
 ):
     """Build a text batch plan over an explicit dataset order, mirroring CUDA's sampler stream without changing mlx-lm
     batching; under DDP, comm_group expands to global micro-batches and returns this rank's slice."""
@@ -13387,21 +13387,27 @@ def _create_ordered_text_plan(
     def make_order(epoch):
         base_seed = _normalize_seed(seed)
         if dataset_order == "torch_randperm":
-            return _torch_randperm_order(len(tokenized), base_seed + epoch)
-        if dataset_order == "default":
-            return _length_grouped_permutation(len(tokenized), base_seed + epoch)
-        if dataset_order == "length_grouped":
-            return _length_grouped_order(
-                [_text_row_length(row) for row in tokenized],
-                _length_grouped_window(batch_size, comm_group, grad_accum),
+            order = _torch_randperm_order(len(tokenized) // row_copies, base_seed + epoch)
+        elif dataset_order == "default":
+            order = _length_grouped_permutation(len(tokenized) // row_copies, base_seed + epoch)
+        elif dataset_order == "length_grouped":
+            order = _length_grouped_order(
+                [_text_row_length(row) for row in tokenized[::row_copies]],
+                _length_grouped_window(batch_size, comm_group, grad_accum) // row_copies,
                 base_seed + epoch,
             )
-        if dataset_order not in (None, "sequential"):
+        elif dataset_order in (None, "sequential"):
+            order = range(len(tokenized) // row_copies)
+        else:
             raise ValueError(f"Unsupported MLX dataset_order: {dataset_order!r}")
-        return list(range(len(tokenized)))
+        if row_copies > 1:  # as TRL, no last generation batch that is not full
+            window = _length_grouped_window(batch_size, comm_group, grad_accum)
+            _check_fills_window(len(tokenized), window)
+            prompts = window // row_copies
+            order = order[:len(order) // prompts * prompts]
+        return [row * row_copies + copy for row in order for copy in range(row_copies)]
 
     schedule, cycle_length = _finite_row_schedule(
-        len(tokenized),
         batch_size,
         order_for_epoch=make_order,
         num_batches=num_batches,
@@ -13951,7 +13957,8 @@ class _LazyTextPrefetcher:
     _QUIESCE_TIMEOUT = 30.0
 
     def __init__(self, make_iterator, depth, skip_batches=0,
-                 finalize=None, include_epoch=False):
+                 finalize=None, include_epoch=False, on_skipped=None):
+        self._on_skipped = on_skipped
         self._make_iterator = make_iterator
         self._depth = int(depth)
         self._skip_batches = int(skip_batches)
@@ -13978,7 +13985,9 @@ class _LazyTextPrefetcher:
                 if self._stop.is_set():
                     return
                 try:
-                    next(iterator)  # resume fast-forward on the producer thread
+                    skipped = next(iterator)  # resume fast-forward on the producer thread
+                    if self._on_skipped is not None and skipped.labels is not None:
+                        self._on_skipped(skipped.labels)
                 except StopIteration:
                     if self._stop.is_set():
                         return  # cooperative stop during skip, not exhaustion
@@ -14142,6 +14151,25 @@ def _window_batch_permutation(seed, epoch, window_ordinal, count):
     return np.random.RandomState(mix).permutation(count)
 
 
+def _check_fills_window(rows, size):
+    if rows < size:
+        raise ValueError(
+            f"Unsloth MLX: the dataset has only {rows} trainable rows, copies included, but one optimizer step with "
+            f"num_generations > 1 takes {size}. Lower gradient_accumulation_steps or the batch size, or add rows.")
+
+
+def _whole_groups(rows, size, on_dropped=None):
+    """``rows`` without a last group that is not full, whose labels ``on_dropped`` gets."""
+    group = list(itertools.islice(rows, size))
+    if group:
+        _check_fills_window(len(group), size)
+    while len(group) == size:
+        yield from group
+        group = list(itertools.islice(rows, size))
+    if group and on_dropped is not None:
+        on_dropped([labels for _, labels in group])
+
+
 def _iterate_lazy_text_training_batches(
     dataset,
     tokenizer,
@@ -14167,6 +14195,8 @@ def _iterate_lazy_text_training_batches(
     reject_mlx_valued=False,
     should_stop=None,
     width_policy=None,
+    whole_windows=0,
+    on_dropped=None,
 ):
     """Unsized text: sequential or window 1 keeps source order; otherwise pooled windows are stable-sorted by token
     length and full chunks emitted in a seeded permutation, partial chunk last; replayable sources need fresh
@@ -14367,6 +14397,8 @@ def _iterate_lazy_text_training_batches(
                 else _tokenized_rows(pass_source)
             )
             rows_pending = iter(row_iterator)
+            if whole_windows and expected_rows_per_pass is None:
+                rows_pending = _whole_groups(rows_pending, global_batch_size * whole_windows, on_dropped)
             while True:
                 if should_stop is not None and should_stop():
                     return
@@ -14853,10 +14885,12 @@ def iterate_training_batches(dataset, tokenizer, batch_size, max_seq_length,
                              prefetch_batches=0,
                              prefetch_skip_batches=0,
                              prefetch_control=None,
-                             width_policy=None):
+                             width_policy=None, whole_windows=0, on_dropped=None):
     """Streaming MLX batch generator: map-style data keeps mlx-lm batching; unsized text is tokenized incrementally with
     at most length_window_batches global micro-batches of prepared rows held (plus one pass-long cycle-padding batch
-    under DDP); yields (batch, lengths, labels), labels None unless prompt/completion masking."""
+    under DDP); yields (batch, lengths, labels), labels None unless prompt/completion masking. whole_windows=n drops a
+    pass's last rows unless they fill n micro-batches. on_dropped gets the labels of rows dropped so, or skipped while
+    prefetching."""
     from mlx_lm.tuner.trainer import iterate_batches
 
     if _is_mlx_lazy_text_source(dataset):
@@ -14882,6 +14916,8 @@ def iterate_training_batches(dataset, tokenizer, batch_size, max_seq_length,
             length_window_batches=length_window_batches,
             window_seed=seed,
             width_policy=width_policy,
+            whole_windows=whole_windows,
+            on_dropped=on_dropped,
         )
         prefetch_depth = _validate_streaming_prefetch(prefetch_batches)
         if prefetch_depth and _distributed_rank_size(comm_group)[1] == 1:
@@ -14889,6 +14925,7 @@ def iterate_training_batches(dataset, tokenizer, batch_size, max_seq_length,
                 None,
                 prefetch_depth,
                 skip_batches=prefetch_skip_batches,
+                on_skipped=on_dropped,
             )
             prefetcher._make_iterator = (
                 lambda pf=prefetcher: _iterate_lazy_text_training_batches(

@@ -1650,7 +1650,7 @@ def create_preference_batch_plan(
         )
     else:
         schedule, cycle_length = _finite_row_schedule(
-            len(rows), batch_size, order_for_epoch=order_for_epoch,
+            batch_size, order_for_epoch=order_for_epoch,
             num_batches=num_batches, num_epochs=num_epochs, grad_accum=grad_accum,
         )
     pad_id = getattr(tokenizer, "pad_token_id", None)

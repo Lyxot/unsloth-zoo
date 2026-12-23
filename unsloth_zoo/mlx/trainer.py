@@ -1810,6 +1810,13 @@ class MLXTrainingConfig:
             "dtype", "ignore_data_skip", "router_aux_loss_coef", "teacher_server_urls", "teacher_temperature",
             "teacher_top_k", "add_tail_bucket", "token_budget", "max_concurrent_rollouts", "max_staleness",
             "weight_sync_steps", "rollout_worker_timeout", "log_completions_steps",
+            "teacher_tokenizer_name_or_path", "use_privileged_context", "teacher_prompt_template",
+            "privileged_context_column", "use_uld_loss", "uld_token_merge_strategy", "use_extended_uld",
+            "uld_use_hybrid_loss", "uld_hybrid_matched_weight", "uld_hybrid_unmatched_weight", "uld_crossentropy_weight",
+            "uld_distillation_weight", "uld_student_temperature", "uld_teacher_temperature", "uld_skip_student_eos",
+            "uld_skip_teacher_eos", "xtoken_loss_type", "xtoken_projection_matrix_path", "xtoken_temperature",
+            "xtoken_dynamic_scaling", "xtoken_uncommon_topk", "xtoken_vocab_topk", "xtoken_kl_weight", "xtoken_ce_scale",
+            "vllm_sync_frequency", "wandb_log_unique_prompts",
         }
         _field_names = {field.name for field in config_fields}
         copied_all_fields = (_field_names - _appended_fields) <= set(provided)
@@ -2130,6 +2137,69 @@ class MLXAsyncDistillationConfig(MLXTrainingConfig):
     log_completions: bool = field(default=False, kw_only=True)
     log_completions_steps: int = field(default=100, kw_only=True)
     num_completions_to_print: int | None = field(default=None, kw_only=True)
+
+
+@dataclass(init=False)
+class MLXGOLDConfig(MLXTrainingConfig):
+    """TRL's GOLDConfig: lmbda of micro-batches are sampled by the student at temperature, and the generalized JSD with
+    beta is taken at that same temperature against a teacher reading the student's tokens."""
+
+    learning_rate: float = field(default=1e-7, kw_only=True)
+    max_length: int | None = field(default=1024, kw_only=True)
+    temperature: float = field(default=0.9, kw_only=True)
+    top_p: float = field(default=0.95, kw_only=True)
+    top_k: int = field(default=0, kw_only=True)
+    lmbda: float = field(default=0.5, kw_only=True)
+    beta: float = field(default=0.5, kw_only=True)
+    max_completion_length: int = field(default=128, kw_only=True)
+    teacher_model_revision: str | None = field(default=None, kw_only=True)
+    teacher_model_init_kwargs: dict | str | None = field(default=None, kw_only=True)
+    teacher_tokenizer_name_or_path: str | None = field(default=None, kw_only=True)
+    disable_dropout: bool = field(default=True, kw_only=True)
+    seq_kd: bool = field(default=False, kw_only=True)
+    use_privileged_context: bool = field(default=False, kw_only=True)
+    teacher_prompt_template: str | None = field(default=None, kw_only=True)
+    privileged_context_column: str = field(default="privileged_context", kw_only=True)
+    num_generations: int = field(default=1, kw_only=True)
+    generation_batch_size: int | None = field(default=None, kw_only=True)
+    use_uld_loss: bool = field(default=False, kw_only=True)
+    uld_token_merge_strategy: str = field(default="observed", kw_only=True)
+    use_extended_uld: bool = field(default=True, kw_only=True)
+    uld_use_hybrid_loss: bool = field(default=False, kw_only=True)
+    uld_hybrid_matched_weight: float | None = field(default=None, kw_only=True)
+    uld_hybrid_unmatched_weight: float | None = field(default=None, kw_only=True)
+    uld_crossentropy_weight: float = field(default=0.0, kw_only=True)
+    uld_distillation_weight: float = field(default=1.0, kw_only=True)
+    uld_student_temperature: float = field(default=1.0, kw_only=True)
+    uld_teacher_temperature: float = field(default=1.0, kw_only=True)
+    uld_skip_student_eos: bool = field(default=True, kw_only=True)
+    uld_skip_teacher_eos: bool = field(default=True, kw_only=True)
+    xtoken_loss_type: str = field(default="none", kw_only=True)
+    xtoken_projection_matrix_path: str | None = field(default=None, kw_only=True)
+    xtoken_temperature: float = field(default=1.0, kw_only=True)
+    xtoken_dynamic_scaling: bool = field(default=True, kw_only=True)
+    xtoken_uncommon_topk: int = field(default=8192, kw_only=True)
+    xtoken_vocab_topk: int = field(default=8192, kw_only=True)
+    xtoken_kl_weight: float = field(default=1.0, kw_only=True)
+    xtoken_ce_scale: float = field(default=0.1, kw_only=True)
+    use_vllm: bool = field(default=False, kw_only=True)
+    vllm_mode: str = field(default="colocate", kw_only=True)
+    vllm_server_base_url: str | None = field(default=None, kw_only=True)
+    vllm_server_host: str = field(default="0.0.0.0", kw_only=True)
+    vllm_server_port: int = field(default=8001, kw_only=True)
+    vllm_server_timeout: float = field(default=240.0, kw_only=True)
+    vllm_group_port: int = field(default=51216, kw_only=True)
+    vllm_gpu_memory_utilization: float = field(default=0.9, kw_only=True)
+    vllm_tensor_parallel_size: int = field(default=1, kw_only=True)
+    vllm_max_model_length: int | None = field(default=None, kw_only=True)
+    vllm_model_impl: str = field(default="vllm", kw_only=True)
+    vllm_structured_outputs_regex: str | None = field(default=None, kw_only=True)
+    vllm_sync_frequency: int = field(default=1, kw_only=True)
+    vllm_enable_sleep_mode: bool = field(default=False, kw_only=True)
+    log_completions: bool = field(default=False, kw_only=True)
+    log_completions_steps: int = field(default=100, kw_only=True)
+    num_completions_to_print: int | None = field(default=None, kw_only=True)
+    wandb_log_unique_prompts: bool = field(default=True, kw_only=True)
 
 
 def _shape_guard_report(
@@ -5040,7 +5110,8 @@ class MLXTrainer:
         avg_loss = _record("eval_", all_losses, ntokens, all_stats, eval_batches)
         if getattr(self, "_pop_distillation_metrics", None) is not None:
             metrics.update({f"eval_{name}": value for name, value in self._pop_distillation_metrics("eval").items()})
-            if getattr(self, "_distillation_completions", None) and self.is_main_process:  # TRL logs them at eval too
+            if getattr(self, "_distillation_completions", None) and self.is_main_process \
+                    and self._logs_completions_at(self._global_step):  # TRL logs them at eval too
                 self._save_distillation_completions(self._global_step, list(self._distillation_completions))
         self._last_eval_metrics = metrics
         return avg_loss, metrics.get("eval_perplexity")
@@ -6055,22 +6126,24 @@ class MLXTrainer:
             )
             use_cce = False
             _vllm_params = self._distillation_vllm_params(model) if _spec.lmbda else None
+            _sampler = _eval_sampler = None
             if _spec.lmbda or _spec.seq_kd:
-                if distributed_world_size > 1 or args.packing:
-                    raise ValueError(
-                        "Unsloth: GKD's sampled completions (lmbda > 0 or seq_kd) come from each row's own prompt, "
-                        "which MLX supports for single-process training without packing."
-                    )
-                _gkd_on_policy = self._distillation_batch_hook(make_gkd_on_policy_sampler(
+                _sampler = make_gkd_on_policy_sampler(
                     model, self.tokenizer, _spec, rollout_context=_training_patches_paused,
                     teacher_of=teacher_context(_teacher, _teacher_policy), vllm_params=_vllm_params,
-                ), _teacher)
-            self._distillation_eval_sampler = None
+                )
             if self._distillation_samples_at_eval():  # TRL generates the eval completions too
-                self._distillation_eval_sampler = self._distillation_batch_hook(make_gkd_on_policy_sampler(
+                _eval_sampler = make_gkd_on_policy_sampler(
                     model, self.tokenizer, _spec._replace(lmbda=1.0, seq_kd=False, seed=_spec.seed + 1),
                     rollout_context=_training_patches_paused, vllm_params=_vllm_params,
-                ), _teacher, mode="eval")
+                )
+            _gkd_on_policy = self._distillation_batch_hook(_sampler, _teacher)
+            self._distillation_eval_sampler = self._distillation_batch_hook(_eval_sampler, _teacher, mode="eval")
+            if _gkd_on_policy is not None and (distributed_world_size > 1 or args.packing):
+                raise ValueError(
+                    "Unsloth: GKD's sampled completions (lmbda > 0 or seq_kd) and per-row teacher prompts need each "
+                    "row's own prompt, which MLX supports for single-process training without packing."
+                )
             _main_print(
                 (f"Unsloth: GKD with on-policy student samples on {_spec.lmbda:.0%} of steps "
                  f"(up to {_spec.sampling.max_tokens} new tokens), teacher " if _spec.lmbda
@@ -7953,7 +8026,7 @@ class MLXTrainer:
                     _main_print(format_completions(
                         batches.completions, current_step, args.num_completions_to_print,
                     ))
-            elif getattr(self, "_distillation_completions", None):
+            elif getattr(self, "_distillation_completions", None) and self._logs_completions_at(current_step):
                 completions = list(self._distillation_completions)
                 _main_print("\n".join([f"Step {current_step}", "Prompt | Completion", *(
                     f"{prompt!r} | {completion!r}" for prompt, completion in completions[:args.num_completions_to_print]
@@ -8479,7 +8552,7 @@ class MLXTrainer:
             for _ in range(_resume_microstep):
                 fast_forward_error = None
                 try:
-                    next(batch_iter)
+                    self._skip_batch(batch_iter)
                 except StopIteration:
                     fast_forward_error = RuntimeError(
                         f"Unsloth: streaming dataset exhausted while "
@@ -8657,7 +8730,7 @@ class MLXTrainer:
                 _drain_error = None
                 try:
                     for _ in range(next_boundary - it_val):
-                        next(batch_iter)
+                        self._skip_batch(batch_iter)
                 except StopIteration:
                     # Exhausted early: the loop's own fetch reports it.
                     pass
@@ -9623,7 +9696,13 @@ class MLXTrainer:
     def _distillation_vllm_params(self, model):
         return None
 
+    def _skip_batch(self, batch_iter):
+        batch, notes = next(batch_iter), getattr(self, "_row_notes", None)
+        if notes is not None and batch[2] is not None:
+            notes.drop(np.array(batch[2]))
+
     def _distillation_batch_hook(self, sampler, teacher, mode="train"):
+        """What rewrites each batch before the loss: ``sampler`` (None when the batches train as given)."""
         return sampler
 
     def _build_distillation_loss(self, teacher, spec, **options):
@@ -10135,11 +10214,12 @@ class MLXTrainer:
                 return batches, None
         else:
             chat_tmpl = getattr(args, "chat_template", None)
-            averages = getattr(self, "_averages_micro_batches", False)  # so length grouping would reweigh rows
-            if args.streaming and (not averages or _is_mlx_lazy_text_source(train_dataset)):
+            copies, averages = int(getattr(args, "num_generations", 1)), getattr(self, "_averages_micro_batches", False)
+            as_drawn = copies > 1 or averages  # length grouping would split a prompt's copies, or reweigh rows
+            if args.streaming and (not as_drawn or _is_mlx_lazy_text_source(train_dataset)):
                 text_dataset_order = _resolve_text_dataset_order(args)
                 _reject_group_by_length(text_dataset_order, "streaming")
-                if averages and text_dataset_order == "default":
+                if as_drawn and text_dataset_order == "default":
                     text_dataset_order = "sequential"
                 expected_rows_per_pass = None
                 require_replayable = bool(
@@ -10252,6 +10332,8 @@ class MLXTrainer:
                     prefetch_batches=prefetch_depth,
                     prefetch_skip_batches=resume_skip if prefetch_depth else 0,
                     prefetch_control=self._mlx_prefetch_control,
+                    whole_windows=args.gradient_accumulation_steps if copies > 1 else 0,
+                    on_dropped=getattr(getattr(self, "_row_notes", None), "drop", None),
                 )
             else:
                 batch_kwargs = dict(
@@ -10271,7 +10353,7 @@ class MLXTrainer:
                     comm_group=comm_group,
                 )
                 text_dataset_order = _resolve_text_dataset_order(args)
-                if text_dataset_order != "default" or averages:
+                if text_dataset_order != "default" or as_drawn:
                     batch_kwargs["dataset_order"] = text_dataset_order
                     batch_kwargs["grad_accum"] = args.gradient_accumulation_steps
                     if (
@@ -10287,7 +10369,7 @@ class MLXTrainer:
                     batch_kwargs["length_sorted_windows"] = not averages and _should_length_sort_windows(
                         args, world_size=self.distributed_world_size,
                     )
-                    batches = _create_ordered_text_plan(**batch_kwargs)
+                    batches = _create_ordered_text_plan(**batch_kwargs, row_copies=copies)
                 else:
                     batch_kwargs["completion_only_loss"] = text_completion_only_loss
                     batches = _create_text_batch_plan(**batch_kwargs)
@@ -10803,9 +10885,10 @@ def _gkd_chunk_size(args):
 
 
 def _refuse_images(row):
+    from .gold import _chatml
     from .utils import _raw_row_has_audio, _row_has_images
 
-    row = dict(row)  # Dataset.map passes its own row type, which the checks would skip
+    row = _chatml(row)
     if _row_has_images(row) or _raw_row_has_audio(row):
         raise ValueError("Unsloth: this row holds images, video or audio, which the distillation trainers cannot read.")
 
@@ -10852,7 +10935,9 @@ def _encoded_rows(dataset, encode, convert_columns=True):
 
 
 class _LazyRows:
-    """A stream encoded row by row on every pass, so it is never read ahead."""
+    """A stream encoded row by row on every pass, so it is never read ahead; ``copies`` serves each row that often."""
+
+    copies = 1
 
     def __init__(self, source, encode):
         self.source, self.encode = source, encode
@@ -10861,7 +10946,7 @@ class _LazyRows:
         self._ex_iterable = getattr(source, "_ex_iterable", None)
 
     def __iter__(self):
-        return map(self.encode, self.source)
+        return (row for example in self.source for row in [self.encode(example)] * self.copies)
 
     def set_epoch(self, epoch):  # a datasets stream reshuffles per epoch
         getattr(self.source, "set_epoch", lambda epoch: None)(epoch)
@@ -10869,7 +10954,7 @@ class _LazyRows:
 
 class _SizedLazyRows(_LazyRows):
     def __len__(self):  # a stream's declared row count, which num_train_epochs reads
-        return len(self.source)
+        return len(self.source) * self.copies
 
 
 def _distillation_sampling(args):
@@ -10956,6 +11041,9 @@ class MLXDistillationTrainer(MLXGKDTrainer):
         """TRL's per-generation completion metrics, and with log_completions the decoded rows train and eval share."""
         from .distill import gkd_stop_ids
 
+        if sampler is None:
+            return None
+
         keep_rows = self.args.log_completions and self._saves_completion_rows
         if keep_rows and getattr(self, "_distillation_completions", None) is None:
             window = self.args.per_device_train_batch_size * self.args.gradient_accumulation_steps
@@ -10980,8 +11068,12 @@ class MLXDistillationTrainer(MLXGKDTrainer):
 
         return hook
 
-    _saves_completion_rows = True  # TRL's parquet / wandb completion rows
+    _saves_completion_rows = True  # TRL's printed / wandb completion rows
+    _saves_completion_parquet = True
     _pools_completion_metrics = False  # True: one pool per log, as TRL's Async reduces per-rollout metrics
+
+    def _logs_completions_at(self, step):
+        return True
 
     def _record_completion_metrics(self, mode, ids, spans, ends, unit):
         sizes, clipped = self._distillation_metrics[mode].setdefault(unit, ([], []))
@@ -11017,14 +11109,15 @@ class MLXDistillationTrainer(MLXGKDTrainer):
 
         frame = pd.DataFrame(completions, columns=["prompt", "completion"])
         frame.insert(0, "step", step)
-        folder = os.path.join(self.args.output_dir, "completions")
-        os.makedirs(folder, exist_ok=True)
-        frame.to_parquet(os.path.join(folder, f"completions_{step:05d}.parquet"), index=False)
+        if self._saves_completion_parquet:
+            folder = os.path.join(self.args.output_dir, "completions")
+            os.makedirs(folder, exist_ok=True)
+            frame.to_parquet(os.path.join(folder, f"completions_{step:05d}.parquet"), index=False)
         run = getattr(self, "_report_to_handles", (None, None))[0]
         if run is not None:
             import wandb
 
-            if self.args.log_unique_prompts:
+            if getattr(self.args, "log_unique_prompts", None) or getattr(self.args, "wandb_log_unique_prompts", None):
                 frame = frame.drop_duplicates(subset=["prompt"])
             run.log({"completions": wandb.Table(dataframe=frame)}, step=step)
 
@@ -11057,9 +11150,9 @@ class MLXDistillationTrainer(MLXGKDTrainer):
         from . import vllm_utils
         from .grpo import vllm_rollout_params
 
-        if not vllm_utils.rollout_engine(model, self.args, "DistillationTrainer"):
+        if not vllm_utils.rollout_engine(model, self.args, type(self).__name__.removeprefix("MLX")):
             return None
-        params = vllm_rollout_params(_distillation_sampling(self.args), self.tokenizer.eos_token_id)
+        params = vllm_rollout_params(self._distillation_spec().sampling, self.tokenizer.eos_token_id)
         params.pop("stop_token_ids")  # the sampler stops on every EOS id
         return {**params, **_vllm_request_options(self.args)}  # as TRL merges them into SamplingParams
 
@@ -11273,9 +11366,176 @@ class MLXAsyncDistillationTrainer(MLXDistillationTrainer):
     def _distillation_batch_hook(self, sampler, teacher, mode="train"):
         from .distill import make_async_distillation_sampler
 
+        if sampler is None:
+            return None
         # every rollout counts toward completions/*, oversize ones included, as TRL's rollout worker records them
         recorded = super()._distillation_batch_hook(sampler, teacher, mode)
         return make_async_distillation_sampler(recorded, list(teacher.values()), self.tokenizer, self.args)
+
+
+def _repeated_rows(dataset, copies):
+    """``dataset`` with every row ``copies`` times in a row, keeping its kind as _encoded_rows does."""
+    if copies == 1 or dataset is None:
+        return dataset
+    if getattr(dataset, "column_names", None) is not None and callable(getattr(dataset, "map", None)):
+        return dataset.map(
+            lambda columns: {k: [v for v in values for _ in range(copies)] for k, values in columns.items()}, batched=True)
+    rows = _encoded_rows(dataset, lambda row: row)
+    if isinstance(rows, _LazyRows):
+        rows.copies = copies
+        return rows
+    repeated = (row for row in rows for _ in range(copies))
+    return list(repeated) if isinstance(rows, list) else repeated
+
+
+def _validate_gold_config(args):
+    """GOLDConfig's own checks, in TRL's words; fills generation_batch_size."""
+    if args.vllm_sync_frequency != 1:
+        warnings.warn("Unsloth MLX: rollouts sample with the live weights; vllm_sync_frequency has no effect.", stacklevel=3)
+    if not 0.0 <= args.lmbda <= 1.0:
+        raise ValueError("lmbda must be in the range [0.0, 1.0].")
+    if not 0.0 <= args.beta <= 1.0:
+        raise ValueError("beta must be in the range [0.0, 1.0].")
+    if args.use_privileged_context:
+        for broken, message in (
+            (args.lmbda > 0, "requires `lmbda=0` (off-policy training only)."),
+            (args.seq_kd, "cannot be combined with `seq_kd=True`."),
+            (args.use_uld_loss, "cannot be combined with `use_uld_loss=True`."),
+            (args.xtoken_loss_type != "none", "cannot be combined with X-Token KD."),
+            (args.packing, "does not support packing."),
+        ):
+            if broken:
+                raise ValueError(f"`use_privileged_context=True` {message}")
+        if args.teacher_prompt_template is not None and "{prompt}" not in args.teacher_prompt_template:
+            raise ValueError("`teacher_prompt_template` must contain the `{prompt}` placeholder.")
+    if args.max_length is not None and args.max_completion_length >= args.max_length:
+        raise ValueError(
+            f"max_completion_length ({args.max_completion_length}) must be smaller than max_length ({args.max_length}) "
+            "to leave room for the prompt. Consider increasing max_length or reducing max_completion_length."
+        )
+    if args.num_generations < 1:
+        raise ValueError(f"num_generations must be at least 1, got {args.num_generations}.")
+    window = args.per_device_train_batch_size * args.gradient_accumulation_steps
+    if args.generation_batch_size is None:
+        args.generation_batch_size = window // args.num_generations
+    if args.generation_batch_size < 1 or args.generation_batch_size * args.num_generations != window:
+        raise ValueError(
+            "generation_batch_size and num_generations must exactly partition the local optimizer-step batch. Expected "
+            "generation_batch_size * num_generations == per_device_train_batch_size * gradient_accumulation_steps, got "
+            f"{args.generation_batch_size} * {args.num_generations} != {args.per_device_train_batch_size} * "
+            f"{args.gradient_accumulation_steps}."
+        )
+    if args.use_uld_loss or args.xtoken_loss_type != "none":
+        raise NotImplementedError(
+            "Unsloth MLX: GOLD's cross-tokenizer losses (use_uld_loss, xtoken_loss_type) are not supported yet; the "
+            "teacher reads the student's tokens."
+        )
+
+
+def _noted_rows(dataset, encode, streamed):
+    """Every row staged by ``encode(row, once)``: once when it is ``streamed``, and so encoded again on every pass."""
+    if _is_mlx_lazy_text_source(dataset):  # without args.streaming it becomes a list, which every epoch reads again
+        return _encoded_rows(dataset, lambda row: encode(row, streamed))
+    return [encode(row) for row in dataset]
+
+
+def _vllm_top_k(args):
+    return None if args.use_vllm and args.top_k == -1 else args.top_k or None  # vLLM's -1 keeps every token
+
+
+class MLXGOLDTrainer(MLXDistillationTrainer):
+    """TRL's GOLDTrainer: on lmbda of micro-batches the student samples from the last max_length -
+    max_completion_length tokens of each prompt; with use_privileged_context the teacher reads each row's privileged
+    prompt before the completion instead of the student's."""
+
+    config_class = MLXGOLDConfig
+    _saves_completion_parquet = False
+
+    def __init__(self, model, tokenizer, train_dataset=None, *args, **kwargs):
+        from .distill import RowNotes
+
+        config = kwargs.get("args", args[5] if len(args) > 5 else None)
+        if config is not None and not isinstance(config, self.config_class):
+            raise TypeError(f"{type(self).__name__} requires {self.config_class.__name__}.")
+        copies = 1 if config is None else int(config.num_generations)
+        self._row_notes = RowNotes()
+        super().__init__(model, tokenizer, _repeated_rows(train_dataset, copies), *args, **kwargs)
+        if copies > 1 and self.args.lmbda < 1.0:
+            warnings.warn(
+                f"num_generations={copies} with lmbda={self.args.lmbda} means off-policy batches include {copies} copies "
+                "of each sample; consider lmbda=1.0 when num_generations > 1.", UserWarning, stacklevel=2,
+            )
+
+    def _distillation_dataset(self, dataset, tokenizer, args):
+        from .gold import gold_row, privileged_prompt_ids
+
+        limit = min((n for n in (args.max_length, args.max_seq_length) if n), default=None)
+        noted, template = args.use_privileged_context, args.teacher_prompt_template or "{prompt}\n\n{privileged_context}"
+
+        def encode(example, once=False):
+            if not noted and "input_ids" in example:  # a stream may not declare its columns
+                row = _chatml_rows([example], tokenizer)[0]
+                kept = slice(limit)
+                return {name: list(row[name])[kept] for name in ("input_ids", "labels") if row.get(name) is not None}
+            _refuse_images(example)
+            row = gold_row(tokenizer, example, limit, args.dataset_text_field)
+            labels = [-100] * row.cut + row.ids[row.cut:]
+            if noted and row.cut < len(row.ids):
+                labels[row.cut] = self._row_notes.put(
+                    privileged_prompt_ids(tokenizer, example, template, args.privileged_context_column), once)
+            return {"input_ids": row.ids, "labels": labels}
+
+        # a datasets map would serve cached rows without their notes
+        return _noted_rows(dataset, encode, args.streaming) if noted else _encoded_rows(dataset, encode)
+
+    def _distillation_spec(self):
+        from .distill import GKDSpec
+        from .grpo import GRPOSampling
+
+        args = self.args
+        _validate_gold_config(args)
+        limit = min((n for n in (args.max_length, args.max_seq_length) if n), default=None)
+        return GKDSpec(
+            beta=float(args.beta), loss_temperature=float(args.temperature), lmbda=float(args.lmbda),
+            sampling=GRPOSampling(max_tokens=int(args.max_completion_length), temperature=float(args.temperature),
+                                  top_p=float(args.top_p), top_k=_vllm_top_k(args)),
+            candidate_k=args.gkd_candidate_k, chunk_size=_gkd_chunk_size(args),
+            skip_memory_preflight=bool(args.gkd_skip_memory_preflight), max_seq_length=int(args.max_seq_length),
+            seed=int(args.seed or 0),
+            prompt_budget=max(1, limit - args.max_completion_length) if args.max_length else None,
+        )
+
+    def _distillation_samples_at_eval(self):
+        return False
+
+    def _logs_completions_at(self, step):
+        return step % self.args.log_completions_steps == 0
+
+    def _distillation_batch_hook(self, sampler, teacher, mode="train"):
+        from .gold import GOLDView, privileged_view
+
+        sampler = super()._distillation_batch_hook(sampler, teacher, mode)
+        noted = self.args.use_privileged_context
+        if mode == "train" and sampler is None and not noted:
+            return None
+        pad = getattr(self.tokenizer, "pad_token_id", None)
+        fill = self.tokenizer.eos_token_id if pad is None else pad
+
+        def hook(batch, visit):  # a batch with a view trains eagerly: the compile plan has no such slot
+            if noted:
+                notes, batch = self._row_notes.take(batch)
+            batch, sampled = (batch, False) if sampler is None else sampler(batch, visit)
+            if mode == "train" and not sampled and not noted:
+                return batch, False
+            view = privileged_view(batch, notes, fill) if noted else None
+            return (*batch[:3], GOLDView(view, sampled if mode == "train" else None)), True
+
+        return hook
+
+    def _build_distillation_loss(self, teacher, spec, **options):
+        from .gold import build_gold_loss_fn
+
+        return build_gold_loss_fn(super()._build_distillation_loss(teacher, spec, **options))
 
 
 def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,

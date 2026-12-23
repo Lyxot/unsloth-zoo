@@ -420,12 +420,13 @@ def test_gkd_trainer_takes_trl_names_and_defaults(monkeypatch):
 
 
 def test_distillation_rows_with_media_are_refused():
-    from unsloth_zoo.mlx.trainer import _chatml_rows, _distillation_prompt_rows
+    from unsloth_zoo.mlx.trainer import MLXGOLDConfig, MLXGOLDTrainer, _chatml_rows, _distillation_prompt_rows
 
     asked = [{"role": "user", "content": [{"type": "image", "image": "a"}, {"type": "text", "text": "what"}]}]
     clip = [{"role": "user", "content": [{"type": "audio", "audio": "a"}]}]
     table = __import__("datasets").Dataset.from_list
     for row in ({"messages": asked}, {"messages": clip}, {"prompt": asked, "completion": "b"}, {"prompt": "a", "video": "a"},
+                {"input_ids": [1, 2], "conversations": [{"from": "user", "value": asked[0]["content"]}]},
                 {"input_ids": [1, 2], "labels": [-100, 2], "images": ["a"]}, {"input_ids": [1, 2], "pixel_values": 0}):
         for data in ([row], table([row])):
             with pytest.raises(ValueError, match="holds images"):
@@ -434,6 +435,7 @@ def test_distillation_rows_with_media_are_refused():
     assert list(_chatml_rows(table([pair]), None)) == _chatml_rows([pair], None) == [pair]
     for stage in (
         lambda row: _distillation_prompt_rows([row], types.SimpleNamespace(eos_token_id=0)),
+        lambda row: object.__new__(MLXGOLDTrainer)._distillation_dataset([row], None, MLXGOLDConfig(output_dir="o")),
     ):
         with pytest.raises(ValueError, match="holds images"):
             stage({"prompt": asked, "messages": asked})

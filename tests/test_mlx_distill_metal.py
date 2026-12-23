@@ -16,14 +16,15 @@ from unsloth_zoo.mlx.grpo import (  # noqa: E402
     GRPOSampling, completion_logps, create_grpo_batch_plan, grpo_distillation_teacher, grpo_terminal_logps, scalerl_sample_weights,
 )
 from unsloth_zoo.mlx.trainer import MLXGRPOConfig, MLXGRPOTrainer  # noqa: E402
+from test_mlx_on_policy_trainers import _tokenizer  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Apple Silicon Metal")
 
 
-def _lora_llama(dropout=0.0):
+def _lora_llama(dropout=0.0, vocab=64):
     mx.random.seed(0)
     model = llama.Model(llama.ModelArgs(model_type="llama", hidden_size=32, num_hidden_layers=2, intermediate_size=64,
-                                        num_attention_heads=4, num_key_value_heads=2, rms_norm_eps=1e-5, vocab_size=64))
+                                        num_attention_heads=4, num_key_value_heads=2, rms_norm_eps=1e-5, vocab_size=vocab))
     model.freeze()
     linear_to_lora_layers(model, 2, {"rank": 4, "scale": 2.0, "dropout": dropout, "keys": ["self_attn.q_proj"]})
     return model
@@ -104,3 +105,49 @@ def test_grpo_terminal_set_and_separate_teacher():
     separate = np.array(grpo_distillation_teacher(teacher_model=teacher)(model, tokens))
     assert np.abs(separate - np.array(grpo_terminal_logps(teacher, tokens, 1.0))).max() < 1e-5
     assert np.abs(separate - np.array(grpo_terminal_logps(model, tokens, 1.0))).max() > 1e-4
+
+
+_CORPUS = "the cat sat there and the cat sat here"
+_ROWS = [{"prompt": f"the {word}", "completion": f" {word} sat", "privileged_context": word,
+          "messages": [{"role": "user", "content": f"the {word}"}, {"role": "assistant", "content": f"{word} sat"}]}
+         for word in ("cat", "hat", "there", "here")]
+
+
+def _policy_run(tmp_path, stem, teacher, rows=_ROWS, trainer_options=None, **options):
+    """Two steps of a trainer on a tiny LoRA model: its log, and how far each adapter weight moved."""
+    from unsloth_zoo.mlx import trainer as module
+
+    model = _perturb(_lora_llama(vocab=300))
+    before = {name: value + 0 for name, value in tree_flatten(model.trainable_parameters())}
+    config = getattr(module, f"MLX{stem}Config")(output_dir=str(tmp_path), **{**dict(
+        per_device_train_batch_size=2, gradient_accumulation_steps=1, max_steps=2, logging_steps=1, learning_rate=1e-2,
+        max_seq_length=48, max_completion_length=4, report_to="none", seed=0), **options})
+    trainer = getattr(module, f"MLX{stem}Trainer")(
+        model, _tokenizer(_CORPUS, 280), rows, args=config, **({} if teacher is None else {"teacher_model": teacher}),
+        **(trainer_options or {}))
+    trainer.train()
+    logs = [entry for entry in trainer.state.log_history if "loss" in entry]
+    assert len(logs) == 2 and all(np.isfinite(entry["loss"]) for entry in logs)
+    moved = {name: mx.abs(value - before[name]).max().item() for name, value in tree_flatten(model.trainable_parameters())}
+    assert min(moved.values()) > 0
+    return {name for entry in logs for name in entry}, trainer
+
+
+@pytest.mark.parametrize("options, metrics", [
+    ({"lmbda": 1.0}, {"on_policy_loss"}),
+    ({"lmbda": 0.0, "num_generations": 2}, {"off_policy_loss"}),
+    ({"lmbda": 0.0, "num_generations": 2, "streaming": True}, {"off_policy_loss"}),
+    ({"lmbda": 0.0, "num_generations": 2, "streaming": 1}, {"off_policy_loss"}),  # with a list of rows
+    ({"lmbda": 0.0, "use_privileged_context": True}, {"off_policy_loss"}),
+])
+def test_gold_trains_on_and_off_policy(tmp_path, monkeypatch, options, metrics):
+    from unsloth_zoo.mlx import trainer as module
+    plans, windows, build, lazy = [], [], module._create_ordered_text_plan, module.iterate_training_batches
+    stream, copies = options.get("streaming") is True, options.get("num_generations", 1)
+    monkeypatch.setattr(module, "iterate_training_batches", lambda *a, **kw: windows.append(kw["whole_windows"]) or lazy(*a, **kw))
+    monkeypatch.setattr(module, "_create_ordered_text_plan", lambda **kw: plans.append(build(**kw)) or plans[-1])
+    rows = type("Rows", (), {"__iter__": lambda self: iter(_ROWS)})() if stream else _ROWS
+    logged, _ = _policy_run(tmp_path, "GOLD", "base", rows, **options)
+    assert logged & {"on_policy_loss", "off_policy_loss"} == metrics
+    assert (len(plans), windows) == ((0, [1]) if stream else (copies > 1, []))
+    assert all(ids[0].tolist() == ids[1].tolist() for plan in plans for ids, *_ in plan.materialize_all())

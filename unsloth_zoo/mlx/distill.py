@@ -726,6 +726,7 @@ class GKDSpec(NamedTuple):
     seed: int = 0
     seq_kd: bool = False  # on steps the student does not sample, the teacher writes the completions
     report_entropy: bool = False
+    prompt_budget: int | None = None  # sample from each prompt's last this many tokens
 
 
 def gkd_spec(args):
@@ -763,6 +764,34 @@ def _last_supervised_start(labels, start, end):
     return position
 
 
+class RowNotes:
+    """What staged rows carry beside their ids: a row's first supervised label is its note's key."""
+
+    def __init__(self):
+        self._notes, self._next = {}, 0
+
+    def put(self, note, once = False):
+        self._next += 1
+        self._notes[self._next] = (note, once)
+        return self._next
+
+    def drop(self, labels):
+        """The note of each row, given its labels; a stream's is forgotten."""
+        keys = [int(row[(row != -100).argmax()]) for row in map(np.asarray, labels)]
+        notes = [self._notes.get(key, (None, False)) for key in keys]
+        for key, (_, once) in zip(keys, notes):
+            if once:
+                self._notes.pop(key, None)
+        return [note for note, _ in notes]
+
+    def take(self, batch):
+        """(each row's note, the batch with its keys replaced by the tokens they stand on)."""
+        ids, _, labels = (np.array(a) for a in batch[:3])
+        notes = self.drop(labels)
+        labels = mx.array(np.where(labels == -100, -100, ids).astype(np.int32))
+        return notes, (*batch[:2], labels)
+
+
 def teacher_context(teacher_model, teacher_policy):
     """model -> context manager yielding the teacher: the adapter-off student under ``teacher_policy``, else the model."""
     if teacher_policy is not None:
@@ -776,15 +805,13 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
     student's own (else, with seq_kd, by the teacher's), sampled from each row's prompt (the tokens before its last
     supervised span) as the spec says, through the first of the tokenizer's EOS ids; the draw is seeded per
     micro-step. ``vllm_params`` samples the student's through its vLLM engine. Returns (batch, sampled)."""
-    import numpy as np
-
     from . import generate as generate_module
     from .generate import GenerationDefaults, GenerationRequest, SamplingParams
     from .grpo import _derived_seed, _rollout_sampling
 
     spec = gkd_spec(args)
     lmbda, sampling, max_seq_length, seed = spec.lmbda, spec.sampling, spec.max_seq_length, spec.seed
-    max_new_tokens = sampling.max_tokens
+    max_new_tokens, budget = sampling.max_tokens, spec.prompt_budget
     eos_id = int(tokenizer.eos_token_id)
     stop_ids = gkd_stop_ids(tokenizer, model)
     pad_id = getattr(tokenizer, "pad_token_id", None)
@@ -819,7 +846,7 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
                     "row has no prompt before its supervised tokens. Use a prompt/completion or conversational "
                     "dataset trained on completions only."
                 )
-            prompts.append(ids[row, :boundary].tolist())
+            prompts.append(ids[row, max(0, boundary - budget) if budget else 0:boundary].tolist())
         live = [row for row, prompt in enumerate(prompts) if prompt is not None and len(prompt) < max_seq_length]
         requests = [
             GenerationRequest(
@@ -1094,8 +1121,6 @@ def build_server_distillation_loss_fn(server, spec, top_k, add_tail, student_spe
     """TRL ServerDistillationTrainer's loss: teacher logprobs from ``server`` for each row's completion; beta 0 is the
     forward KL over the teacher's top-``top_k`` tokens, beta > 0 the generalized JSD over the teacher's top-1 and the
     sampled token; each support gains a tail bucket (``add_tail``) or is renormalized. Mean over completion tokens."""
-    import numpy as np
-
     beta, temperature = float(spec.beta), float(spec.loss_temperature)
     width, score = top_k if beta == 0 else 1, _support_scores(beta, temperature, add_tail)
 
@@ -1205,8 +1230,6 @@ def make_async_distillation_sampler(sampler, teachers, tokenizer, args):
     its index into ``teachers``), and the batch returns as sub-batches whose padded size stays within token_budget,
     longer samples dropped. Returns (batch with AsyncTeacherScores, True)."""
     import warnings
-
-    import numpy as np
 
     beta, top_k, temperature = float(args.beta), int(args.teacher_top_k), float(args.teacher_temperature)
     budget = args.token_budget
@@ -1479,9 +1502,10 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
 
     teacher_of = teacher_context(teacher_model, teacher_policy)
 
-    def loss_fn(model, batch, lengths, labels=None):
+    def loss_fn(model, batch, lengths, labels=None, teacher_view=None):
         # Same positions as make_baseline_loss_fn: lengths window AND labels != -100.
         inputs = batch[:, :-1]
+        teacher_inputs = inputs if teacher_view is None else teacher_view.inputs
         steps = mx.arange(1, inputs.shape[1] + 1)
         mask = mx.logical_and(steps >= lengths[:, 0:1], steps < lengths[:, 1:])
         if labels is not None:
@@ -1489,20 +1513,23 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
         if hidden_route is not None:
             weights = mask.astype(mx.float32) / mx.maximum(mask.sum(), 1)
             with teacher_of(model) as teacher:
-                teacher_hidden, teacher_head = _head_inputs(teacher, hidden_route[1], inputs)
+                teacher_hidden, teacher_head = _head_inputs(teacher, hidden_route[1], teacher_inputs)
             student_hidden, student_head = _head_inputs(model, hidden_route[0], inputs)
-            teacher_hidden = mx.stop_gradient(teacher_hidden)
+            teacher_hidden = mx.stop_gradient(aligned(teacher_hidden, teacher_view))
             teacher_head = tuple(mx.stop_gradient(a) for a in teacher_head)
             loss_sum = _hidden_chunked_jsd_sum(beta, temperature, chunk_size, *hidden_route, candidate_k, entropy)
             loss, *_, spread = loss_sum(student_hidden, teacher_hidden, weights, student_head, teacher_head)
             return finish(loss, mask.sum(), spread)
         with teacher_of(model) as teacher:
-            teacher_logits = mx.stop_gradient(_model_logits(teacher(inputs)))
+            teacher_logits = mx.stop_gradient(aligned(_model_logits(teacher(teacher_inputs)), teacher_view))
         student_logits = _model_logits(model(inputs))
         weights = mask.astype(mx.float32) / mx.maximum(mask.sum(), 1)
         loss, _, spread = _chunked_jsd_sum(beta, temperature, int(chunk_size or 0), candidate_k, entropy)(
             student_logits, teacher_logits, weights)
         return finish(loss, mask.sum(), spread)
+
+    def aligned(x, view):
+        return x if view is None else x[mx.arange(x.shape[0])[:, None], view.align]
 
     def finish(loss, count, spread):
         if not entropy:
