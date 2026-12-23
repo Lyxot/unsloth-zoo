@@ -31,7 +31,13 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from .utils import _model_logits, _normalize_cce_label_dtype
+from .utils import (
+    _RAW_INPUT_IDS_FOR_LABELS,
+    _mask_image_tokens,
+    _mask_prompt_tokens,
+    _model_logits,
+    _normalize_cce_label_dtype,
+)
 
 __all__ = [
     "generalized_jsd_loss",
@@ -1540,8 +1546,9 @@ def load_teacher(model_name_or_path, revision = None, dtype = None, vision = Fal
 
 
 def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
-                      resident_bytes, system_bytes, student_model = None, teacher_policy = None):
-    """``teacher_policy``: score the teacher as the student under it (the adapter-off base); ``teacher_model`` is then unused."""
+                      resident_bytes, system_bytes, student_model = None, teacher_policy = None, vision_labels = None):
+    """``teacher_policy``: score the teacher as the student under it (the adapter-off base); ``teacher_model`` is then
+    unused. ``vision_labels`` (ignored token ids, assistant token id) reads collated vision batches."""
     spec = gkd_spec(args)
     beta, temperature, chunk_size = spec.beta, spec.loss_temperature, spec.chunk_size
     candidate_k = _candidate_k(spec.candidate_k, vocab_size)
@@ -1570,8 +1577,20 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
 
     teacher_of = teacher_context(teacher_model, teacher_policy)
 
+    def vision_loss_fn(model, batch):
+        labels, seen = batch.get("labels"), batch.get("attention_mask")
+        if labels is None:
+            labels = batch.get(_RAW_INPUT_IDS_FOR_LABELS, batch["input_ids"])
+        targets = _mask_image_tokens(_normalize_cce_label_dtype(labels[:, 1:]), vision_labels[0])
+        targets = _mask_prompt_tokens(targets, vision_labels[1])
+        mask = targets != -100
+        if seen is not None:
+            mask = mx.logical_and(mask, seen[:, 1:])
+        last = mx.zeros((len(mask), 1))  # the batch runs whole, and its last position predicts nothing
+        return mixed_loss(model, batch, *(mx.concatenate([a, last.astype(a.dtype)], axis = 1) for a in (targets, mask)))
+
     def mixed_loss(model, inputs, targets, mask):
-        (student, teacher), step = hidden_route or (None, None), chunk_size * inputs.shape[0]
+        (student, teacher), step = hidden_route or (None, None), chunk_size * len(mask)
         with teacher_of(model) as scored:
             teacher_rows, teacher_head = score_rows(scored, teacher, inputs)
         teacher_rows, teacher_head = mx.stop_gradient(teacher_rows), tuple(map(mx.stop_gradient, teacher_head))
@@ -1629,6 +1648,8 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
         return loss, count, mx.stack([mx.stop_gradient(spread), count.astype(mx.float32)])
 
     entropy = spec.report_entropy
+    if vision_labels is not None:
+        loss_fn = vision_loss_fn
     if entropy:
         loss_fn._unsloth_preference_metrics = ("entropy",)
         loss_fn._unsloth_preference_denominators = (1,)

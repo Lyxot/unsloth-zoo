@@ -6098,9 +6098,8 @@ class MLXTrainer:
             return self._train_inner()
         finally:
             # The correction belongs to this run only.
-            if getattr(self, "_audio_merge_patched", False):
-                remove_audio_merge_patch(self.model)
-                self._audio_merge_patched = False
+            while getattr(self, "_audio_merge_patched", None):
+                remove_audio_merge_patch(self._audio_merge_patched.pop())
             self._close_active_batch_iterator()
             _handles = getattr(self, "_report_to_handles", (None, None))
             _wb, _tb = _handles
@@ -6255,14 +6254,22 @@ class MLXTrainer:
             from .distill import make_gkd_on_policy_sampler, teacher_context
             from .qat import check_qat_teacher
             _spec = _distill_spec
+            _vision = {}
             if is_vlm:
-                raise ValueError(
-                    "Unsloth: GKD distillation is text-only on MLX; the teacher "
-                    "would need the student's image preprocessing."
-                )
+                if args.teacher_model_name_or_path:
+                    raise ValueError(
+                        "Unsloth: GKD distillation is text-only on MLX; the teacher "
+                        "would need the student's image preprocessing."
+                    )
+                _vlm_ignore_token_ids = _get_vlm_ignore_token_ids(
+                    processor=self._resolve_vlm_processor(), config=getattr(model, "_config", {}))
+                _vision["vision_labels"] = (
+                    _vlm_ignore_token_ids, args.assistant_token_id if args.train_on_completions else 0)
             _teacher, _teacher_policy, _teacher_vocab, _teacher_label = self._resolve_distillation_teacher(model)
             if self._distillation_disables_dropout():
                 self._preference_run_context = PreferenceRunContext(model)
+            if is_vlm and _teacher is not None:
+                self._correct_audio_merge(_teacher)
             _gkd_batch_size = args.per_device_train_batch_size
             if self.eval_dataset is not None:
                 _gkd_batch_size = max(
@@ -6283,11 +6290,17 @@ class MLXTrainer:
                 system_bytes = _psutil.virtual_memory().total,
                 student_model = model,
                 teacher_policy = _teacher_policy,
+                **_vision,
             )
             if type(self)._distillation_spec is MLXTrainer._distillation_spec and self._qat_distillation():
                 check_qat_teacher(_teacher)
-                _qat_eval_fn = make_cce_loss_fn(model, label_smoothing=label_smoothing) if use_cce else (
-                    make_baseline_loss_fn(label_smoothing=label_smoothing))
+                if is_vlm:
+                    _qat_eval_fn = make_vlm_baseline_loss_fn(
+                        model, assistant_token_id=_vision["vision_labels"][1], ignore_token_ids=_vlm_ignore_token_ids)
+                elif use_cce:
+                    _qat_eval_fn = make_cce_loss_fn(model, label_smoothing=label_smoothing)
+                else:
+                    _qat_eval_fn = make_baseline_loss_fn(label_smoothing=label_smoothing)
             use_cce = False
             _vllm_params = self._distillation_vllm_params(model) if _spec.lmbda else None
             _sampler = _eval_sampler = None
@@ -6561,17 +6574,11 @@ class MLXTrainer:
 
         # Whole run, not just when audio is spotted up front: audio-free
         # batches pass straight through, and audio may start in a later row.
-        config = getattr(self.model, "config", None)
-        if self._is_vlm and audio_merge_patch_needed(config):
-            token_id = _config_get(config, "audio_token_id")
-            if token_id is not None and install_audio_merge_patch(
-                self.model, int(token_id),
-            ):
-                self._audio_merge_patched = True
-                print(
-                    "Unsloth: corrected this model's audio merge for training "
-                    "(its own merge misplaces padded rows)."
-                )
+        if self._is_vlm and self._correct_audio_merge(self.model):
+            print(
+                "Unsloth: corrected this model's audio merge for training "
+                "(its own merge misplaces padded rows)."
+            )
         if _is_vlm_model(self.model):
             frozen_audio = freeze_audio_modules(self.model)
             if frozen_audio:
@@ -9822,6 +9829,15 @@ class MLXTrainer:
             **self._distributed_result_fields(),
         })
 
+    def _correct_audio_merge(self, model):
+        """Patch ``model``'s audio merge until this run ends, if its family needs it; returns whether it did."""
+        config = getattr(model, "config", None)
+        token_id = _config_get(config, "audio_token_id") if audio_merge_patch_needed(config) else None
+        if token_id is None or not install_audio_merge_patch(model, int(token_id)):
+            return False
+        self._audio_merge_patched = [*(getattr(self, "_audio_merge_patched", None) or ()), model]
+        return True
+
     def _distillation_spec(self):
         """The GKD spec this run distills with, or None; an SFT config distills when it names a teacher."""
         named, qat = getattr(self.args, "teacher_model_name_or_path", None), self._qat_distillation()
@@ -9893,7 +9909,7 @@ class MLXTrainer:
             return None, policy, student_vocab, "the base model (adapters off)"
         if isinstance(teacher, str):
             teacher_model, teacher_tokenizer = load_teacher(
-                teacher, **self._distillation_teacher_load_kwargs(), vision=self._image_prompts is not None)
+                teacher, **self._distillation_teacher_load_kwargs(), vision=self._is_vlm or self._image_prompts is not None)
             label = teacher
         elif teacher is None or teacher is model:
             raise ValueError(
@@ -9913,7 +9929,8 @@ class MLXTrainer:
     def _check_distillation_tokenizers(self, teacher_tokenizer, student_vocab, teacher_vocab):
         from .distill import assert_tokenizers_compatible
 
-        assert_tokenizers_compatible(self.tokenizer, _get_processor_tokenizer(teacher_tokenizer), student_vocab, teacher_vocab)
+        student, teacher = map(_get_processor_tokenizer, (self.tokenizer, teacher_tokenizer))
+        assert_tokenizers_compatible(student, teacher, student_vocab, teacher_vocab)
 
     def _resolve_vlm_processor(self):
         """Resolve the processor used for VLM collation without mutating model."""

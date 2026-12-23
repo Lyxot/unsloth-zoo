@@ -1006,3 +1006,18 @@ def test_gold_vision_rollouts_start_where_trl_starts_them(monkeypatch):
         assert [("".join(map(chr, ids[:cut])), len(ids) - cut) for ids, cut in gold.batch_rows(batch)] == [(start, 1) for start in starts]
         assert len(reads) == (4 if room == 26 else 2)  # images are processed once
         reads.clear()
+
+
+def test_qat_distill_reads_collated_image_batches(monkeypatch):
+    from unsloth_zoo.mlx import utils
+
+    monkeypatch.setattr(utils, "_vlm_forward_logits", lambda model, batch: model(batch["input_ids"]) * batch["pixel_values"])
+    student, teacher, spec = _Table(8, 0), _Table(8, 1), _spec(ce_weight=0.4, chunk_size=2)
+    ids, mask = mx.array([[7, 1, 2, 7, 3], [7, 4, 2, 5, 0]]), mx.array([[1] * 5, [1, 1, 1, 1, 0]])
+    pixels = mx.random.uniform(shape=(2, 1, 1), key=mx.random.key(3))  # both models must see them
+    got = distill.build_gkd_loss_fn(teacher, spec, vocab_size=8, batch_size=2, resident_bytes=0, system_bytes=1 << 50,
+                                    vision_labels=((7,), 2))(student, {"input_ids": ids, "attention_mask": mask, "pixel_values": pixels})
+    labels = mx.array([[-100, -100, 2, -100, 3], [-100, -100, 2, 5, -100]])  # no image token, nor any before the assistant's (2)
+    seeing = lambda model: lambda ids: model(ids) * pixels  # noqa: E731
+    text = _gkd_loss(seeing(teacher), spec, 8)(seeing(student), ids, mx.array([[0, 5], [0, 4]]), labels)
+    assert got[1].item() == text[1].item() == 4 and got[0].item() == pytest.approx(text[0].item(), rel=1e-5)
