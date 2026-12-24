@@ -689,6 +689,8 @@ class GRPOSampling:
     repetition_penalty: float = 1.0
 
     def __post_init__(self):
+        if self.top_k == -1:  # vLLM's "off", which CUDA Unsloth's rollouts accept
+            object.__setattr__(self, "top_k", None)
         valid = {
             "max_tokens": self.max_tokens >= 1,
             "temperature": self.temperature > 0,
