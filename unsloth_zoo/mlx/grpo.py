@@ -194,6 +194,22 @@ def grpo_stop_ids(tokenizer, model=None, model_config=None, processor=None):
     return ids
 
 
+def chat_template_end_of_turn_id(renderer, tokenizer, chat_template_kwargs=None):
+    """The added token a chat template ends an assistant turn with, else None (CUDA Unsloth's and TRL 1.20's rule)."""
+    messages = [{"role": "user", "content": "dummy"}, {"role": "assistant", "content": "dummy reply"}]
+    if renderer is not tokenizer:
+        messages = [{**message, "content": [{"type": "text", "text": message["content"]}]} for message in messages]
+    try:
+        text = renderer.apply_chat_template(messages, tokenize=False, **(chat_template_kwargs or {}))
+        suffix = text[text.rindex("dummy reply") + len("dummy reply"):]
+        ids = [int(token) for token in encode_mlx_text(tokenizer, suffix, add_special_tokens=False)]
+        token = next((token for token in reversed(ids) if tokenizer.decode([token]).strip()), None)
+        added = set(tokenizer.get_added_vocab().values())
+    except Exception:
+        return None
+    return token if token in added else None
+
+
 def reward_prompts_and_completions(prompts, completion_texts):
     """What TRL hands reward functions: conversational completions become one assistant message, and a prompt ending in
     an assistant turn yields that turn as the completion's opening."""
@@ -1037,6 +1053,13 @@ class GRPOBatchPlan:
         self._layout_rows = batch_size * layout_block
         self.eos_id = int(tokenizer.eos_token_id)
         self.stop_ids = grpo_stop_ids(tokenizer, model, model_config, processor)
+        if (os.environ.get("UNSLOTH_RL_END_OF_TURN_STOP", "1") != "0" and len(dataset)
+                and _is_conversational_prompt(dataset[0]["prompt"])):
+            end_of_turn = chat_template_end_of_turn_id(processor or tokenizer, tokenizer, chat_template_kwargs)
+            if end_of_turn not in (None, *self.stop_ids):
+                self.stop_ids = (*self.stop_ids, end_of_turn)
+                warnings.warn(f"Unsloth MLX: rollouts also stop on the chat template's end-of-turn token "
+                    f"{tokenizer.decode([end_of_turn])!r} (id {end_of_turn}); UNSLOTH_RL_END_OF_TURN_STOP=0 turns this off.")
         pad_id = getattr(tokenizer, "pad_token_id", None)
         self.pad_id = self.eos_id if pad_id is None else int(pad_id)
         self._anchor = 0
