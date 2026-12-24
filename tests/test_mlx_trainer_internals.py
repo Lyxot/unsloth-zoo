@@ -2540,6 +2540,84 @@ def test_text_pretokenized_create_batches_preserves_input_ids():
     assert labels is None
 
 
+def _pretokenized_batches(rows, streaming, **kwargs):
+    from unsloth_zoo.mlx.utils import create_ordered_batches
+
+    options = dict(tokenizer=types.SimpleNamespace(pad_token_id=9, eos_token_id=8), batch_size=len(rows)) | kwargs
+    if streaming:
+        return next(_streaming_text_batches(iter(rows), **options))
+    return create_ordered_batches(rows, dataset_order="sequential", **({"max_seq_length": 8} | options))[0]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_pretokenized_padding_is_neither_trained_nor_read(streaming):
+    # Padded on the right, on the left and inside, beside unpadded rows; a real end token shares the pad id.
+    batch, lengths, labels = _pretokenized_batches([
+        {"input_ids": [1, 2, 3, 4], "attention_mask": [1, 1, 1, 1]},
+        {"input_ids": [5, 6, 9, 9, 9], "attention_mask": [1, 1, 1, 0, 0]},
+        {"input_ids": [9, 9, 5, 6, 7], "attention_mask": [0, 0, 1, 1, 1]},
+        {"input_ids": [5, 9, 9, 6, 7], "attention_mask": [True, False, False, True, True]},
+        {"input_ids": [1, 2, 9], "attention_mask": None},
+    ], streaming)
+
+    rows = [ids[:end] for ids, (_, end) in zip(batch.tolist(), lengths.tolist())]
+    assert rows == [[1, 2, 3, 4], [5, 6, 9], [5, 6, 7], [5, 6, 7], [1, 2, 9]]
+    assert labels is None
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(("columns", "kwargs", "expected_ids", "expected_labels"), [
+    # Explicit labels train as given, as on CUDA: a masked position goes unless its label trains it or the padding after it.
+    ({"labels": [-100, -100, -100, 6, 7, -100]}, {}, [5, 6, 7], [-100, 6, 7]),
+    ({"labels": [-100, 9, -100, 6, 7, -100]}, {}, [9, 9, 5, 6, 7], [-100, 9, -100, 6, 7]),
+    ({"labels": [-100, -100, 5, 6, 7, -100]}, {}, [5, 6, 7], [5, 6, 7]),
+    ({"labels": [9, 9, 5, 6, 7, 9], "assistant_masks": [0, 0, 0, 1, 1, 0]}, {}, [5, 6, 7], [-100, 6, 7]),
+    ({"labels": [9, 9, 5, 6, 7, 9], "completion_mask": [0, 0, 0, 1, 1, 0]}, {"completion_only_loss": True},
+     [5, 6, 7], [-100, 6, 7]),
+    ({"labels": [-100, -100, -100, 6, 7, 9], "completion_mask": [0, 0, 0, 1, 1, 0]}, {"completion_only_loss": False},
+     [5, 6, 7, 9], [-100, 6, 7, 9]),
+    ({"completion_mask": [0, 0, 0, 1, 1, 1]}, {"completion_only_loss": True}, [5, 6, 7], [-100, 6, 7]),
+    ({"assistant_masks": [0, 0, 0, 0, 1, 1]}, {"assistant_only_loss": True}, [5, 6, 7], [-100, -100, 7]),
+])
+def test_pretokenized_label_columns_follow_the_attention_mask(streaming, columns, kwargs, expected_ids, expected_labels):
+    row = {"input_ids": [9, 9, 5, 6, 7, 9], "attention_mask": [0, 0, 1, 1, 1, 0], **columns}
+    batch, lengths, labels = _pretokenized_batches([row], streaming, **kwargs)
+    end = lengths.tolist()[0][1]
+    assert (batch.tolist()[0][:end], labels.tolist()[0][:end]) == (expected_ids, expected_labels)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_pretokenized_attention_mask_must_match_input_ids(streaming):
+    with pytest.raises(ValueError, match="'attention_mask' must match 'input_ids' length"):
+        _pretokenized_batches([{"input_ids": [1, 2, 3], "attention_mask": [1, 1]}], streaming)
+
+
+@pytest.mark.parametrize("labels", [{}, {"labels": [9, 1, 2, 9, 3, 4, 9]}])
+def test_streaming_response_mask_and_view_drop_pretokenized_padding(labels):
+    from unsloth_zoo.mlx.utils import _MLXIterableTokenizedDatasetView
+
+    # The response runs to the row's end, padding included; the cut falls after the padding is gone.
+    row = {"input_ids": [9, 1, 2, 9, 3, 4, 9], "attention_mask": [0, 1, 1, 0, 1, 1, 0],
+           "assistant_masks": [1, 0, 1, 1, 1, 0, 1], "completion_mask": [], **labels}
+    view = _MLXIterableTokenizedDatasetView([row], types.SimpleNamespace(pad_token_id=9), max_seq_length=3)
+    view.set_response_mask(lambda batch: {"labels": [[-100] + list(ids[1:]) for ids in batch["input_ids"]]})
+
+    seen = next(iter(view))
+    assert seen["input_ids"] == [1, 2, 3] and seen["labels"] == [-100, 2, 3]
+    assert seen["attention_mask"] == [1, 1, 1] and seen["assistant_masks"] == [0, 1, 1]
+    assert seen["completion_mask"] == []  # unused, so its length does not matter
+
+
+def test_streaming_view_cuts_mask_columns_where_it_cuts_the_row():
+    from unsloth_zoo.mlx.utils import _MLXIterableTokenizedDatasetView
+
+    # The prompt and completion columns turn completion_only_loss on, so the labelled padding goes.
+    row = {"input_ids": [9, 1, 2], "labels": [9, 1, 2], "attention_mask": [0, 1, 1], "completion_mask": [0, 0, 1],
+           "prompt": "a", "completion": "b"}
+    seen = next(iter(_MLXIterableTokenizedDatasetView([row], types.SimpleNamespace(pad_token_id=9))))
+    assert [seen[key] for key in ("input_ids", "labels", "completion_mask")] == [[1, 2], [-100, 2], [0, 1]]
+
+
 @pytest.mark.parametrize("column", ["input_ids", "text"])
 def test_text_eval_batches_score_the_remainder_rows(column):
     from unsloth_zoo.mlx.utils import create_batches

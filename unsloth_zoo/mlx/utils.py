@@ -6343,12 +6343,35 @@ def _prompt_completion_formatter_conflict(
     return False
 
 
+def _mlx_unpadded_positions(item, state=None, responses_only=False, completion_only_loss=None):
+    """Positions of a pretokenized row to keep, or None for all. Text batches carry no attention mask, so padding is
+    dropped, except where the row's own labels train it, with the position it is predicted from; a response mask never
+    trains it."""
+    if item.get("attention_mask") is None:
+        return None
+    mask = _coerce_mlx_token_list(item["attention_mask"], "attention_mask", state=state)
+    if len(mask) != len(item["input_ids"]):
+        raise ValueError(
+            "Unsloth MLX: pretokenized 'attention_mask' must match 'input_ids' length."
+        )
+    trained_padding = [False] * (len(mask) + 1)
+    if item.get("labels") is not None and not responses_only:
+        labels = _coerce_mlx_token_list(item["labels"], "labels", state=state)
+        trained_padding[:len(mask)] = [not attended and label != -100 for attended, label in zip(mask, labels)]
+        for field in ("completion_mask", "assistant_masks"):
+            if item.get(field) is not None and (field == "assistant_masks" or completion_only_loss is True):
+                for i, scored in enumerate(_coerce_mlx_token_list(item[field], field, state=state)[:len(mask)]):
+                    trained_padding[i] = trained_padding[i] and bool(scored)
+    return [i for i, attended in enumerate(mask) if attended or trained_padding[i] or trained_padding[i + 1]]
+
+
 def _tokenize_mlx_pretokenized_row(
     item,
     *,
     completion_only_loss=None,
     assistant_only_loss=False,
     state=None,
+    responses_only=False,
 ):
     """Read input_ids plus optional labels/completion_mask from one text row."""
     if not isinstance(item, Mapping) or "input_ids" not in item:
@@ -6405,6 +6428,12 @@ def _tokenize_mlx_pretokenized_row(
             assistant_mask=assistant_mask,
         )
 
+    kept = _mlx_unpadded_positions(
+        item, state=state, responses_only=responses_only, completion_only_loss=completion_only_loss,
+    )
+    if kept is not None:
+        input_ids = [input_ids[i] for i in kept]
+        labels = None if labels is None else [labels[i] for i in kept]
     return input_ids, labels
 
 
@@ -6573,8 +6602,9 @@ class _MLXIterableTokenizedDatasetView:
         )
 
     def __iter__(self):
+        state = {}
         for source, input_ids, labels in self._iter_tokenized_rows(
-            include_source=True,
+            state=state, include_source=True,
         ):
             row = dict(source) if isinstance(source, Mapping) else {}
             row["input_ids"] = list(input_ids)
@@ -6582,14 +6612,19 @@ class _MLXIterableTokenizedDatasetView:
             if labels is not None:
                 row["labels"] = list(labels)
             if isinstance(source, Mapping) and "input_ids" in source:
-                for field in ("completion_mask", "assistant_masks"):
+                kept = _mlx_unpadded_positions(
+                    source, responses_only=self._response_mask_fn is not None,
+                    completion_only_loss=state.get("pretokenized_completion_only_loss"),
+                )
+                for field in ("attention_mask", "completion_mask", "assistant_masks"):
                     mask = row.get(field)
                     if hasattr(mask, "tolist"):
                         mask = mask.tolist()
                     if isinstance(mask, (list, tuple)) and (
                         not mask or not isinstance(mask[0], (list, tuple))
                     ):
-                        row[field] = list(mask)[:len(input_ids)]
+                        mask = list(mask) if kept is None else [mask[i] for i in kept if i < len(mask)]
+                        row[field] = mask[:len(input_ids)]
             yield row
 
 
@@ -13759,6 +13794,7 @@ def _iter_lazy_tokenized_text_rows(
                 completion_only_loss=row_completion_only_loss,
                 assistant_only_loss=assistant_only_loss,
                 state=state,
+                responses_only=response_mask_fn is not None,
             )
             if tokenized is not None:
                 ids, labels = tokenized
