@@ -207,6 +207,13 @@ def test_iw_opd_trains_on_sampled_completions(tmp_path, options, metric):
     assert {metric, "completions/on_policy_mean_length"} <= logged
 
 
+def test_a_teachers_extra_padded_logits_are_cut(tmp_path, monkeypatch):
+    for stem, hidden in (("GOLD", "0"), ("GOLD", "1"), ("IWOPD", "0"), ("IWOPD", "1")):
+        monkeypatch.setenv("UNSLOTH_MLX_GKD_HIDDEN_HEAD", hidden)
+        _policy_run(tmp_path, stem, teacher := _teacher(304, 280))  # as Qwen2.5-7B's 152064 beside a 0.5B student's 151936
+        assert teacher._unsloth_logit_width is None  # the caller's model is whole again
+
+
 def test_a_vllm_completion_is_kept_past_an_eos():
     from unsloth_zoo.mlx.grpo import _VLLMRollout
 
