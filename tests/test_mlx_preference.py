@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import sys
@@ -704,8 +705,53 @@ def test_content_parts_and_chat_template_options_are_preserved():
     }
     result = tokenize_preference_row(tokenizer, row, length_policy=policy())
     assert result.chosen != result.rejected
-    assert all(call[1]["tools"] == [] and call[1]["flag"] == 1 for call in tokenizer.calls)
+    assert all("tools" not in call[1] and call[1]["flag"] == 1 for call in tokenizer.calls)
     assert tokenizer.calls[0][0][0]["content"] == "Q"
+
+
+@pytest.mark.parametrize("stored", [
+    lambda tools: json.dumps(tools),
+    lambda tools: [json.dumps(tool) for tool in tools],
+    lambda tools: [{**tool, "strict": None} for tool in tools],
+    lambda tools: [*tools, len],
+])
+def test_a_rows_tools_reach_the_chat_template_in_every_stored_form(stored):
+    from unsloth_zoo.mlx.grpo import render_grpo_prompt
+    from unsloth_zoo.mlx.preference import tokenize_preference_row
+
+    tools = [{"type": "function", "function": {"name": name}} for name in ("add", "find")]
+    expected = [*tools, len] if len in list(stored(tools)) else tools
+    # A prompt may end with a tool's result; the template names the column, as Qwen's do.
+    prompt = [{"role": "user", "content": "1+1?"}, {"role": "tool", "content": "2"}]
+    tokenizer = CapturingTokenizer()
+    tokenizer.chat_template = "{% if tools %}{{ tools }}{% endif %}"
+    row = {"prompt": prompt, "tools": stored(tools)}
+    render_grpo_prompt(tokenizer, row)
+    tokenize_preference_row(
+        tokenizer,
+        {**row, "chosen": [{"role": "assistant", "content": "2"}], "rejected": [{"role": "assistant", "content": "3"}]},
+        length_policy=policy(),
+    )
+    assert len(tokenizer.calls) == 4
+    assert all(kwargs["tools"] == expected for _, kwargs in tokenizer.calls)
+    assert all(kwargs["add_generation_prompt"] for _, kwargs in tokenizer.calls[:2])
+
+
+def test_json_tool_schemas_keep_the_nulls_they_state():
+    from unsloth_zoo.mlx.preference import _row_tools
+
+    tool = {"parameters": {"properties": {"unit": {"default": None}}}}
+    assert _row_tools({"tools": json.dumps([tool])}) == _row_tools({"tools": [json.dumps(tool)]}) == [tool]
+
+
+@pytest.mark.parametrize("stored", ["not json", '"add"', '["add"]', "[]", [], None])
+def test_unreadable_or_empty_tools_are_left_out(stored):
+    from unsloth_zoo.mlx.grpo import render_grpo_prompt
+
+    tokenizer = CapturingTokenizer()
+    tokenizer.chat_template = "{{ tools }}"
+    render_grpo_prompt(tokenizer, {"prompt": [{"role": "user", "content": "hi"}], "tools": stored})
+    assert "tools" not in tokenizer.calls[0][1]
 
 
 def test_assistant_ended_prompt_continues_the_same_message():
@@ -4657,7 +4703,7 @@ def test_grpo_prompts_render_as_trl_and_unsloth_pass_them(monkeypatch):
         {"tokenize": False, "add_generation_prompt": True, "reasoning_effort": "low"},
         {"tokenize": False, "continue_final_message": True},
     ]
-    with pytest.raises(ValueError, match="user or assistant"):
+    with pytest.raises(ValueError, match="user, tool or assistant"):
         render_grpo_prompt(tokenizer, {"prompt": [{"role": "system", "content": "s"}]})
     options = dict(num_generations=2, batch_size=2, steps_per_generation=1, num_iterations=1, grad_accum=1,
                    sampling=GRPOSampling(max_tokens=2), max_seq_length=4)

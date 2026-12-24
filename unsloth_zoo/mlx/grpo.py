@@ -36,7 +36,7 @@ from . import generate as generate_module
 from .generate import GenerationDefaults, GenerationRequest, SamplingParams
 from .preference import (
     PromptVideo, _VLM_TOKEN_SPAN_KEYS, _chat_template, _make_preference_cce_scorer, _media_inputs, _preference_ids,
-    _preference_logits, _reference_scorer, _response_mask, _supervised_tokens,
+    _preference_logits, _reference_scorer, _response_mask, _row_tools, _supervised_tokens,
 )
 from .utils import (
     _RAW_INPUT_IDS_FOR_LABELS,
@@ -496,7 +496,7 @@ def make_grpo_eval_fn(objective, *, scorer=None):
 
 _TEMPLATE_RESERVED_COLUMNS = frozenset((
     "prompt", "chosen", "rejected", "completion", "messages", "label",
-    "images", "image", "videos", "video", "audios", "audio",
+    "images", "image", "videos", "video", "audios", "audio", "tools",
 ))
 
 
@@ -568,17 +568,17 @@ def render_grpo_prompt(tokenizer, row, *, num_images=None, processor=None):
         prompt = _trl_multimodal_messages(prompt, num_images)
     messages = _normalize_mlx_messages(prompt, is_vlm=processor is not None)
     role = messages[-1].get("role")
-    if role == "user":
+    if role in ("user", "tool"):
         mode = {"add_generation_prompt": True}
     elif role == "assistant":
         mode = {"continue_final_message": True}
     else:
         raise ValueError(
-            "Unsloth MLX GRPO: a conversational prompt must end with a user or "
-            "assistant message."
+            "Unsloth MLX GRPO: a conversational prompt must end with a user, "
+            "tool or assistant message."
         )
     return _chat_template(
-        renderer, messages, tools=None, kwargs=kwargs, is_vlm=processor is not None, **mode,
+        renderer, messages, tools=_row_tools(row), kwargs=kwargs, is_vlm=processor is not None, **mode,
     )
 
 

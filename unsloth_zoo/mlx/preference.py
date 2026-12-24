@@ -28,6 +28,7 @@ from .utils import (
     _VLM_WIDTH_GENERATED_KEYS,
     _FiniteVisitMixin,
     _as_numpy_vlm_field,
+    _clean_vlm_none_keys,
     _config_get,
     _encode_mlx_prompt_completion,
     _extract_vlm_media,
@@ -440,6 +441,25 @@ def _maybe_extract_prompt(row):
     return {**row, "prompt": prompt, "chosen": chosen, "rejected": rejected}, True
 
 
+def _row_tools(row):
+    """A row's tool schemas, which datasets also store as JSON text. Arrow fills each schema with the others' keys as
+    nulls, which go; those written in JSON text are the schema's own."""
+    def parsed(value):
+        try:
+            return json.loads(value) if isinstance(value, str) else value
+        except ValueError:
+            return None
+
+    tools = row.get("tools")
+    tools = parsed(tools) if isinstance(tools, str) else _clean_vlm_none_keys(tools)
+    # An empty menu is no menu: some templates add tool instructions for any list.
+    if not isinstance(tools, (list, tuple)) or not tools:
+        return None
+    tools = [parsed(tool) for tool in tools]
+    # transformers builds the schema of a Python function itself.
+    return tools if all(isinstance(tool, Mapping) or callable(tool) for tool in tools) else None
+
+
 def _chat_template(tokenizer, messages, *, tools, kwargs, is_vlm=False, **mode):
     options = dict(kwargs or {})
     if tools is not None:
@@ -479,8 +499,8 @@ def _append_to_assistant(prompt, completion):
 def _render_completions(
     tokenizer, row, names, *, extracted=False, is_vlm=False, trl_vision=False,
 ):
-    """Renders the prompt and each named completion appended to it; trl_vision follows TRL 1.13's vision collators (a
-    tool turn may end the prompt; no completion joins an assistant turn that ends it)."""
+    """Renders the prompt and each named completion appended to it; trl_vision follows TRL 1.13's vision collators
+    (no completion joins an assistant turn that ends the prompt)."""
     prompt = row["prompt"]
     completions = [row[name] for name in names]
     fields = ("prompt", *names)
@@ -509,9 +529,11 @@ def _render_completions(
         for completion in completions
     ]
 
+    tools = _row_tools(row)
+
     def render(messages, **mode):
         return _chat_template(
-            tokenizer, messages, tools=row.get("tools"),
+            tokenizer, messages, tools=tools,
             kwargs=row.get("chat_template_kwargs"), is_vlm=is_vlm, **mode,
         )
 
@@ -533,13 +555,13 @@ def _render_completions(
         else:
             # A whole turn instead, so its closing marker falls to the response.
             conversations = [prompt + completion for completion in completions]
-    elif role == "user" or (trl_vision and role == "tool"):
+    elif role in ("user", "tool"):
         prompt_text = render(prompt, add_generation_prompt=True)
         conversations = [prompt + completion for completion in completions]
     else:
         raise ValueError(
             "Unsloth MLX preference: a conversational prompt must end with a "
-            f"user{', tool,' if trl_vision else ''} or assistant message."
+            "user, tool or assistant message."
         )
     return prompt_text, [
         render(messages, add_generation_prompt=False) for messages in conversations
