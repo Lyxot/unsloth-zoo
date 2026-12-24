@@ -651,6 +651,7 @@ from .preference import (
 )
 from .grpo import (
     GRPOBatchPlan,
+    _RewardModel,
     create_grpo_batch_plan,
     create_grpo_eval_plan,
     format_completions,
@@ -1772,6 +1773,10 @@ class MLXTrainingConfig:
             "alpha",
             "shared_prompt_forward",
             "shared_prompt_min_token_ratio",
+            "chat_template_kwargs",
+            "num_generations_eval",
+            "model_init_kwargs",
+            "trust_remote_code",
         }
         _field_names = {field.name for field in config_fields}
         copied_all_fields = (_field_names - _appended_fields) <= set(provided)
@@ -1941,6 +1946,10 @@ class MLXGRPOConfig(MLXTrainingConfig):
     # Shared-prompt training forward (CUDA Unsloth's PrefixGrouper); None reads UNSLOTH_GRPO_PREFIX_GROUPER, off if unset.
     prefix_grouper: bool | None = field(default=None, kw_only=True)
     rollout_logprobs_as_old: bool | None = field(default=None, kw_only=True)
+    chat_template_kwargs: dict | str | None = field(default=None, kw_only=True)
+    num_generations_eval: int | None = field(default=None, kw_only=True)
+    model_init_kwargs: dict | str | None = field(default=None, kw_only=True)
+    trust_remote_code: bool = field(default=False, kw_only=True)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -7248,12 +7257,13 @@ class MLXTrainer:
                     if self.preference_kind == "grpo":
                         plan = create_grpo_eval_plan(
                             eval_dataset, self.tokenizer,
-                            num_generations=args.num_generations, batch_size=eval_batch_size,
+                            num_generations=args.num_generations_eval or args.num_generations, batch_size=eval_batch_size,
                             sampling=grpo_sampling(args), score_temperature=args.temperature,
                             max_seq_length=args.max_seq_length, scale_rewards=args.scale_rewards,
                             mask_truncated_completions=args.mask_truncated_completions,
                             with_reference=self._uses_reference(args),
                             max_prompt_length=args.max_prompt_length, seed=args.seed,
+                            chat_template_kwargs=args.chat_template_kwargs,
                             sample_weighting=grpo_sample_weighting(args), **self._grpo_vision_options(),
                         )
                         plan.bind(
@@ -10188,15 +10198,22 @@ class MLXGRPOTrainer(MLXTrainer):
     preference_kind = "grpo"
 
     def __init__(self, *args, reward_funcs, reward_processing_classes=None, **kwargs):
-        self.reward_funcs = grpo_reward_funcs(reward_funcs, reward_processing_classes)
         super().__init__(*args, **kwargs)
         args = self.args
+        self.reward_funcs = grpo_reward_funcs(
+            reward_funcs, reward_processing_classes, model_init_kwargs=args.model_init_kwargs,
+            trust_remote_code=args.trust_remote_code,
+        )
+        for func in self.reward_funcs:
+            if isinstance(func, _RewardModel):
+                func.chat_template_kwargs = dict(args.chat_template_kwargs or {})
         eval_batch_size = args.per_device_eval_batch_size or args.per_device_train_batch_size
-        if self.eval_dataset is not None and eval_batch_size % args.num_generations:
+        generations = args.num_generations_eval or args.num_generations
+        if self.eval_dataset is not None and eval_batch_size % generations:
             raise ValueError(
                 f"Unsloth MLX GRPO: per_device_eval_batch_size={eval_batch_size} must be "
-                f"divisible by num_generations={args.num_generations}, so each "
-                "evaluation batch holds whole groups."
+                f"divisible by the {generations} generations evaluation samples per prompt "
+                "(num_generations_eval, else num_generations), so each evaluation batch holds whole groups."
             )
         if args.reward_weights is not None and len(args.reward_weights) != len(self.reward_funcs):
             raise ValueError(
@@ -10280,6 +10297,7 @@ class MLXGRPOTrainer(MLXTrainer):
             mask_truncated_completions=args.mask_truncated_completions,
             with_reference=self._uses_reference(args),
             max_prompt_length=args.max_prompt_length, shuffle=args.shuffle_dataset,
+            chat_template_kwargs=args.chat_template_kwargs,
             seed=args.seed, num_batches=num_batches, num_epochs=num_epochs,
             # vLLM rollouts return no MLX log-prob arrays.
             rollout_logprobs_as_old=args.rollout_logprobs_as_old and not self._grpo_vllm,
