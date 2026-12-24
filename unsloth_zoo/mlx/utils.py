@@ -20449,10 +20449,20 @@ def push_to_hub_merged(
             or ("/" not in rel and os.path.splitext(rel)[1] in _MODEL_SIDECAR_SUFFIXES)
         )
 
+    from unsloth_zoo.mlx.push_files import (
+        files_not_to_push, forget_earlier_upload, merged_weight_files, remove_stale_remote_files,
+    )
+    weight_files = merged_weight_files(save_directory)
+    upload_filter["ignore_patterns"] = [
+        *upload_filter.get("ignore_patterns", ()), *files_not_to_push(save_directory, weight_files),
+    ]
+    forget_earlier_upload(save_directory)
+
     # upload_large_folder resumes and chunks multi-GB merges but drops commit_message, commit_description and create_pr; use upload_folder when any is set.
+    commit = None
     if _caller_wants_commit_metadata:
         try:
-            api.upload_folder(
+            commit = api.upload_folder(
                 folder_path=str(save_directory),
                 repo_id=repo_id,
                 repo_type="model",
@@ -20500,6 +20510,13 @@ def push_to_hub_merged(
                 **upload_filter,
             )
     print(f"Unsloth: Pushed to https://huggingface.co/{repo_id}")
+
+    if weight_files:
+        # upload_folder opens no pull request when every file is unchanged; the deletions then need their own.
+        pull_request = getattr(commit, "pr_revision", None)
+        remove_stale_remote_files(
+            api, repo_id, weight_files, pull_request or revision, create_pr=bool(create_pr and not pull_request),
+        )
 
 
 def push_to_hub_gguf(
