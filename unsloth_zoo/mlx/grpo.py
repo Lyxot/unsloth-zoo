@@ -184,6 +184,16 @@ def cut_completion(token_ids, finish_reason, *, eos_id, pad_id, stop_id=None, wh
     return ids, truncated
 
 
+def grpo_stop_ids(tokenizer, model=None, model_config=None, processor=None):
+    """gkd_stop_ids, then the ids only a nested text config or the processor declares (LFM3-Omni, Kimi-VL)."""
+    ids, config = gkd_stop_ids(tokenizer, model), model_config or getattr(model, "_config", None)
+    for more in (_config_get(_config_get(config, "text_config", None), "eos_token_id", None),
+                 getattr(processor, "additional_eos_token_ids", None)):
+        more = [more] if isinstance(more, int) else more or ()
+        ids += tuple(int(token) for token in more if token is not None and token not in ids)
+    return ids
+
+
 def reward_prompts_and_completions(prompts, completion_texts):
     """What TRL hands reward functions: conversational completions become one assistant message, and a prompt ending in
     an assistant turn yields that turn as the completion's opening."""
@@ -1026,7 +1036,7 @@ class GRPOBatchPlan:
         self._prefix_tokr = float(os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER_TOKR", "1.3"))
         self._layout_rows = batch_size * layout_block
         self.eos_id = int(tokenizer.eos_token_id)
-        self.stop_ids = gkd_stop_ids(tokenizer, model)  # TRL GRPO stops on every generation_config EOS id
+        self.stop_ids = grpo_stop_ids(tokenizer, model, model_config, processor)
         pad_id = getattr(tokenizer, "pad_token_id", None)
         self.pad_id = self.eos_id if pad_id is None else int(pad_id)
         self._anchor = 0

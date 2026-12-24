@@ -4741,6 +4741,9 @@ def test_grpo_chat_template_kwargs_reach_prompts_and_reward_models(tmp_path, mon
     plan = trainer._create_grpo_plan(trainer.train_dataset, num_batches=2, num_epochs=None)
     assert args.chat_template_kwargs == reward_model.chat_template_kwargs == plan.chat_template_kwargs == {"enable_thinking": False}  # noqa: E501
     assert tokenizer.calls and all(kwargs["enable_thinking"] is False for _, kwargs in tokenizer.calls)
+    processor, trainer._is_vlm, trainer._resolve_vlm_processor = CapturingTokenizer(), True, lambda: processor
+    processor.tokenizer, processor.additional_eos_token_ids = tokenizer, [5]
+    assert trainer._create_grpo_plan(trainer.train_dataset, num_batches=2, num_epochs=None).stop_ids == (2, 5)
 
 
 def test_grpo_evaluates_with_num_generations_eval(tmp_path, monkeypatch):
@@ -5291,12 +5294,18 @@ def test_grpo_plan_samples_through_the_vllm_engine_with_the_live_adapter(monkeyp
 
 def test_rollout_stop_ids_hold_every_eos_the_model_and_tokenizer_declare():
     from unsloth_zoo.mlx.distill import gkd_stop_ids
+    from unsloth_zoo.mlx.grpo import grpo_stop_ids
 
     tokenizer = types.SimpleNamespace(eos_token_id=2, eos_token_ids=7)
     config = lambda ids: types.SimpleNamespace(eos_token_id=ids)  # noqa: E731
     assert gkd_stop_ids(tokenizer) == (2, 7) and gkd_stop_ids(tokenizer, types.SimpleNamespace(config=config(0))) == (0, 2, 7)
     plain = types.SimpleNamespace(eos_token_id=2)
     assert gkd_stop_ids(plain, types.SimpleNamespace(_config={"eos_token_id": [3, 2]})) == (2, 3)  # as mlx-lm loads one
+    # A vision model's processor and nested text config declare more; the live stopping criteria, which a generate call changes, do not.
+    tokenizer.stopping_criteria = types.SimpleNamespace(eos_token_ids=[6])
+    processor = types.SimpleNamespace(tokenizer=tokenizer, additional_eos_token_ids=[7, 5])
+    assert grpo_stop_ids(tokenizer, None, {"text_config": {"eos_token_id": 4}}, processor) == (2, 7, 4, 5)
+    assert grpo_stop_ids(tokenizer, types.SimpleNamespace(_config={"text_config": {"eos_token_id": 4}})) == (2, 7, 4)
 
 
 @pytest.mark.parametrize("engine, adapted, use_vllm, outcome", [
