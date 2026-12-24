@@ -5552,6 +5552,7 @@ def _mark_vlm_image_parts(messages, image_token):
 def _render_vlm_messages(
     processor,
     messages,
+    /,
     *,
     add_generation_prompt=False,
     **template_options,
@@ -5639,13 +5640,26 @@ def _mlx_row_tools(row):
     # As TRL's SFTTrainer: JSON-string tools decoded, empty tools dropped (Llama renders tool boilerplate for []).
     tools = row.get("tools") if isinstance(row, Mapping) else None
     if isinstance(tools, str):
-        tools = json.loads(tools)
+        tools = json.loads(tools) if tools.strip() else None
     return tools or None
+
+
+def _vlm_row_template_options(row, messages):
+    """A row's own chat template options; the renderer decides the rest. Strings are already rendered."""
+    if not isinstance(row, Mapping) or not isinstance(messages, list):
+        return {}
+    tools = _mlx_row_tools(row)
+    options = {} if tools is None else {"tools": tools}
+    options.update(row.get("chat_template_kwargs") or {})
+    for key in ("tokenize", "add_generation_prompt", "continue_final_message"):
+        options.pop(key, None)
+    return options
 
 
 def _render_mlx_messages(target, messages, *, is_vlm=False, row=None):
     if is_vlm:
-        return _render_vlm_messages(target, _normalize_mlx_messages(messages, is_vlm=True))
+        messages = _normalize_mlx_messages(messages, is_vlm=True)
+        return _render_vlm_messages(target, messages, **_vlm_row_template_options(row, messages))
 
     tokenizer = _get_processor_tokenizer(target)
     normalize_mlx_chat_template(tokenizer, is_vlm=False, strict=True)
@@ -5707,12 +5721,14 @@ def render_mlx_chat_example(
 
     if "prompt" in item and "completion" in item:
         if (
-            not is_vlm
-            and _looks_like_mlx_chat_value(item["prompt"])
+            _looks_like_mlx_chat_value(item["prompt"])
             and _looks_like_mlx_chat_value(item["completion"])
         ):
-            messages = _normalize_mlx_messages(item["prompt"]) + _normalize_mlx_messages(item["completion"])
-            return _render_mlx_messages(target, messages, row=item)
+            messages = [
+                message for half in (item["prompt"], item["completion"])
+                for message in _normalize_mlx_messages(half, is_vlm=is_vlm)
+            ]
+            return _render_mlx_messages(target, messages, is_vlm=is_vlm, row=item)
         prompt = render_mlx_chat_example(
             target, item.get("prompt"), dataset_text_field=dataset_text_field,
             is_vlm=is_vlm, allow_raw_text=allow_raw_text,
@@ -9871,6 +9887,7 @@ def _collate_vlm_prompt_completion_batch(
             prompt = [{"role": "user", "content": prompt}]
         prompt_messages = prompt if isinstance(prompt, list) else None
         completion_messages = completion if isinstance(completion, list) else None
+        template_options = _vlm_row_template_options(item, prompt_messages)
         # Audio conditions the response, so it belongs in the prompt half; scanning the completion keeps a misplaced clip from passing the gate.
         if any(_vlm_audio_part_state(completion_messages or [])):
             raise ValueError(
@@ -9899,13 +9916,14 @@ def _collate_vlm_prompt_completion_batch(
                 processor,
                 prompt_messages,
                 add_generation_prompt=True,
+                **template_options,
             )
         else:
             prompt_text = str(prompt)
 
         if completion_messages is not None:
             combined = prompt_messages + completion_messages
-            prompt_completion_text = _render_vlm_messages(processor, combined)
+            prompt_completion_text = _render_vlm_messages(processor, combined, **template_options)
             images, videos, video_kwargs = _extract_vlm_pc_media(
                 item, prompt_messages, completion_messages, image_size,
                 size_factor=_vlm_size_factor(processor),
@@ -10166,7 +10184,7 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
             )
         else:
             messages = _normalize_vlm_messages(raw)
-            text = _render_vlm_messages(processor, messages)
+            text = _render_vlm_messages(processor, messages, **_vlm_row_template_options(item, messages))
         if not text:
             raise ValueError(
                 "Unsloth MLX VLM: no text could be rendered for this dataset row. "
@@ -10181,7 +10199,7 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
             if split is not messages and raw is item:
                 text = render_mlx_chat_example(processor, split, is_vlm=True)
             elif split is not messages:
-                text = _render_vlm_messages(processor, split)
+                text = _render_vlm_messages(processor, split, **_vlm_row_template_options(item, split))
         all_texts.append(text)
         all_images.append(images)
         all_videos.append(videos)
