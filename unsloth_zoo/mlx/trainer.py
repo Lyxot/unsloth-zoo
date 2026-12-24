@@ -6100,6 +6100,8 @@ class MLXTrainer:
             # The correction belongs to this run only.
             while getattr(self, "_audio_merge_patched", None):
                 remove_audio_merge_patch(self._audio_merge_patched.pop())
+            if getattr(self, "_cut_teacher", None) is not None:  # so does the cut of the caller's teacher
+                self._cut_teacher._unsloth_logit_width = self._cut_teacher = None
             self._close_active_batch_iterator()
             _handles = getattr(self, "_report_to_handles", (None, None))
             _wb, _tb = _handles
@@ -9878,6 +9880,7 @@ class MLXTrainer:
     _image_prompts = None  # a vision student's ImagePrompts
     _stages_text_rows = False  # True: a vision model's rows are staged as ids too
 
+    _resizes_teacher = False  # True: a teacher's extra logits are cut, as TRL resizes its embeddings to the student's
     _trains_empty_batches = False  # True: a batch without a supervised token is a zero loss, not an error
 
     def _skip_batch(self, batch_iter):
@@ -9923,6 +9926,9 @@ class MLXTrainer:
             teacher_model, label = teacher, "the given model"
             teacher_tokenizer = _is_vlm_model(teacher) and getattr(teacher, "_processor", None) or getattr(teacher, "_tokenizer", None)
         teacher_vocab = forward_logits(teacher_model, probe).shape[-1]
+        if teacher_vocab > student_vocab and self._resizes_teacher:
+            teacher_model._unsloth_logit_width = teacher_vocab = student_vocab
+            self._cut_teacher = teacher_model
         self._check_distillation_tokenizers(teacher_tokenizer, student_vocab, teacher_vocab)
         return teacher_model, None, teacher_vocab, label
 
@@ -11981,6 +11987,7 @@ class MLXGOLDTrainer(MLXDistillationTrainer):
     does so through a projection between the two vocabularies."""
 
     config_class = MLXGOLDConfig
+    _resizes_teacher = property(lambda self: not _gold_crosses(self.args))
     _averages_micro_batches = property(lambda self: _gold_crosses(self.args))
     _trains_empty_batches = property(lambda self: self.args.lmbda > 0)  # an off-policy step of prompt-only rows
     _accepts_tools = False
@@ -12160,6 +12167,7 @@ class MLXIWOPDTrainer(MLXDistillationTrainer):
     at teacher_model_server_url."""
 
     config_class = MLXIWOPDConfig
+    _resizes_teacher = True
     _averages_micro_batches = property(lambda self: self.args.use_teacher_server and self.args.distillation_objective == "jsd")
     _trains_empty_batches = True  # an off-policy step of prompt-only rows
     _accepts_tools = _takes_images = False

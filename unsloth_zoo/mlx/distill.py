@@ -238,7 +238,7 @@ def _gkd_head_spec(model):
             softcap = float(softcap or 0.0),
             quantization = quantization,
             trainable = (not desc.quantized) and bool(utils._is_lm_head_trainable(model)),
-            kept = utils._kept_head_rows(model, desc.module.weight.shape[0]),
+            kept = getattr(model, "_unsloth_logit_width", None) or utils._kept_head_rows(model, desc.module.weight.shape[0]),
         )
     except Exception:  # noqa: BLE001 - an unexpected layout keeps the logits route
         return None
@@ -252,13 +252,17 @@ def _full_width(values, inputs):
 
 
 def forward_logits(model, inputs):
+    """``model``'s logits for token ids or a collated vision batch."""
     from . import utils
 
     if isinstance(inputs, Mapping):
-        return _full_width(utils._vlm_forward_logits(model, inputs), inputs)
-    if utils._is_vlm_model(model):
-        return utils._vlm_forward_logits(model, {"input_ids": inputs})
-    return _model_logits(model(inputs))
+        logits = _full_width(utils._vlm_forward_logits(model, inputs), inputs)
+    elif utils._is_vlm_model(model):
+        logits = utils._vlm_forward_logits(model, {"input_ids": inputs})
+    else:
+        logits = _model_logits(model(inputs))
+    width = getattr(model, "_unsloth_logit_width", None)  # a teacher's, cut to the student's
+    return logits if width is None else logits[..., :width]
 
 
 def _head_inputs(model, spec, inputs):
