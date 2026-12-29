@@ -217,7 +217,7 @@ def test_a_16bit_save_unpacks_multi_head_layers_and_keeps_expert_scales(tmp_path
     from mlx_lm.models.mla import MultiLinear, QuantizedMultiLinear
     from mlx_lm.models.switch_layers import QuantizedSwitchLinear, SwitchLinear
     from unsloth_zoo.mlx.loader import _quant_config_from_resolved_map
-    from unsloth_zoo.mlx.utils import _effective_mlx_quantization_map, _quantize_merged_model_for_save, save_merged_model
+    from unsloth_zoo.mlx.utils import _effective_mlx_quantization_map, save_merged_model
 
     model, tok = _tiny_llama(), type("Tok", (), {"save_pretrained": lambda self, path: None})()
     model.heads = MultiLinear(128, 64, 2).to_quantized(64, 4)
@@ -232,11 +232,10 @@ def test_a_16bit_save_unpacks_multi_head_layers_and_keeps_expert_scales(tmp_path
     save_merged_model(model, tok, tmp_path / "dense", dequantize=True)
     dense = mx.load(str(tmp_path / "dense" / "model.safetensors"))
     assert not any(k.endswith(".scales") for k in dense) and mx.array_equal(dense["heads.weight"], want).item()
-    assert type(model.heads) is MultiLinear
-    packed = _quantize_merged_model_for_save(model)
+    packed = model
     assert type(packed.block.linear) is nn.QuantizedLinear and type(packed.heads) is QuantizedMultiLinear and packed.heads.group_size == 64
     assert type(packed.experts) is QuantizedSwitchLinear and packed.experts.global_scale.shape == (3,)
-    assert packed._config["quantization"]["experts"] == {"group_size": 16, "bits": 4, "mode": "nvfp4", "global_scale": True}
+    assert recorded == {**plain, "global_scale": True}
 
 
 @pytest.mark.parametrize("scheme", [True, "nvfp4"])
@@ -290,9 +289,27 @@ def test_full_finetuning_qat_covers_the_expert_and_multi_head_layers_merged_4bit
     assert apply_mlx_full_finetuning_qat(model, "int4") == 2 and (model.wide._unsloth_qat_dtype, model.kept._unsloth_qat_dtype) == (mx.bfloat16, mx.float32)
     model = _quantize_merged_model_for_save(model)
     assert type(model.narrow) is nn.Linear and type(model.odd) is nn.Linear and type(model.fused) is FusedLinear and isinstance(model.wide, nn.QuantizedLinear)
-    model._config["vision_config"] = {"hidden_size": 8}
-    with pytest.raises(NotImplementedError, match="text-only"):
-        apply_mlx_full_finetuning_qat(model, "nvfp4")
+
+
+@pytest.mark.parametrize("text_only", [True, False])
+def test_full_qat_vlm_saves_only_simulated_layers(tmp_path, text_only):
+    from unsloth_zoo.mlx.qat import apply_mlx_full_finetuning_qat
+    from unsloth_zoo.mlx.utils import save_merged_model
+
+    model = _text_only_vlm(quantized=False)
+    model._unsloth_text_only_vlm = text_only
+    model._config = {"model_type": "llama", "vision_config": {}}
+    model.vision_tower, model.audio_tower, model.connector = (nn.Linear(128, 128) for _ in range(3))
+    apply_mlx_full_finetuning_qat(model, "int8")
+    trained = {n for n, m in model.named_modules() if hasattr(m, "_unsloth_qat_grid")}
+    assert trained and all(n.startswith("language_model.") for n in trained)
+    save_merged_model(model, type("Tok", (), {"save_pretrained": lambda self, path: None})(), tmp_path, quantize_unquantized=True)
+    import json
+    config = json.loads((tmp_path / "config.json").read_text())
+    assert config["unsloth_mlx_qat_scheme"] == "int8"
+    assert config["quantization"]["bits"] == 8 and config["quantization"]["mode"] == "affine"
+    saved = mx.load(str(tmp_path / "model.safetensors"))
+    assert {n.removesuffix(".scales") for n in saved if n.endswith(".scales")} == trained
 
 
 def test_peft_format_adapter_save_matches_plain_lora(tmp_path):

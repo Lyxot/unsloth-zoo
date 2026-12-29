@@ -11536,6 +11536,15 @@ class FastMLXModel:
                 want_runtime_quant=want_runtime_quant,
             )
 
+            qat_scheme = config_data.get("unsloth_mlx_qat_scheme")
+            if want_runtime_quant and qat_scheme:
+                print(f"Unsloth: {model_name} trained with qat_scheme={qat_scheme!r}; runtime quantization replaces "
+                      "that grid. To ship the trained grid, load it with load_in_4bit=False and save with "
+                      "save_method='merged_4bit'.")
+            elif qat_scheme and dtype is None and not full_finetuning:
+                from .utils import _merged_save_cast_dtype
+                target_dtype = _merged_save_cast_dtype(config_data)
+
             if quantization_spec.enabled and quant_state == "compatible":
                 warnings.warn(
                     f"Unsloth: '{model_name}' is already quantized — "
@@ -11610,6 +11619,7 @@ class FastMLXModel:
                     is_vlm=True, user_predicate=quant_predicate,
                 )
                 _record_detached_quantization(model, detached_vision, quantization_spec, quant_predicate)
+                vlm_cfg.pop("unsloth_mlx_qat_scheme", None)
                 model._config = _with_packed_quantization(model, vlm_cfg)
                 if leave_media:
                     _leave_media_weights_unread(model, local_path, force_vlm_text_path)

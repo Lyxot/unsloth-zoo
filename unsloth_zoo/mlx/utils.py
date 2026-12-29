@@ -15051,19 +15051,6 @@ def _per_expert_scale_weight(module, dtype=None):
         for i in range(module.weight.shape[0])])
 
 
-def _quantized_module_grids(model):
-    """The to_quantized arguments that rebuild each quantized layer, by the path it has once its LoRA is fused."""
-    grids, adapters = {}, {name for name, _ in iter_mlx_lora_modules(model)}
-    for name, module in model.named_modules():
-        if all(hasattr(module, key) for key in ("scales", "group_size", "bits", "mode")):
-            grid = {key: getattr(module, key) for key in ("group_size", "bits", "mode")}
-            if getattr(module, "global_scale", None) is not None:
-                grid["global_scale"] = True
-            parent = name.rpartition(".")[0]  # Nemotron-NAS also names a layer of its own "linear"
-            grids[parent if parent in adapters else name] = grid
-    return grids
-
-
 def _dense_quantized_modules_mlx_lm_skips(model):
     """Dequantize the global-scale NVFP4 and mlx-vlm switch layers that mlx-lm's dequantize_model skips."""
     vlm_switch = getattr(sys.modules.get("mlx_vlm.models.switch_layers"), "QuantizedSwitchLinear", None)
@@ -18983,6 +18970,7 @@ def _model_has_quantized_module(model):
 
 
 # Must match the loader's runtime-quantization defaults.
+SUPPORTS_VLM_QAT_EXPORT = True
 _MERGED_SAVE_QUANT_BITS = 4
 _MERGED_SAVE_QUANT_GROUP_SIZE = 64
 _MERGED_SAVE_QUANT_MODE = "affine"
@@ -19027,44 +19015,48 @@ def _cast_merged_model_to_config_dtype(model, config):
     return model
 
 
-def _quantize_merged_model_for_save(model):
-    """Uses the loader's predicate, not a bare nn.quantize, so embeddings and lm_head are skipped."""
-    from mlx_lm.utils import quantize_model
+def _merged_quant_predicate(model, group_size, bits, mode, *, is_vlm):
     from .loader import _MLXQuantizationSpec, _compose_mlx_quant_predicate
-    from .qat import QAT_SCHEME_CONFIG_KEY, _layer_grid, full_finetuning_qat_grid
+    from .qat import _layer_grid
 
-    # A QAT full fine-tune saves on the grid it trained against.
-    qat_scheme = (_get_model_config(model) or {}).get(QAT_SCHEME_CONFIG_KEY)
-    group_size, bits, mode = (full_finetuning_qat_grid(qat_scheme) if qat_scheme else
-                              (_MERGED_SAVE_QUANT_GROUP_SIZE, _MERGED_SAVE_QUANT_BITS, _MERGED_SAVE_QUANT_MODE))
-    # A LoRA QAT model an earlier merged_16bit or GGUF save dequantized goes back to each layer's own grid.
-    trained_grids = getattr(model, "_unsloth_lora_qat_grids", None)
-    if trained_grids:
-        # quantize_model skips a layer the global group size does not divide, so take the smallest.
-        grid = min(trained_grids.values(), key=lambda g: g["group_size"])
-        group_size, bits, mode = grid["group_size"], grid["bits"], grid["mode"]
-    spec = _MLXQuantizationSpec(
-        enabled=True,
-        bits=bits,
-        group_size=group_size,
-        mode=mode,
-        source="merged_4bit_save",
-    )
-    layer_predicate = _compose_mlx_quant_predicate(model, spec, is_vlm=False)
+    spec = _MLXQuantizationSpec(enabled=True, bits=bits, group_size=group_size, mode=mode, source="merged_4bit_save")
+    layer_predicate = _compose_mlx_quant_predicate(model, spec, is_vlm=is_vlm)
 
     def predicate(path, module):
-        # quantize_model checks only the global group size, then applies a layer's own.
-        chosen = trained_grids.get(path, False) if trained_grids else layer_predicate(path, module)
+        if not hasattr(module, "to_quantized") or module.weight.shape[-1] % group_size:
+            return False
+        chosen = layer_predicate(path, module)
         if isinstance(chosen, dict) and module.weight.shape[-1] % _layer_grid(chosen, None)[0]:
             return False
-        # AFM7's FusedLinear.to_quantized takes no mode, which nn.quantize always passes, so it stays dense.
+        # AFM7's FusedLinear.to_quantized lacks the mode argument nn.quantize passes.
         if chosen and "mode" not in inspect.signature(module.to_quantized).parameters:
             return False
         return chosen
 
+    return predicate
+
+
+def _quantize_merged_model_for_save(model):
+    from mlx_lm.utils import quantize_model
+    from .qat import QAT_SCHEME_CONFIG_KEY, _full_qat_calls, _qat_is_vlm, full_finetuning_qat_grid
+
+    qat_scheme = (_get_model_config(model) or {}).get(QAT_SCHEME_CONFIG_KEY)
+    group_size, bits, mode = (full_finetuning_qat_grid(qat_scheme) if qat_scheme else
+                              (_MERGED_SAVE_QUANT_GROUP_SIZE, _MERGED_SAVE_QUANT_BITS, _MERGED_SAVE_QUANT_MODE))
+    is_vlm = _qat_is_vlm(model)
+    eligible = _merged_quant_predicate(model, group_size, bits, mode, is_vlm=is_vlm)
+    calls = _full_qat_calls(model) if qat_scheme else None
+
+    def predicate(path, module):
+        if calls and type(module) not in calls and not hasattr(module, "_unsloth_qat_grid"):
+            return False
+        return eligible(path, module)
+
     config = _get_model_config(model) or {}
     # A stale grid breaks the reload (KeyError) or is copied over tensors that do not use it.
     config = _strip_mlx_quantization_metadata(config)
+    if is_vlm:
+        config["quantization"] = {}
     model = _cast_merged_model_to_config_dtype(model, config)
     model, updated_config = quantize_model(
         model,
@@ -19379,8 +19371,6 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
         for n, m in model.named_modules()
         if hasattr(m, "fuse")
     ]
-    if dequantize and any(getattr(m, "_unsloth_mlx_qat_trained", False) for _, m in iter_mlx_lora_modules(model)):
-        model._unsloth_lora_qat_grids = _quantized_module_grids(model)
     if fused_linears:
         model.update_modules(tree_unflatten(fused_linears))
 
@@ -19402,16 +19392,16 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
             if unpacked:
                 model._config = _dense_hadamard_pack_config(model._config)
     elif quantize_unquantized and not _model_has_quantized_module(model):
-        # If the fuse left nothing to requantize, quantize now or print a notice; never write a full-precision save in silence.
-        if not getattr(model, "_unsloth_lora_qat_grids", None) and (
-                _is_vlm_model(model) or _has_vision_config(_get_model_config(model))):
+        from .qat import QAT_SCHEME_CONFIG_KEY
+        cfg = _get_model_config(model)
+        if not (cfg or {}).get(QAT_SCHEME_CONFIG_KEY) and (
+                _is_vlm_model(model) or _has_vision_config(cfg)):
             print(
                 "Unsloth: save_method='merged_4bit' on an unquantized VLM is "
                 "not supported yet — saving at full precision instead. Load "
                 "the VLM quantized (the default) to get a 4-bit merge."
             )
             # A surviving grid would label this full-precision artifact 4-bit.
-            cfg = _get_model_config(model)
             if isinstance(cfg, dict):
                 model._config = _strip_mlx_quantization_metadata(cfg)
         else:
@@ -19612,7 +19602,7 @@ def save_pretrained_merged(
     create_pr=False,
     revision=None,
 ):
-    """save_method: lora, merged_16bit (dequantized) or merged_4bit (unquantized VLMs save at full precision)."""
+    """save_method: lora, merged_16bit (dequantized) or merged_4bit (dense VLMs without QAT save at full precision)."""
     method = (save_method or "lora").lower().replace(" ", "_")
     if method not in ("lora", "merged_16bit", "merged_4bit"):
         raise ValueError(

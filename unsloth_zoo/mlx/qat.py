@@ -35,13 +35,8 @@ def _requested_grid(qat_scheme):
 
 def validate_mlx_qat_request(model, qat_scheme, *, lora_dropout=0, use_dora=False):
     _requested_grid(qat_scheme)
-    refusal = (
-        "a full_finetuning=True model in get_peft_model (pass qat_scheme to from_pretrained)"
-        if getattr(model, "_unsloth_full_finetuning", False)
-        else None
-    )
-    if refusal:
-        raise NotImplementedError(f"Unsloth: qat_scheme is not supported on MLX with {refusal}.")
+    if getattr(model, "_unsloth_full_finetuning", False):
+        raise NotImplementedError("Unsloth: for full_finetuning=True pass qat_scheme to from_pretrained instead of get_peft_model.")
     # CUDA's qat_lora_mode="auto" leaves an adapter it cannot fold into the weight out of QAT and fake-quantizes the
     # base alone; an MLX base is already quantized, so that is plain QLoRA.
     if use_dora:
@@ -307,22 +302,16 @@ def _full_qat_multi_call(self, x, transpose=True):
     return _ste_multi_qmm(*self._unsloth_qat_grid, transpose)(_saved_activations(self, x, weight), weight, *quantized)
 
 
-def apply_mlx_full_finetuning_qat(model, qat_scheme):
-    """Fake-quantizes, with a straight-through gradient, every Linear, expert and multi-head layer merged_4bit
-    quantizes, on the grid and in the dtype it quantizes them in."""
+def _qat_is_vlm(model):
+    from .utils import _get_model_config, _has_vision_config, _is_vlm_model
+    return (_is_vlm_model(model) or getattr(model, "_unsloth_text_only_vlm", False)
+            or _has_vision_config(_get_model_config(model)))
+
+
+def _full_qat_calls(model):
     import mlx.nn as nn
     from mlx_lm.models.switch_layers import SwitchLinear
-    from .loader import _MLXQuantizationSpec, _compose_mlx_quant_predicate
-    from .utils import _get_model_config, _has_vision_config, _is_vlm_model, _merged_save_cast_dtype
 
-    scheme = "auto" if qat_scheme is True else str(qat_scheme).strip().lower()
-    group_size, bits, mode = full_finetuning_qat_grid(qat_scheme)
-    if _is_vlm_model(model) or _has_vision_config(_get_model_config(model)):
-        raise NotImplementedError("Unsloth: full fine-tune QAT is not supported on MLX VLMs, also loaded text-only; "
-                                  "merged_4bit saves an unquantized VLM at full precision.")
-    spec = _MLXQuantizationSpec(enabled=True, bits=bits, group_size=group_size, mode=mode, source="qat_scheme")
-    predicate = _compose_mlx_quant_predicate(model, spec, is_vlm=False)
-    save_dtype = _merged_save_cast_dtype(_get_model_config(model) or {})
     calls = {nn.Linear: lambda self, x: _full_qat_call(self, x),
              SwitchLinear: lambda self, *args, **kwargs: _full_qat_switch_call(self, *args, **kwargs)}
     try:  # the multi-head projection of DeepSeek-V3-style attention
@@ -330,17 +319,33 @@ def apply_mlx_full_finetuning_qat(model, qat_scheme):
         calls[MultiLinear] = lambda self, *args, **kwargs: _full_qat_multi_call(self, *args, **kwargs)
     except ImportError:
         pass
-    cast = getattr(model, "cast_predicate", lambda key: True)
+    if _qat_is_vlm(model):
+        from mlx_vlm.models.switch_layers import SwitchLinear as VisionSwitchLinear
+        calls[VisionSwitchLinear] = calls[SwitchLinear]
+    return calls
+
+
+def apply_mlx_full_finetuning_qat(model, qat_scheme):
+    """Simulate merged_4bit in the export dtype, leaving media encoders and connectors dense."""
+    from .loader import _cast_dtype
+    from .utils import _get_model_config, _merged_save_cast_dtype, _merged_quant_predicate
+
+    scheme = "auto" if qat_scheme is True else str(qat_scheme).strip().lower()
+    group_size, bits, mode = full_finetuning_qat_grid(qat_scheme)
+    predicate = _merged_quant_predicate(model, group_size, bits, mode, is_vlm=_qat_is_vlm(model))
+    config = _get_model_config(model) or {}
+    save_dtype = _merged_save_cast_dtype(config)
+    cast = _cast_dtype(model, save_dtype)
+    calls = _full_qat_calls(model)
     patched = 0
     for path, module in model.named_modules():
         if type(module) not in calls:
             continue
         chosen = predicate(path, module)
-        grid = _layer_grid(chosen, (group_size, bits, mode))
-        # merged_4bit checks the global group size before a layer's own, and keeps cast_predicate's dtype exceptions.
-        if not chosen or module.weight.shape[-1] % grid[0] or module.weight.shape[-1] % group_size:
+        if not chosen:
             continue
-        dtype = save_dtype if save_dtype and cast(f"{path}.weight") else module.weight.dtype
+        grid = _layer_grid(chosen, (group_size, bits, mode))
+        dtype = cast(f"{path}.weight", module.weight) if save_dtype else module.weight.dtype
         key = (type(module), grid, dtype)
         if key not in _QAT_CLASSES:
             _QAT_CLASSES[key] = type(type(module).__name__, (type(module),), {
@@ -351,7 +356,7 @@ def apply_mlx_full_finetuning_qat(model, qat_scheme):
         patched += 1
     if not patched:
         raise ValueError(f"Unsloth: qat_scheme={qat_scheme!r} found no layer that merged_4bit quantizes.")
-    model._config = {**(getattr(model, "_config", None) or {}), QAT_SCHEME_CONFIG_KEY: scheme}
+    model._config = {**config, QAT_SCHEME_CONFIG_KEY: scheme}
     print(f"Unsloth: QAT on {patched} layers ({mode} {bits}-bit, group_size={group_size}); "
           "save with save_method='merged_4bit' to ship the trained grid.")
     return patched
