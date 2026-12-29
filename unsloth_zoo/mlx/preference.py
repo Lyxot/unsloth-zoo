@@ -520,7 +520,12 @@ def _render_completions(
         for completion in completions
     ]
 
-    tools = _row_tools(row)
+    # Native menus can contain intentional JSON nulls, and some templates distinguish [] from None.
+    tools = row.get("tools")
+    if isinstance(tools, str) or (
+        isinstance(tools, (list, tuple)) and any(isinstance(tool, str) for tool in tools)
+    ):
+        tools = _row_tools(row)
 
     def render(messages, **mode):
         return _chat_template(

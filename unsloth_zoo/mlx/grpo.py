@@ -1320,14 +1320,14 @@ def _grpo_videos(row, processor):
 
 
 def _trl_multimodal_messages(messages, num_images):
-    """TRL 0.24's ``prepare_multimodal_messages``, on a copy."""
+    """Place images as in TRL and preserve tool results in the prompt history."""
     structured, placed = [], False
     for message in messages:
         message = dict(message)
-        if message["role"] not in ("system", "user", "assistant"):
+        if message["role"] not in ("system", "user", "assistant", "tool"):
             raise ValueError(
                 f"Unsloth MLX GRPO: invalid role in message: {message['role']}. "
-                "Expected 'user', 'assistant', or 'system'."
+                "Expected 'user', 'assistant', 'tool', or 'system'."
             )
         if isinstance(message["content"], str):
             parts = [{"type": "text", "text": message["content"]}]
@@ -1367,8 +1367,9 @@ def render_grpo_prompt(tokenizer, row, *, num_images=None, processor=None, chat_
             "Unsloth MLX GRPO: a conversational prompt must end with a user, "
             "tool or assistant message."
         )
+    tools = None if "tools" in kwargs else _row_tools(row)
     return _chat_template(
-        renderer, messages, tools=_row_tools(row), kwargs=kwargs, is_vlm=processor is not None, **mode,
+        renderer, messages, tools=tools, kwargs=kwargs, is_vlm=processor is not None, **mode,
     )
 
 

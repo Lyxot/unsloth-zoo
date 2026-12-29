@@ -698,7 +698,7 @@ def test_content_parts_and_chat_template_options_are_preserved():
     }
     result = tokenize_preference_row(tokenizer, row, length_policy=policy())
     assert result.chosen != result.rejected
-    assert all("tools" not in call[1] and call[1]["flag"] == 1 for call in tokenizer.calls)
+    assert all(call[1]["tools"] == [] and call[1]["flag"] == 1 for call in tokenizer.calls)
     assert tokenizer.calls[0][0][0]["content"] == "Q"
 
 
@@ -722,12 +722,22 @@ def test_a_rows_tools_reach_the_chat_template_in_every_stored_form(stored):
     render_grpo_prompt(tokenizer, row)
     tokenize_preference_row(
         tokenizer,
-        {**row, "chosen": [{"role": "assistant", "content": "2"}], "rejected": [{"role": "assistant", "content": "3"}]},
+        {**row, "chat_template_kwargs": {"tools": None},
+         "chosen": [{"role": "assistant", "content": "2"}], "rejected": [{"role": "assistant", "content": "3"}]},
         length_policy=policy(),
     )
     assert len(tokenizer.calls) == 4
-    assert all(kwargs["tools"] == expected for _, kwargs in tokenizer.calls)
+    assert tokenizer.calls[0][1]["tools"] == expected
+    native = isinstance(row["tools"], list) and not isinstance(row["tools"][0], str)
+    preference_tools = row["tools"] if native else expected
+    assert all(kwargs["tools"] == preference_tools for _, kwargs in tokenizer.calls[1:])
     assert all(kwargs["add_generation_prompt"] for _, kwargs in tokenizer.calls[:2])
+    rendered = render_grpo_prompt(tokenizer, row, processor=tokenizer, num_images=1)
+    assert "<tool>" in rendered and rendered.endswith("<assistant>")
+    assert tokenizer.calls[-1][1]["tools"] == expected
+    for override in (None, tools[:1]):
+        render_grpo_prompt(tokenizer, row, chat_template_kwargs={"tools": override})
+        assert tokenizer.calls[-1][1]["tools"] == override
 
 
 def test_json_tool_schemas_keep_the_nulls_they_state():
