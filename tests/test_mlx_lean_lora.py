@@ -159,7 +159,7 @@ def _launches(monkeypatch):
 
 
 @metal
-@pytest.mark.parametrize("rank", [1, 8, 16, 64])
+@pytest.mark.parametrize("rank", [1, 8, 16, 33, 64])
 @pytest.mark.parametrize("quantized", [False, True])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_one_token_steps_take_one_launch_no_less_accurate(dtype, quantized, rank, monkeypatch):

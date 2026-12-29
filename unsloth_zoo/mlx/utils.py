@@ -1098,16 +1098,21 @@ _LORA_SOURCE = """
         float v = float(values[d]);
         for (uint k = 0; k < R; k++) z[k] = fma(v, a[d * R + k], z[k]);
     }
-    threadgroup float sums[32 * R];
-    for (uint k = 0; k < R; k++) sums[simdgroup_index_in_threadgroup * R + k] = simd_sum(z[k]);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float sums[THREADS / 32 * R];
     for (uint k = 0; k < R; k++) {
-        z[k] = 0;
-        for (uint g = 0; g < simdgroups_per_threadgroup; g++) z[k] += sums[g * R + k];
+        float partial = simd_sum(z[k]);
+        if (thread_index_in_simdgroup == 0) sums[simdgroup_index_in_threadgroup * R + k] = partial;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < R) {
+        float total = 0;
+        for (uint g = 0; g < THREADS / 32; g++) total += sums[g * R + t];
+        sums[t] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint n = t; n < N; n += THREADS) {
         float delta = 0;
-        for (uint k = 0; k < R; k++) delta = fma(z[k], b[k * N + n], delta);
+        for (uint k = 0; k < R; k++) delta = fma(sums[k], b[k * N + n], delta);
         out[row * N + n] = scale[0] * delta;
     }
 """
