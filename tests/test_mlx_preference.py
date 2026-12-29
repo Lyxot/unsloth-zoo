@@ -5886,10 +5886,21 @@ def test_grpo_image_prompts_roll_out_and_score_with_their_pixels(monkeypatch):
     plan, model = build(data), _VisionLanguageModel()
     model.language_model, model.config = types.SimpleNamespace(named_modules=lambda: []), {"model_type": "gemma4"}
     assert plan._prompt_ids[:2] == [tuple(encode("<user>") + [60, 61] + encode("hi<assistant>")), tuple(encode("<user>yo<assistant>"))]
-    plan.bind(model, [lambda prompts, completions, **_: seen.update(prompts=prompts) or [float(len(c)) for c in completions]],
+    from unsloth_zoo.mlx.trainer import MLXRLOOTrainer
+
+    class Recorder(MLXRLOOTrainer.reward_model_class):
+        def __call__(self, _rollout_media, **kwargs):
+            assert self.policy_processor is processor
+            seen["widths"] = [[item.width for item in row] for row in _rollout_media]
+            seen["processor_prompts"] = kwargs["prompts"]
+            return [0.] * len(_rollout_media)
+
+    record = Recorder.__new__(Recorder)
+    plan.bind(model, [record, lambda prompts, completions, **_: seen.update(prompts=prompts) or [float(len(c)) for c in completions]],
               trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))
     reads.clear()
     micros = [plan.materialize(index) for index in range(3)]
+    assert seen["widths"] == [[4], [4], [], [], [6, 8], [6, 8]]
     assert reads == [0, 1, 2] and calls[0][0] is processor
     assert calls[0][3].token_ids_only and calls[0][3].batched_draws and calls[0][3].share_prompt_prefill
     assert [None if r.vision_inputs is None else r.vision_inputs["pixel_values"].tolist() for r in calls[0][1][::2]] == [[[4.0]], None, [[6.0], [8.0]]]
@@ -5905,6 +5916,20 @@ def test_grpo_image_prompts_roll_out_and_score_with_their_pixels(monkeypatch):
         scored = np.arange(ids.shape[1] - 1)[None, :] < np.array(lengths[:, 1:]) - 1
         assert np.allclose(np.array(rest[3])[scored], np.array(mx.stop_gradient(completion_logps(model, batch, 1.0)))[scored], atol=1e-6)
         assert make_grpo_loss_fn(GRPOObjective(beta=0.0))(model, batch, lengths, *rest[:4])[2][4].item() == 0  # ratio 1
+    inline, bare = {"type": "image", "image": image(7)}, {"type": "image"}
+    mixed = [{"prompt": user([*pair, {"type": "text", "text": "ok"}]), "images": [image(5)]}
+             for pair in ([inline, bare], [bare, inline])]
+    mixed[1]["prompt"].append({"role": "assistant", "content": [{"text": "prefix"}]})
+    def callback(completions, **kwargs):
+        assert all(c[0]["content"].startswith("prefix") for c in completions[2:4])
+        return [0.] * len(completions)
+    ordered = build([*mixed, data[1]])
+    ordered.bind(model, [record, callback], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))
+    ordered.materialize(0)
+    assert seen["widths"] == [[7, 5]] * 2 + [[5, 7]] * 2 + [[], []]
+    assert seen["processor_prompts"][:4] == [parts(2, "ok")] * 4
+    with pytest.raises(ValueError, match="bare image"):
+        build([{**mixed[0], "images": [image(5)] * 3}] * 3)
     held = next(index for index, micro in enumerate(micros) if micro[0].get("pixel_values") is not None)
     again = plan.materialize(held)[0]
     assert again is not micros[held][0] and again["pixel_values"] is micros[held][0]["pixel_values"]
@@ -6927,3 +6952,47 @@ def test_the_rloo_trainer_trains_with_its_own_loss_and_plan(tmp_path, monkeypatc
     assert any("kl" in entry for entry in trainer.state.log_history) == (beta != 0)
     logged = next(entry for entry in trainer.state.log_history if "clip_ratio/high_max" in entry)
     assert logged["entropy"] > 0 and "clip_ratio/low_min" in logged  # TRL's RLOO metrics, on the logits path
+
+
+def test_online_reward_processor_receives_per_row_media():
+    import torch
+    from unsloth_zoo.mlx import grpo
+    class Processor:
+        tokenizer, chat_template, video_processor = Tokenizer(), "locale", object()
+        def apply_chat_template(self, messages, locale, **kw):
+            return locale + messages[-1]["content"]
+        def __call__(self, text, images, videos, audio, sampling_rate, **kw):
+            assert sampling_rate == 16000
+            return dict(pixel_values=torch.tensor(images + videos).sum().numpy(), num_frames_per_video=[2],
+                        input_features=torch.tensor(audio[0]), input_ids=torch.tensor([len(text[0])]))
+
+    class Judge(torch.nn.Linear):
+        config = types.SimpleNamespace(_name_or_path="org/reward")
+        def forward(self, **inputs):
+            assert inputs.pop("num_frames_per_video") == [2]
+            assert all(torch.is_tensor(v) for v in inputs.values())
+            return types.SimpleNamespace(logits=sum(inputs.values()).reshape(1, 1))
+
+    reward = grpo._ProcessorRewardModel(Judge(1, 1), Processor())
+    items = [(i, grpo.PromptVideo(i * 2, None), grpo._AudioClip([i * 3], 16000)) for i in (1, 2)]
+    reply = [{"role": "assistant", "content": "a"}]
+    scores = grpo.calculate_rewards([reward], [{"locale": "x"}, {"locale": "yz"}],
+        prompts=[[], []], completions=[reply] * 2, completion_ids=[[1], [2]], trainer_state=None,
+        media=[([], reply, i) for i in items])
+    assert scores[:, 0].tolist() == [8, 15]
+    reward.tokenizer.image_token = "<pic>"
+    assert grpo._reward_text("a<img>", VisionProcessor(), reward.tokenizer, (1,)) == "a<pic>"
+    gemma = type("Gemma3Processor", (), dict(boi_token="<start>", image_token="<soft>"))()
+    assert grpo._reward_text("a<img>", VisionProcessor(), gemma, (1,)) == "a<start>"
+    assert grpo._reward_text("a<start>", gemma, VisionProcessor(), (1,)) == "a<img>"
+    prefix = [{"role": "assistant", "content": [{"type": "image"}, {"type": "text", "text": "a"}]}]
+    _, replies = grpo.reward_prompts_and_completions([prefix], ["b"], preserve_media=True)
+    assert replies[0][0]["content"] == prefix[0]["content"] + [{"type": "text", "text": "b"}]
+    original = [{"role": "user", "content": [{"type": "image_url", "image_url": "pic"}]}]
+    def callback(prompts, completions, **kw):
+        assert prompts == [original] and completions[0][0]["content"] == "ab"
+        return [1.]
+    grpo.calculate_rewards([callback], [{}], prompts=[original], completions=[[{"role": "assistant", "content": "ab"}]],
+        completion_ids=[[1]], trainer_state=None, media=[([], replies[0], (1,))])
+    _, replies = grpo.reward_prompts_and_completions([[{"role": "assistant", "content": ["hi"]}]], ["!"], preserve_media=True)
+    assert replies[0][0]["content"] == "hi!"

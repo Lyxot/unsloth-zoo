@@ -53,7 +53,8 @@ from .utils import (
     _normalize_seed,
     _preserved_preprocessing_rng,
     _restore_mlx_rng_key,
-    _AudioClip,
+    _AudioClip, _AUDIO_FEATURE_PAYLOAD_KEYS, _drop_unsupported_processor_kwargs,
+    _vlm_processor_audio_kwarg, _vlm_image_token,
     _get_vlm_audio_soft_token_ids,
     _multimodal_config,
     _raw_row_has_audio,
@@ -720,7 +721,7 @@ def chat_template_end_of_turn_id(processor, tokenizer, chat_template_kwargs=None
     return None
 
 
-def reward_prompts_and_completions(prompts, completion_texts):
+def reward_prompts_and_completions(prompts, completion_texts, *, preserve_media=False):
     """As in TRL, a prompt's trailing assistant turn becomes the opening of the completion."""
     reward_prompts, completions = [], []
     for prompt, text in zip(prompts, completion_texts):
@@ -728,8 +729,20 @@ def reward_prompts_and_completions(prompts, completion_texts):
             reward_prompts.append(prompt)
             completions.append(text)
             continue
-        prompt = copy.deepcopy(prompt)
+        prompt = _normalize_mlx_messages(prompt, is_vlm=True) if preserve_media else copy.deepcopy(prompt)
+        if preserve_media:
+            # The policy may have replaced inline payloads. Supply only its decoded media beside the markers.
+            for message in prompt:
+                if isinstance(message["content"], list):
+                    message["content"] = [
+                        {"type": part["type"]} if part.get("type") in ("image", "video", "audio") else part
+                        for part in message["content"]
+                    ]
         bootstrap = prompt.pop()["content"] if prompt[-1]["role"] == "assistant" else ""
+        if preserve_media and isinstance(bootstrap, list) and any(p.get("type") != "text" for p in bootstrap):
+            reward_prompts.append(prompt)
+            completions.append([{"role": "assistant", "content": [*bootstrap, {"type": "text", "text": text}]}])
+            continue
         if isinstance(bootstrap, list):  # an image prompt's text parts; TRL 0.24 fails concatenating them
             bootstrap = "".join(
                 part if isinstance(part, str) else part.get("text", "")
@@ -780,7 +793,7 @@ def _reward_callbacks(func, callbacks):
 
 def calculate_rewards(
     reward_funcs, rows, *, prompts, completions, completion_ids, trainer_state,
-    log_extra=None, log_metric=None,
+    log_extra=None, log_metric=None, media=None,
 ):
     """(len(rows), len(reward_funcs)) float32 rewards, NaN where a function returned None; functions are called as TRL calls them."""
     rewards = np.full((len(rows), len(reward_funcs)), np.nan, dtype=np.float32)
@@ -794,6 +807,11 @@ def calculate_rewards(
     logging = {name: value for name, value in (("log_extra", log_extra), ("log_metric", log_metric)) if value}
     call = dict(prompts=prompts, completions=completions, completion_ids=completion_ids, **kwargs)
     calls = [{**call, **_reward_callbacks(func, logging)} for func in reward_funcs]
+    if media:
+        processor_prompts, processor_completions, items = map(list, zip(*media))
+        for func, arguments in zip(reward_funcs, calls):
+            if getattr(func, "_uses_rollout_media", False):
+                arguments.update(prompts=processor_prompts, completions=processor_completions, _rollout_media=items)
 
     def store(index, output):
         output = list(output)
@@ -1391,6 +1409,10 @@ def render_grpo_prompt(tokenizer, row, *, num_images=None, processor=None, chat_
 
 
 def _encode_grpo_prompt(tokenizer, row, processor=None, vision=False, chat_template_kwargs=None):
+    return _encode_grpo_row(tokenizer, row, processor, vision, chat_template_kwargs)[0]
+
+
+def _encode_grpo_row(tokenizer, row, processor, vision, chat_template_kwargs):
     if vision:
         row = dict(row)
     images, videos = _grpo_media(row, processor) if vision else ((), ())
@@ -1402,10 +1424,10 @@ def _encode_grpo_prompt(tokenizer, row, processor=None, vision=False, chat_templ
     images = (*images, *videos, *audio)
     if not images:
         ids = encode_mlx_text(tokenizer, text, add_special_tokens=False)
-        return tuple(int(token) for token in ids), text, images, None
+        return (tuple(int(token) for token in ids), text, images, None), row["prompt"]
     inputs = _prompt_inputs(processor, [text], [images])
     ids = tuple(int(token) for token in _as_numpy_vlm_field(inputs, "input_ids")[0])
-    return ids, text, images, _generation_media(inputs)
+    return (ids, text, images, _generation_media(inputs)), row["prompt"]
 
 
 def _grpo_vision_batch(processor, model_config, batch, lengths, media):
@@ -1940,6 +1962,10 @@ class GRPOBatchPlan:
         self._model = model
         self.stop_ids = self.stop_ids_for(model)
         self._reward_funcs = list(reward_funcs)
+        self._reward_media = any(getattr(func, "_uses_rollout_media", False) for func in self._reward_funcs)
+        for func in self._reward_funcs:
+            if isinstance(func, _ProcessorRewardModel):
+                func.policy_processor = self._processor
         self._reward_weights = (
             [1.0] * len(self._reward_funcs) if reward_weights is None
             else [float(weight) for weight in reward_weights]
@@ -2445,18 +2471,33 @@ class GRPOBatchPlan:
         if self.counts_tokens:
             self._trainer_state.num_input_tokens_seen += int(prompt_lengths.sum() + lengths.sum())
         self._metrics["num_tokens"] = [self._trainer_state.num_input_tokens_seen]
-        # TRL's placeholders reach the reward functions: it structures the prompts in place.
-        reward_prompts, completions = reward_prompts_and_completions([
-            _trl_multimodal_messages(
-                read[prompt]["prompt"], sum(not isinstance(item, (PromptVideo, _AudioClip)) for item in encoded[prompt][2]),
-            )
-            if encoded and _is_conversational_prompt(read[prompt]["prompt"]) else read[prompt]["prompt"]
-            for prompt in prompts
-        ], texts)
+
+        def structure(p, prompt):
+            if not encoded or not _is_conversational_prompt(prompt):
+                return prompt
+            images = sum(not isinstance(item, (PromptVideo, _AudioClip)) for item in encoded[p][2])
+            return _trl_multimodal_messages(prompt, images)
+
+        media = None
+        if self._reward_media:
+            prepared = [structure(p, encoded[p][0] if encoded else read[p]["prompt"]) for p in prompts]
+            reward_prompts, completions = reward_prompts_and_completions(prepared, texts, preserve_media=True)
+            media = list(zip(reward_prompts, completions, (encoded[p][2] if encoded else () for p in prompts)))
+        if not self._reward_media or any(not getattr(func, "_uses_rollout_media", False) for func in self._reward_funcs):
+            original = [structure(p, read[p]["prompt"]) for p in prompts]
+            if self._reward_media:
+                # Keep untyped text parts in assistant prefills without changing the callback's user turns.
+                original = [
+                    p[:-1] + _normalize_mlx_messages(p[-1:])
+                    if _is_conversational_prompt(p) and p[-1]["role"] == "assistant" else p
+                    for p in original
+                ]
+            reward_prompts, completions = reward_prompts_and_completions(original, texts)
         extra, logged = {}, {}
         rewards = calculate_rewards(
             self._reward_funcs, rows, prompts=reward_prompts, completions=completions,
             completion_ids=completion_ids, trainer_state=self._trainer_state,
+            media=media,
             log_extra=lambda column, values: extra.setdefault(column, []).extend(values),
             log_metric=lambda name, value: logged.setdefault(name, []).append(float(value)),
         )
@@ -2646,7 +2687,7 @@ class GRPOBatchPlan:
         return group_advantages(rewards, self._reward_weights, self.num_generations, self.scale_rewards)
 
     def _reencode(self, prompt, row):
-        encoded = _encode_grpo_prompt(
+        encoded, prepared = _encode_grpo_row(
             self._tokenizer, row, self._processor, vision=True, chat_template_kwargs=self.chat_template_kwargs,
         )
         if encoded[0] != self._prompt_ids[prompt]:
@@ -2654,7 +2695,8 @@ class GRPOBatchPlan:
                 f"Unsloth MLX GRPO: dataset row {prompt} encodes to a different prompt "
                 "than when the plan was built; its images must keep their size."
             )
-        return encoded
+        # Reuse the policy's expanded audio markers alongside its decoded payloads.
+        return prepared, *encoded[1:]
 
     def warn_rollout_mismatch(self, metrics):
         """CUDA Unsloth's grpo_warn_rollout_mismatch: once a run, on verl's rule of thumb for too large a mismatch."""
@@ -3367,6 +3409,9 @@ def _torch_accelerator():
 
 
 class _RewardModel:
+    _uses_rollout_media = False
+    policy_processor = None
+
     def __init__(self, model, tokenizer, trust_remote_code=False, place=False, model_init_kwargs=None):
         model.eval()
         device = _torch_accelerator() if place else None
@@ -3377,34 +3422,141 @@ class _RewardModel:
             keys = ("token", "cache_dir", "local_files_only", "force_download", "subfolder", "trust_remote_code")
             options = {k: v for k, v in (model_init_kwargs or {}).items() if k in keys}
             options.setdefault("trust_remote_code", trust_remote_code)
-            tokenizer = AutoTokenizer.from_pretrained(model.config._name_or_path, **options)
+            factory = AutoTokenizer
+            if self._uses_rollout_media and any(getattr(model.config, name, None) is not None for name in ("vision_config", "audio_config")):
+                from transformers import AutoProcessor
+                factory = AutoProcessor
+            tokenizer = factory.from_pretrained(model.config._name_or_path, **options)
+        self.model, self.tokenizer = model, tokenizer
+        if self._uses_rollout_media:
+            tokenizer = _get_processor_tokenizer(tokenizer)
         if tokenizer.pad_token_id is None:
             tokenizer.pad_token = tokenizer.eos_token
         model.config.pad_token_id = tokenizer.pad_token_id
         if hasattr(model.config, "get_text_config"):  # Gemma 3 pools by the nested text config's pad_token_id
             model.config.get_text_config().pad_token_id = tokenizer.pad_token_id
-        self.model, self.tokenizer = model, tokenizer
         self.chat_template_kwargs = {}
         self.__name__ = model.config._name_or_path.split("/")[-1]
 
     def __call__(self, prompts, completions, **_):
+        return self._score(prompts, completions, (), {})
+
+    def _score(self, prompts, completions, items, row):
         import torch
-        # The completion, not the prompt: an assistant-only prompt is empty once its turn moves into the completion.
+
+        processor = self.tokenizer
+        media = {}
+        if items:
+            images, videos, audio = _reward_media(items)
+            if images:
+                media["images"] = images
+            if videos:
+                from unsloth_zoo.vision_utils import video_processor_kwargs
+
+                rates = [x.fps for x in items if isinstance(x, PromptVideo)]
+                nested, options = video_processor_kwargs(processor, [videos], rates if None not in rates else [])
+                media.update(videos=nested[0], **{k: v for k, v in options.items() if v is not None})
+            if audio:
+                media[_vlm_processor_audio_kwarg(processor)] = audio
+                media["sampling_rate"] = audio[0].sampling_rate
+        template = getattr(processor, "chat_template", None)
+        options = {key: value for key, value in row.items() if key not in _TEMPLATE_RESERVED_COLUMNS
+                   and isinstance(value, str) and isinstance(template, str) and key in template}
         texts = [
-            self.tokenizer.apply_chat_template(
-                prompt + completion, tokenize=False, **{"tools": None, **self.chat_template_kwargs},
-            )
-            if _is_conversational_prompt(completion) else prompt + completion
+            processor.apply_chat_template(prompt + completion, tokenize=False,
+                                          **{"tools": None, **options, **self.chat_template_kwargs})
+            if _is_conversational_prompt(completion) else _reward_text(prompt, self.policy_processor, processor, items) + completion
             for prompt, completion in zip(prompts, completions)
         ]
-        inputs = self.tokenizer(
-            text=texts, return_tensors="pt", padding=True, padding_side="right",
-            add_special_tokens=False,
-        )
+        kwargs = dict(text=texts, return_tensors="pt", padding=True, padding_side="right", add_special_tokens=False, **media)
+        if self._uses_rollout_media:
+            kwargs = _drop_unsupported_processor_kwargs(processor, kwargs)
+        inputs = processor(**kwargs)
+        # Video processors such as InternVL can interleave both streams in pixel_values.
+        image_keys = ("pixel_values", "images", "pixel_values_images", "image_pixel_values", "flattened_patches")
+        video_keys = ("pixel_values_videos", "video_pixel_values")
+        if "images" not in media or getattr(processor, "video_processor", None) is not None:
+            video_keys += ("pixel_values",)
+        audio_keys = (*_AUDIO_FEATURE_PAYLOAD_KEYS, "input_values")
+        for name, keys in (("images", image_keys), ("videos", video_keys), ("audio", audio_keys), ("audios", audio_keys)):
+            if name in media and (name not in kwargs or not any(inputs.get(key) is not None for key in keys)):
+                raise ValueError(f"Unsloth MLX: the reward processor returned no features for {name}.")
         device = next(self.model.parameters()).device
+
+        def to_device(value):
+            if torch.is_tensor(value):
+                return value.to(device)
+            # mlx-vlm returns MLX arrays even with return_tensors="pt", alongside Python metadata.
+            if isinstance(value, (mx.array, np.ndarray)):
+                if value.dtype == mx.bfloat16:
+                    value = value.astype(mx.float32)
+                return torch.tensor(np.asarray(value), device=device)
+            return value
+
         with torch.inference_mode():
-            logits = self.model(**{key: value.to(device) for key, value in inputs.items()}).logits
+            if self._uses_rollout_media:
+                from mlx.utils import tree_map
+                batch = tree_map(to_device, dict(inputs))
+            else:
+                batch = {key: value.to(device) for key, value in inputs.items()}
+            logits = self.model(**batch).logits
         return logits[:, 0].float().tolist()
+
+
+def _prompt_media_token(processor, kind):
+    # Gemma 3 expands the begin-of-image marker into its soft tokens, unlike Gemma 3n and 4.
+    if kind == "image" and any(cls.__name__ == "Gemma3Processor" for cls in type(processor).__mro__):
+        return processor.boi_token
+    if kind == "image":
+        return _vlm_image_token(processor)
+    key = kind + "_token"
+    return getattr(processor, key, None) or getattr(_get_processor_tokenizer(processor), key, None)
+
+
+def _reward_media(items):
+    return (
+        [x for x in items if not isinstance(x, (PromptVideo, _AudioClip))],
+        [x.frames for x in items if isinstance(x, PromptVideo)],
+        [x for x in items if isinstance(x, _AudioClip)],
+    )
+
+
+def _reward_text(text, policy, processor, items):
+    if policy is None:
+        return text
+    for kind, values in zip(("image", "video", "audio"), _reward_media(items)):
+        if not values:
+            continue
+        source = _prompt_media_token(policy, kind)
+        target = _prompt_media_token(processor, kind)
+        if source and target and source != target:
+            text = text.replace(str(source), str(target))
+    return text
+
+
+class _ProcessorRewardModel(_RewardModel):
+    _uses_rollout_media = True
+
+    def __call__(self, prompts, completions, _rollout_media=None, **columns):
+        text_only = _get_processor_tokenizer(self.tokenizer) is self.tokenizer
+        has_media = _rollout_media is not None and any(_rollout_media)
+        if has_media and text_only:
+            if any(getattr(self.model.config, name, None) is not None for name in ("vision_config", "audio_config")):
+                raise ValueError("Unsloth MLX: pass the reward model's multimodal processor in reward_processing_classes.")
+            warnings.warn("Unsloth MLX: the text reward model scores only the text of media prompts.", stacklevel=3)
+        if text_only:
+            prompts = [_normalize_mlx_messages(p) if _is_conversational_prompt(p) else p for p in prompts]
+            completions = [_normalize_mlx_messages(c) if _is_conversational_prompt(c) else c for c in completions]
+        if _rollout_media is not None and ((has_media and not text_only) or any(
+            isinstance(getattr(self.tokenizer, "chat_template", None), str) and key in self.tokenizer.chat_template
+            for key in columns if key not in _TEMPLATE_RESERVED_COLUMNS
+        )):
+            scores = []
+            for i, items in enumerate(_rollout_media):
+                row = {name: values[i] for name, values in columns.items() if isinstance(values, list)}
+                scores.extend(self._score([prompts[i]], [completions[i]], () if text_only else items, row))
+            return scores
+        return self._score(prompts, completions, (), {})
 
 
 def _load_reward_model(name, model_init_kwargs=None, trust_remote_code=False):
@@ -3422,7 +3574,8 @@ def _load_reward_model(name, model_init_kwargs=None, trust_remote_code=False):
         ) from error
 
 
-def grpo_reward_funcs(reward_funcs, reward_processing_classes=None, *, model_init_kwargs=None, trust_remote_code=False):
+def grpo_reward_funcs(reward_funcs, reward_processing_classes=None, *, model_init_kwargs=None, trust_remote_code=False,
+                      reward_model_class=_RewardModel):
     """TRL's reward_funcs: callables, torch reward models, or their ids, each model paired with its entry of reward_processing_classes."""
     if model_init_kwargs and "use_auth_token" in model_init_kwargs:
         model_init_kwargs = dict(model_init_kwargs)
@@ -3450,7 +3603,7 @@ def grpo_reward_funcs(reward_funcs, reward_processing_classes=None, *, model_ini
         if by_id:
             func = _load_reward_model(func, model_init_kwargs, trust_remote_code)
         if _is_torch_module(func):
-            funcs[index] = _RewardModel(func, tokenizers[index], trust_remote_code, place=by_id,
+            funcs[index] = reward_model_class(func, tokenizers[index], trust_remote_code, place=by_id,
                                         model_init_kwargs=model_init_kwargs if by_id else None)
         elif not callable(func) or hasattr(func, "parameters"):
             raise ValueError(

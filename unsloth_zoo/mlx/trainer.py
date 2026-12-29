@@ -669,6 +669,7 @@ from .grpo import (
     GRPO_LOSS_OPTIONS,
     GRPOObjective,
     RLOOBatchPlan,
+    _ProcessorRewardModel,
     make_rloo_eval_fn,
     make_rloo_loss_fn,
     refuse_grpo_options,
@@ -9748,6 +9749,7 @@ class MLXGRPOTrainer(MLXTrainer):
     """GRPO trainer; reward_funcs get prompts, completions and dataset columns, and return one reward or None each"""
 
     config_class = MLXGRPOConfig
+    reward_model_class = None
     preference_kind = "grpo"
     checkpoint_objective = "grpo"
 
@@ -9757,6 +9759,7 @@ class MLXGRPOTrainer(MLXTrainer):
         self.reward_funcs = grpo_reward_funcs(
             reward_funcs, reward_processing_classes, model_init_kwargs=args.model_init_kwargs,
             trust_remote_code=args.trust_remote_code,
+            **({"reward_model_class": self.reward_model_class} if self.reward_model_class else {}),
         ) if reward_funcs not in (None, [], ()) else []
         for func in self.reward_funcs:
             if isinstance(func, _RewardModel):
@@ -10003,6 +10006,7 @@ class MLXGRPOTrainer(MLXTrainer):
 class MLXRLOOTrainer(MLXGRPOTrainer):
     """MLX RLOO trainer matching TRL's RLOOTrainer; reward_funcs, reference and rollouts as MLXGRPOTrainer."""
 
+    reward_model_class = _ProcessorRewardModel
     config_class = MLXRLOOConfig
     checkpoint_objective = "rloo"
 
