@@ -22189,7 +22189,9 @@ _QSA_DECODE_SOURCES = frozenset({"15388c560af7468e7c3c9641bdb454ec4991167b94496f
 
 
 def _qsa_strided_source(source):
-    if (mx.__version__ not in nax.MLX_DISPATCH_VERSIONS or not mx.metal.is_available()
+    # The strided kernel follows mlx-vlm's shader independently of MLX's quantized matmul dispatch.
+    supported = mx.__version__ in nax.MLX_DISPATCH_VERSIONS or mx.__version__.partition(".dev")[0] == "0.34.0"
+    if (not supported or not mx.metal.is_available()
             or hashlib.sha256(source.encode()).hexdigest() not in _QSA_DECODE_SOURCES):
         return None
     # Keep native arithmetic and geometry; only K/V integer addresses change. Feature views read their strides too.

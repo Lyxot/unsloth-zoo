@@ -1454,6 +1454,19 @@ def test_qsa_decode_stride_route_leaves_blocks_past_eight_rows_native(monkeypatc
 
 
 @pytest.mark.skipif(qwen4 is None, reason = "mlx-vlm without qwen4_exp")
+def test_qsa_decode_and_tree_on_mlx_034(monkeypatch):
+    from mlx_vlm.models.qwen4_exp import qsa_kernel
+    source = qsa_kernel._QSA_SPARSE_ATTENTION_SOURCE
+    for version in ("0.34.0", "0.34.0.dev20260101+abcdef0"):
+        monkeypatch.setattr(mx, "__version__", version)
+        for kernel in (decode._qsa_decode_kernel, decode._qsa_tree_kernel):
+            assert kernel.__wrapped__(source) is not None
+            assert kernel.__wrapped__(source + "\n") is None
+    monkeypatch.setattr(mx, "__version__", "0.35.0.dev20260101")
+    assert decode._qsa_tree_kernel.__wrapped__(source) is None
+
+
+@pytest.mark.skipif(qwen4 is None, reason = "mlx-vlm without qwen4_exp")
 @pytest.mark.parametrize("reason", ["switch", "source", "runtime"])
 def test_qsa_decode_stride_route_keeps_native_when_unsupported(reason, monkeypatch):
     from mlx_vlm.models.qwen4_exp import qsa_kernel
