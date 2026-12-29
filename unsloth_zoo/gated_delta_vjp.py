@@ -776,6 +776,25 @@ _BLOCKED_BACKWARD_SRC = """
             }}
           }}
 
+          // Match the checkpoint pass's fma order even when replay starts at the midpoint.
+          auto replay = [&](thread float4* dest, const thread float4* from, int begin, int end) {{
+            for (int i = 0; i < NV; ++i) {{
+              dest[i] = from[i];
+            }}
+            for (int u = begin; u < end; ++u) {{
+              const threadgroup vec<InT, 4>* ku =
+                  (const threadgroup vec<InT, 4>*)&k_s[u][d0];
+              {g_load_u}
+              const float du = (static_cast<float>(v_s[u][dv]) - kv_s[u][dv]) * b_s[u];
+              for (int i = 0; i < NV; ++i) {{
+                dest[i] *= {g_decay_u};
+                dest[i] += float4(ku[i]) * du;
+              }}
+            }}
+          }};
+          float4 middle[NV];
+          if (MID && tt > MID) replay(middle, entry, 0, MID);
+
           for (int t = tt - 1; t >= 0; --t) {{
             const int ts = t0 + t;
             const float bt = b_s[t];
@@ -784,20 +803,8 @@ _BLOCKED_BACKWARD_SRC = """
             const float kv_mem = kv_s[t][dv];
             const float delta = (v_t - kv_mem) * bt;
 
-            // Replay to t-1 in the checkpoint pass's fma order, so it reproduces it.
-            for (int i = 0; i < NV; ++i) {{
-              sp[i] = entry[i];
-            }}
-            for (int u = 0; u < t; ++u) {{
-              const threadgroup vec<InT, 4>* ku =
-                  (const threadgroup vec<InT, 4>*)&k_s[u][d0];
-              {g_load_u}
-              const float du = (static_cast<float>(v_s[u][dv]) - kv_s[u][dv]) * b_s[u];
-              for (int i = 0; i < NV; ++i) {{
-                sp[i] *= {g_decay_u};
-                sp[i] += float4(ku[i]) * du;
-              }}
-            }}
+            if (MID && t >= MID) replay(sp, middle, MID, t);
+            else replay(sp, entry, 0, t);
 
             {g_load}
             const threadgroup vec<InT, 4>* k4 =
@@ -1051,9 +1058,11 @@ def gated_delta_blocked_backward(q, k, v, g, beta, state, dy, d_state_out):
         output_shapes=[(B, Hv, boundaries, Dv, Dk), (B, Hv, T, Dv)],
         output_dtypes=[mx.float32, mx.float32],
     )
+    # A private midpoint pays for its registers only on longer vector-gated blocks.
+    midpoint = TB // 2 if vectorized and TB >= 8 and T >= TB else 0
     return backward_kernel(
         inputs=[q, k, v, g, beta, state, ckpt, kv, dy, d_state_out, T],
-        template=template, grid=grid, threadgroup=threadgroup,
+        template=template + [("MID", midpoint)], grid=grid, threadgroup=threadgroup,
         output_shapes=[
             (B, T, Hk, Dk), (B, T, Hk, Dk), (B, T, Hv, Dv),
             (B, T, Hv, Dk) if vectorized else (B, T, Hv), (B, T, Hv), state.shape,

@@ -441,6 +441,21 @@ def test_gradients_match_autodiff_over_the_same_recurrence(case):
 
 
 @metal_only
+def test_vector_gate_replay_reaches_the_partial_block():
+    import unsloth_zoo.gated_delta_vjp as gdv
+
+    args = _inputs(1, 15, 4, 4, 128, 128, mx.float32, True)
+    mx.random.seed(11)
+    cotangents = [mx.random.normal(args[i].shape) for i in (2, 5)]
+    y, grads = mx.vjp(gdv.gated_delta_kernel_efficient, list(args), cotangents)
+    ref, expected = mx.vjp(gdv.gated_delta_ops_efficient, list(args), cotangents)
+    for actual, want in zip([*y, *grads], [*ref, *expected], strict=True):
+        assert actual.shape == want.shape and actual.dtype == want.dtype
+        assert _rel(actual, want) < 2e-6
+        assert _elem_rel(actual, want) < 2e-5
+
+
+@metal_only
 def test_backward_is_causal_and_reaches_non_first_positions():
     import unsloth_zoo.gated_delta_vjp as gdv
 
@@ -507,26 +522,33 @@ def test_the_chunk_length_is_the_longest_affordable_and_never_visible():
 
 
 @metal_only
-@pytest.mark.parametrize("T", [8, 64, 100, 128])
-def test_backward_checkpoints_block_boundaries_not_steps(T):
+@pytest.mark.parametrize("T, vectorized, width, midpoint", [
+    *((t, False, 128, 0) for t in (8, 64, 100, 128)),
+    (4, True, 128, 0), (8, True, 128, 4), (15, True, 128, 4), (16, True, 192, 0),
+])
+def test_backward_checkpoints_block_boundaries_not_steps(T, vectorized, width, midpoint):
     import unsloth_zoo.gated_delta_vjp as gdv
 
-    B, Hv, Dk, Dv = 1, 32, 128, 128
-    q, k, v, g, beta, state = _inputs(B, T, Hv, Hv, Dk, Dv, mx.bfloat16, False)
+    B, Hv, Dk, Dv = 1, 32, width, width
+    q, k, v, g, beta, state = _inputs(B, T, Hv, Hv, Dk, Dv, mx.bfloat16, vectorized)
     dy = mx.random.normal((B, T, Hv, Dv)).astype(mx.bfloat16)
     TB = gdv._blocked_layouts(q, g, v)[1][3]
-    shapes, real = [], gdv._get_blocked_kernels(False)
+    shapes, real = [], gdv._get_blocked_kernels(vectorized)
 
     def spy(**kwargs):
         shapes.append(kwargs["output_shapes"])
         return real[1](**kwargs)
 
-    gdv._GD_BLOCKED[False] = (real[0], spy, real[2])
+    def backward(**kwargs):
+        assert dict(kwargs["template"])["MID"] == midpoint
+        return real[2](**kwargs)
+
+    gdv._GD_BLOCKED[vectorized] = (real[0], spy, backward)
     try:
         mx.eval(gdv.gated_delta_blocked_backward(
             q, k, v, g, beta, state, dy, mx.zeros_like(state)))
     finally:
-        gdv._GD_BLOCKED[False] = real
+        gdv._GD_BLOCKED[vectorized] = real
 
     (ckpt_shape, kv_shape), = shapes
     assert ckpt_shape == (B, Hv, max(1, -(-T // TB) - 1), Dv, Dk)
