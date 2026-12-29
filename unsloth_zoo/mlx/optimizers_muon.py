@@ -65,16 +65,18 @@ def muon_kwargs_from_optim_args(optim_args):
 
 
 def muon_adamw_paths(model):
-    """Embeddings, output heads (a Linear as wide as the vocabulary) and norms' own weights, whatever the model names
-    them: core Unsloth's Muon finds these by module type and get_output_embeddings, so mlx-lm's `output` heads go to
-    AdamW too. The vocabulary is the largest embedding, not a position table."""
+    """Route embeddings, output heads and norms' direct parameters as in core Unsloth."""
     import mlx.nn as nn
 
     modules = model.named_modules()
     embeddings = (nn.Embedding, nn.QuantizedEmbedding)
-    vocab = max((m.weight.shape[0] for _, m in modules if isinstance(m, embeddings)), default=None)
-    keep = lambda m: isinstance(m, embeddings) or "norm" in type(m).__name__.lower() or (
-        isinstance(m, (nn.Linear, nn.QuantizedLinear)) and m.weight.shape[0] == vocab)
+    heads = {
+        id(head)
+        for owner in (model, getattr(model, "language_model", None))
+        for attr in ("output", "lm_head")
+        if isinstance(head := getattr(owner, attr, None), (nn.Linear, nn.QuantizedLinear))
+    }
+    keep = lambda m: isinstance(m, embeddings) or "norm" in type(m).__name__.lower() or id(m) in heads
     return frozenset(f"{name}.{key}" if name else key for name, m in modules if keep(m)
                      for key, value in m.parameters().items() if isinstance(value, mx.array))
 

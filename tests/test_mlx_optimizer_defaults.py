@@ -327,8 +327,8 @@ def test_trainer_builds_muon_for_muon_8bit_with_the_cuda_optim_args():
 
     trainer, model = MLXTrainer.__new__(MLXTrainer), nn.Module()
     # By structure: an mlx-lm `output` head, a position table as wide as proj, DBRX's norm-named NormAttnNorm block.
-    model.tok, model.output, model.ln, model.proj = nn.Embedding(100, 8), nn.Linear(8, 100, bias=False), nn.RMSNorm(8), nn.Linear(8, 8)
-    model.pos, model.blk = nn.Embedding(8, 8), type("NormAttnNorm", (nn.Module,), {})()
+    model.tok, model.output, model.ln, model.proj = nn.Embedding(100, 8), nn.Linear(8, 100, bias=False), nn.RMSNorm(8), nn.Linear(8, 128)
+    model.pos, model.blk = nn.Embedding(128, 8), type("NormAttnNorm", (nn.Module,), {})()
     model.blk.norm, model.blk.attn, model.blk.gate_up_proj = nn.RMSNorm(8), nn.Linear(8, 8), nn.Linear(8, 8)
     trainer.model, trainer.args = model, MLXTrainingConfig(optim="muon_8bit", optim_args="adjust_lr_fn=match_rms_adamw_unit,batched=true", adam_beta2=0.95, weight_decay=0.05)
     optimizer = trainer._build_optimizer(total_steps=4)
