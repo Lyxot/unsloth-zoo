@@ -4,6 +4,7 @@
 # Bound at import: a deferred `import mlx.core` would resolve to the tests/mlx_simulation stub once that has replaced sys.modules["mlx.core"].
 import functools
 import os
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from typing import NamedTuple
 
@@ -178,6 +179,8 @@ def _gkd_head_spec(model):
     from . import utils
 
     try:
+        if utils._config_get(getattr(model, "_config", None), "model_type") in ("lfm3_audio", "lfm3_omni"):
+            return None
         if utils._get_text_backbone(model) is None and not utils._has_direct_hidden_stack(model):
             return None
         if utils._is_vlm_model(model) and not hasattr(model, "get_input_embeddings"):
@@ -211,10 +214,36 @@ def _gkd_head_spec(model):
         return None
 
 
+def _full_width(values, inputs):
+    if values.shape[1] != inputs["input_ids"].shape[1]:
+        raise NotImplementedError("Unsloth: this vision model expands its image tokens inside its forward, which moves the "
+                                  "completion. It is not supported for distillation on image prompts.")
+    return values
+
+
+def forward_logits(model, inputs):
+    """``model``'s logits for token ids or a collated vision batch."""
+    from . import utils
+
+    if isinstance(inputs, Mapping):
+        logits = _full_width(utils._vlm_forward_logits(model, inputs), inputs)
+    elif utils._is_vlm_model(model):
+        logits = utils._vlm_forward_logits(model, {"input_ids": inputs})
+    else:
+        logits = _model_logits(model(inputs))
+    if isinstance(inputs, Mapping) or utils._is_vlm_model(model):
+        # Some audio models mask speech placeholders with -inf. Zero mass must contribute zero to KL.
+        logits = mx.where(logits == -mx.inf, -1e4, logits)
+    return logits
+
+
 def _head_inputs(model, spec, inputs):
     from . import utils
 
-    hidden = utils._forward_text_hidden_states(model, inputs)
+    if isinstance(inputs, Mapping):
+        hidden = _full_width(utils._vlm_hidden_states(model, inputs), inputs)
+    else:
+        hidden = utils._forward_text_hidden_states(model, inputs)
     head = utils._resolve_module_path(model, spec.path)
     shape = hidden.shape
     hidden = utils._rotate_head_input(head, hidden.reshape((-1, shape[-1]))).reshape(shape)

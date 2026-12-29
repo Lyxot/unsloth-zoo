@@ -103,6 +103,21 @@ def test_grpo_trains_and_evaluates_on_a_teacher_alone(tmp_path, teacher):
     assert any(not mx.array_equal(before[name], value).item() for name, value in tree_flatten(trainer.model.trainable_parameters()))
 
 
+def test_grpo_terminal_scores_keep_media(monkeypatch):
+    from unsloth_zoo.mlx import utils
+
+    model = _lora_llama()
+    tokens = mx.array([[1, 2, 3], [1, 2, 3]])
+    pixels = mx.array([1., -1.])[:, None, None]
+    monkeypatch.setattr(utils, "_vlm_hidden_states", lambda model, batch:
+                        batch["pixel_values"] * utils._forward_text_hidden_states(model, batch["input_ids"]))
+    scored = grpo_terminal_logps(model, {"input_ids": tokens, "pixel_values": pixels}, 1.)
+    assert scored.shape == (2, 2)
+    assert mx.abs(scored[0] - scored[1]).max().item() > 1e-4
+    filtered = grpo_terminal_logps(model, {"input_ids": tokens, "pixel_values": pixels}, 1., suppressed=(4, 5))
+    assert (filtered > scored).all().item()
+
+
 def test_grpo_terminal_set_and_separate_teacher():
     model, teacher = _perturb(_lora_llama()), _perturb(_lora_llama(), seed=2)
     tokens = mx.array([[1, 5, 2, 7, 9, 2], [1, 9, 9, 3, 2, 4]])
