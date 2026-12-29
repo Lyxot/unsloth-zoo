@@ -4195,12 +4195,15 @@ class OnlineDPOBatchPlan(GRPOBatchPlan):
         return np.arange(rows)
 
     def _scored_sequences(self, sequences, prompt_lengths, media):
-        """TRL's cut: each row keeps its last max_length - (micro-batch's longest completion) prompt tokens; images whole."""
-        if self.max_length is None or media is not None:
+        """Apply TRL's left cut to text micro-batches and keep media-bearing processor layouts intact."""
+        if self.max_length is None:
             return sequences, prompt_lengths
         sequences, prompt_lengths = list(sequences), np.array(prompt_lengths)
         for start in range(0, len(sequences), self.batch_size):
             rows = range(start, min(start + self.batch_size, len(sequences)))
+            if media and any(media[row][1] for row in rows):
+                # The processor re-encodes the micro-batch together, including its token-aligned sidecars.
+                continue
             room = max(self.max_length - max(len(sequences[row]) - prompt_lengths[row] for row in rows), 1)
             for row in rows:
                 cut = max(int(prompt_lengths[row]) - room, 0)
@@ -4243,11 +4246,37 @@ def judge_reward(judge):
             return messages
         return template.render(messages=[{**message, "content": text(message["content"])} for message in messages])
 
-    def reward(prompts, completions, **_):
+    def reward(prompts, completions, _rollout_media=None, **columns):
         texts = [render(completion) for completion in completions]
-        ranks = judge.judge([render(prompt) for prompt in prompts[0::2]], list(zip(texts[0::2], texts[1::2])))
+        pairs = list(zip(texts[0::2], texts[1::2]))
+        selected = prompts[::2]
+        try:
+            signature = inspect.signature(judge.judge)
+            parameters = signature.parameters
+            consumed = signature.bind_partial(selected, pairs).arguments
+        except (ValueError, TypeError):
+            parameters, consumed = {}, ()
+        dataset = {key: value[::2] for key, value in columns.items()
+                   if isinstance(value, list) and key != "completion_ids"}
+        # Dataset metadata must not override optional judge controls such as PairRM's return_scores.
+        context = {key: value for key, value in dataset.items()
+                   if key in parameters and parameters[key].default is inspect.Parameter.empty}
+        context["dataset_columns"] = dataset
+        context["structured_prompts"] = selected
+        context["structured_completions"] = list(zip(completions[::2], completions[1::2]))
+        if _rollout_media:
+            images, videos, audio = zip(*map(_reward_media, _rollout_media[::2]))
+            context.update(images=list(images), videos=list(videos), audio=list(audio))
+        options = {key: value for key, value in context.items() if key in parameters and key not in consumed
+                   and parameters[key].kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)}
+        if _rollout_media:
+            missing = [key for key in ("images", "videos", "audio") if any(context[key]) and key not in options]
+            if missing:
+                warnings.warn(f"Unsloth MLX Online DPO: judge does not accept {', '.join(missing)} as inputs.")
+        ranks = judge.judge([render(prompt) for prompt in selected], pairs, **options)
         return [float(value) for rank in ranks for value in ((1, 0) if rank == 0 else (0, 1))]
 
+    reward._uses_rollout_media = True
     reward.__name__ = type(judge).__name__
     return reward
 

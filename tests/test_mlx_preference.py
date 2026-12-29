@@ -7027,7 +7027,12 @@ def test_online_dpo_pairs_rewards_and_loss_match_trl(loss_type):
     sequences = [(1, 2, 3, 4, 8), (1, 2, 3, 4, 9, 9), (5, 6, 7), (5, 6, 7, 7)]  # prompt lengths 4, 4, 2, 2
     cut, lengths = plan._scored_sequences(sequences, np.array([4, 4, 2, 2]), None)
     assert cut == [(3, 4, 8), (3, 4, 9, 9), (5, 6, 7), (5, 6, 7, 7)] and lengths.tolist() == [2, 2, 2, 2]
-    assert plan._scored_sequences(sequences, np.array([4, 4, 2, 2]), [("text", ())] * 4)[0] == sequences  # images stay whole
+    media = [("image", (object(),))] * 2 + [("text", ())] * 2
+    plan.max_length = 3
+    assert plan._scored_sequences(sequences, np.array([4, 4, 2, 2]), media)[0] == sequences[:2] + [(6, 7), (6, 7, 7)]
+    plan.batch_size = 4
+    for mixed in (media, media[::-1]):
+        assert plan._scored_sequences(sequences, np.array([4, 4, 2, 2]), mixed)[0] == sequences
     plan._prompt_ids, plan._max_tokens, plan.max_length = [[1] * 31, [1] * 20], [4, 4], 12
     plan.configure_cce_compaction()  # CCE capacity counts completion positions after prompts cut to 12 - 4 tokens
     assert plan._cce_bounds == (8, 4)
@@ -7101,3 +7106,21 @@ def test_the_online_dpo_trainer_samples_each_prompt_twice_into_one_micro_batch(t
         entry = next(entry for entry in trainer.state.log_history if f"{prefix}objective/scores" in entry)
         assert entry[f"{prefix}objective/rlhf_reward"] == pytest.approx(entry[f"{prefix}objective/scores"] + entry[f"{prefix}objective/non_score_reward"])  # noqa: E501
     assert trainer._derived_metrics({"objective/scores": 2.0, "objective/non_score_reward": -0.5}) == {"objective/rlhf_reward": 1.5}  # noqa: E501
+
+def test_online_dpo_judge_receives_one_context_per_pair():
+    from unsloth_zoo.mlx.grpo import judge_reward
+    def judge(*args, images, structured_prompts, task, structured_completions,
+              dataset_columns, return_scores=False, shuffle_order=True):
+        assert return_scores is False and shuffle_order is True
+        assert dataset_columns["return_scores"] == [False, True]
+        assert structured_completions == [("1", "2"), ("3", "4")]
+        assert images == [[], [7]] and task == ["a", "b"]
+        assert structured_prompts[1][0]["content"] == [{"type": "image"}]
+        return [1, 0]
+    chat = [{"role": "user", "content": [{"type": "image"}]}]
+    reward = judge_reward(types.SimpleNamespace(judge=judge))
+    assert reward(["a", "a", chat, chat], list("1234"), task=list("aabb"),
+                  return_scores=[False, False, True, True], shuffle_order=[False] * 4,
+                  _rollout_media=[(), (), (7,), (7,)]) == [0, 1, 1, 0]
+    wrapper = types.SimpleNamespace(judge=lambda *args, **kw: [int(bool(kw))])
+    assert judge_reward(wrapper)(["a", "a"], ["1", "2"], _rollout_media=[(), ()]) == [1, 0]
