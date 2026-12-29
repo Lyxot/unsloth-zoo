@@ -1877,6 +1877,7 @@ class _Generation:
     sampling: list | None = None  # the rollout's own log-probs, laid out as old ones
     heads: list | None = None  # the rollout's top-k (ids, log-probs) per row, laid out as old log-probs
     token_advantages: list | None = None
+    teacher: tuple | None = None  # self-distillation's teacher sequences and which rows distill
 
 
 class GRPOBatchPlan:
@@ -1894,11 +1895,12 @@ class GRPOBatchPlan:
         prefix_grouping=False,
         first_pass_slots=0, sampler_logps=False, sampler_head=0, untruncated_logps=False, truncated_support=None,
         retained_rs=None, vllm_placeholders=None, no_positive_resampling=None, token_advantages=False,
-        chat_template_kwargs=None,
+        chat_template_kwargs=None, encode=None,
     ):
         self.chat_template_kwargs = chat_template_kwargs
         self._dataset = dataset
         self.token_advantages = token_advantages
+        self._encode_media = encode if processor is not None else None
         # (pass reward, pass rate, sampler order, prompts per generation)
         self._npr = no_positive_resampling
         if no_positive_resampling is not None:
@@ -1914,7 +1916,7 @@ class GRPOBatchPlan:
         self._processor = processor
         self._model_config = model_config
         self.vision = vision
-        self._prompt_ids = prompt_ids
+        self._prompt_ids = self.rollout_ids = prompt_ids  # rollout_ids: what completions are sampled from
         self._max_tokens = max_tokens
         self._schedule = schedule
         self._cycle_length = cycle_length
@@ -1952,7 +1954,7 @@ class GRPOBatchPlan:
         self.skip_zero_advantage = skip_zero_advantage and not token_advantages
         self.forward_zero_advantage = forward_zero_advantage
         self.sample_weighting = sample_weighting
-        self._prefix, self._prefix_shapes = prefix_grouping and not (vision and token_advantages), set()
+        self._prefix, self._prefix_shapes = prefix_grouping and not (vision and token_advantages) and not (processor is not None and encode is not None), set()
         self._prefix_tokr = float(os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER_TOKR", "1.3"))
         self._layout_rows = batch_size * layout_block
         self.eos_id = int(tokenizer.eos_token_id)
@@ -2409,12 +2411,12 @@ class GRPOBatchPlan:
         processed = not text and (self.captures or self.truncated_support is not None)
         requests = [
             GenerationRequest(
-                prompt_token_ids=self._prompt_ids[prompt],
+                prompt_token_ids=self.rollout_ids[prompt],
                 vision_inputs=encoded[prompt][3] if encoded else None,
                 max_tokens=self._max_tokens[prompt],
                 sampling=SamplingParams(temperature=1.0, seed=_derived_seed(self.seed, visit, 0, row)),
-                logits_processors=(hf_logits_warper(recorded, self._prompt_ids[prompt]),) if processed
-                else _rollout_sampling(recorded, self._prompt_ids[prompt])[0],
+                logits_processors=(hf_logits_warper(recorded, self.rollout_ids[prompt]),) if processed
+                else _rollout_sampling(recorded, self.rollout_ids[prompt])[0],
             )
             for row, prompt in enumerate(prompts)
         ]
@@ -2451,7 +2453,7 @@ class GRPOBatchPlan:
     def _vllm_prompt(self, prompt, encoded):
         media = encoded[prompt][2] if encoded else ()
         if not media:
-            return {"prompt_token_ids": list(self._prompt_ids[prompt])}
+            return {"prompt_token_ids": list(self.rollout_ids[prompt])}
         ids = encode_mlx_text(self._tokenizer, encoded[prompt][1], add_special_tokens=False)
         return {"prompt_token_ids": [int(token) for token in ids], "multi_modal_data": {"image": list(media)}}
 
@@ -2494,7 +2496,7 @@ class GRPOBatchPlan:
         finally:
             release_lora(self._model, request)
         if outputs is None or encoded and any(
-            tuple(output.prompt_token_ids) != self._prompt_ids[prompt] for output, prompt in zip(outputs, prompts)
+            tuple(output.prompt_token_ids) != self.rollout_ids[prompt] for output, prompt in zip(outputs, prompts)
         ):
             self._vllm_placeholders = None
             warnings.warn(f"Unsloth MLX GRPO: vLLM {problem}, so image prompts sample on MLX.", stacklevel=2)
@@ -2502,6 +2504,8 @@ class GRPOBatchPlan:
         eos = () if self._vllm_params.get("ignore_eos") else self.stop_ids
         return [_VLLMRollout(output.outputs[0], eos, self._max_tokens[prompt], head)
                 for output, prompt in zip(outputs, prompts)]
+
+    _reward_inputs = staticmethod(reward_prompts_and_completions)
 
     def _finish_generation(self, visit, prompts, read, encoded, results):
         cut = [
@@ -2522,7 +2526,7 @@ class GRPOBatchPlan:
             self._trainer_state.num_input_tokens_seen += int(prompt_lengths.sum() + lengths.sum())
         self._metrics["num_tokens"] = [self._trainer_state.num_input_tokens_seen]
         # TRL's placeholders reach the reward functions: it structures the prompts in place.
-        reward_prompts, completions = reward_prompts_and_completions([
+        reward_prompts, completions = self._reward_inputs([
             _trl_multimodal_messages(
                 read[prompt]["prompt"], len(_grpo_images(read[prompt])), self._processor,
             )
@@ -2538,9 +2542,7 @@ class GRPOBatchPlan:
         )
         for name, values in logged.items():
             self._record(name, sum(values) / len(values))
-        advantages, reward_stats = group_advantages(
-            rewards, self._reward_weights, self.num_generations, self.scale_rewards,
-        )
+        advantages, reward_stats = self._group_advantages(rewards)
         self._record_generation(lengths, truncated, rewards, reward_stats)
         if self._npr is not None:
             self._npr_record(prompts, rewards)
@@ -2605,7 +2607,7 @@ class GRPOBatchPlan:
         prompt_lengths = prompt_lengths[order]
         media = [encoded[prompts[row]][1:3] for row in order] if encoded else None
         eager = eager or any(_vlm_batch_carries_audio(inputs) for *_, inputs in encoded.values())
-        self._features = None if self.token_advantages else self._shared_image_features(prompts, encoded, order)
+        self._features = None if self.token_advantages or self._encode_media else self._shared_image_features(prompts, encoded, order)
         if self._families is not None:
             # A family that left its survey trains eagerly, so its old and reference log-probs are scored eagerly too.
             if not eager and self._step_compiled() and (self.with_old_logps or self.with_reference):
@@ -2654,6 +2656,9 @@ class GRPOBatchPlan:
             heads=None if heads is None else [heads[row] for row in order],
             token_advantages=token_advantages,
         )
+
+    def _group_advantages(self, rewards):
+        return group_advantages(rewards, self._reward_weights, self.num_generations, self.scale_rewards)
 
     def _distillation_advantages(self, visit, sequences, prompt_lengths, sampler=None, kept=None, media=None):
         """-coef * (log q - log p_teacher) per completion token, zero where either is not finite; q is sampler, else the policy rescored."""
@@ -2722,7 +2727,7 @@ class GRPOBatchPlan:
         return rows
 
     def _reencode(self, prompt, row):
-        encoded = _encode_grpo_prompt(
+        encoded = self._encode_media(row) if self._encode_media else _encode_grpo_prompt(
             self._tokenizer, row, self._processor, vision=True, chat_template_kwargs=self.chat_template_kwargs,
         )
         if encoded[0] != self._prompt_ids[prompt]:
@@ -2772,12 +2777,7 @@ class GRPOBatchPlan:
 
     def _record_generation(self, lengths, truncated, rewards, reward_stats):
         self._warn_truncation(truncated.mean())
-        terminated = lengths[~truncated] if (~truncated).any() else np.zeros(1)
-        for name, values in (("length", lengths), ("terminated_length", terminated)):
-            self._record(f"completions/mean_{name}", values.mean())
-            self._record(f"completions/min_{name}", values.min())
-            self._record(f"completions/max_{name}", values.max())
-        self._record("completions/clipped_ratio", truncated.mean())
+        self._record_lengths(lengths, truncated)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             for column, reward_func in enumerate(self._reward_funcs):
@@ -2786,6 +2786,14 @@ class GRPOBatchPlan:
                 self._record(f"rewards/{name}/std", np.nanstd(rewards[:, column], ddof=1))
         for name, value in reward_stats.items():
             self._record(name, value)
+
+    def _record_lengths(self, lengths, truncated):
+        terminated = lengths[~truncated] if (~truncated).any() else np.zeros(1)
+        for name, values in (("length", lengths), ("terminated_length", terminated)):
+            self._record(f"completions/mean_{name}", values.mean())
+            self._record(f"completions/min_{name}", values.min())
+            self._record(f"completions/max_{name}", values.max())
+        self._record("completions/clipped_ratio", truncated.mean())
 
     def batch_family(self, index):
         rows = self.batch_size
@@ -2911,11 +2919,13 @@ class GRPOBatchPlan:
 
 def _encode_grpo_prompts(
     dataset, tokenizer, sampling, max_seq_length, max_prompt_length, processor=None, vision=None,
-    chat_template_kwargs=None,
+    chat_template_kwargs=None, encode=None,
 ):
     """A later media row also selects structured prompts for the text rows."""
     if getattr(tokenizer, "eos_token_id", None) is None:
         raise ValueError("Unsloth MLX GRPO: the tokenizer needs an eos_token_id to stop on.")
+    if processor is not None and encode is not None and vision is None:
+        vision = True
     if vision is None:
         rows = (dataset[index] for index in range(len(dataset)))
         vision = processor is not None and any(_grpo_has_media(row) for row in rows if isinstance(row, Mapping))
@@ -2929,7 +2939,10 @@ def _encode_grpo_prompts(
                 f"Unsloth MLX GRPO: dataset row {index} has no prompt column."
             )
         # TRL tokenizes prompts with add_special_tokens=False: a chat template supplies its own BOS.
-        ids, _, images, inputs = _encode_grpo_prompt(tokenizer, row, processor, vision, chat_template_kwargs)
+        if encode is not None:
+            ids, _, images, inputs = encode(row) if processor is not None else (encode(row), None, (), None)
+        else:
+            ids, _, images, inputs = _encode_grpo_prompt(tokenizer, row, processor, vision, chat_template_kwargs)
         signatures.append(None if inputs is None else _media_signature(inputs, len(ids)))
         has_chat = has_chat or _is_conversational_prompt(row["prompt"])
         holds_images = holds_images or bool(images)
@@ -2944,7 +2957,7 @@ def _encode_grpo_prompts(
         long_prompts += max_prompt_length is not None and len(ids) > max_prompt_length
         prompt_ids.append(ids)
         max_tokens.append(min(sampling.max_tokens, room))
-    if vision and not holds_images:  # an empty image column: TRL trains such batches as text
+    if vision and not holds_images and encode is None:  # an empty image column: TRL trains such batches as text
         return _encode_grpo_prompts(
             dataset, tokenizer, sampling, max_seq_length, max_prompt_length, processor, False, chat_template_kwargs,
         )
@@ -2976,13 +2989,14 @@ def create_grpo_batch_plan(
     rollout_logprobs_as_old=False, sampler_logprobs=False, score_old_logps=False, sampler_head=0,
     untruncated_logprobs=False, truncated_support=None, retained_rs=None, vllm_placeholders=None, token_advantages=False,
     chat_template_kwargs=None,
+    encode=None, plan_type=GRPOBatchPlan,
 ):
     """batch_size counts completions, not prompts."""
     if processor is not None:
         tokenizer = _get_processor_tokenizer(processor)
     prompt_ids, max_tokens, vision, signatures, has_chat = _encode_grpo_prompts(
         dataset, tokenizer, sampling, max_seq_length, max_prompt_length, processor,
-        chat_template_kwargs=chat_template_kwargs,
+        chat_template_kwargs=chat_template_kwargs, encode=encode,
     )
     if batch_size * steps_per_generation % num_generations:
         raise ValueError(
@@ -3018,7 +3032,7 @@ def create_grpo_batch_plan(
             f"Unsloth MLX GRPO: the dataset has {len(prompt_ids)} prompt(s), fewer "
             f"than the {chunk} one generation samples from."
         )
-    return GRPOBatchPlan(
+    return plan_type(
         dataset, tokenizer, prompt_ids, max_tokens, schedule,
         cycle_length=cycle_length, num_generations=num_generations,
         batch_size=batch_size, steps_per_generation=steps_per_generation,
@@ -3027,7 +3041,7 @@ def create_grpo_batch_plan(
         mask_truncated_completions=mask_truncated_completions,
         with_old_logps=with_old_logps, with_reference=with_reference,
         max_seq_length=max_seq_length, seed=_normalize_seed(seed),
-        processor=processor, model_config=model_config, vision=vision, rollout_old=rollout_old, has_chat=has_chat,
+        processor=processor, model_config=model_config, vision=vision, rollout_old=rollout_old, has_chat=has_chat, encode=encode,
         group_by_length=group_by_length, layout_block=math.gcd(steps_per_generation, grad_accum),
         skip_zero_advantage=skip_zero_advantage, forward_zero_advantage=forward_zero_advantage,
         sample_weighting=sample_weighting, media_signatures=signatures,
@@ -3040,6 +3054,15 @@ def create_grpo_batch_plan(
 
 
 
+def check_grpo_eval_groups(batch_size, num_generations):
+    if batch_size % num_generations:
+        raise ValueError(
+            f"Unsloth MLX GRPO: per_device_eval_batch_size={batch_size} must be "
+            f"divisible by num_generations={num_generations}, so each "
+            "evaluation batch holds whole groups."
+        )
+
+
 def create_grpo_eval_plan(
     dataset, tokenizer, *, num_generations, batch_size, sampling, max_seq_length,
     score_temperature=None, scale_rewards="group", mask_truncated_completions=False,
@@ -3047,13 +3070,15 @@ def create_grpo_eval_plan(
     rollout_logprobs_as_old=False, sampler_logprobs=False, sampler_head=0, untruncated_logprobs=False,
     truncated_support=None, vllm_placeholders=None, token_advantages=False,
     chat_template_kwargs=None,
+    encode=None, plan_type=GRPOBatchPlan,
 ):
     """Uses its own seed stream and does not advance num_input_tokens_seen."""
+    check_grpo_eval_groups(batch_size, num_generations)
     if processor is not None:
         tokenizer = _get_processor_tokenizer(processor)
     prompt_ids, max_tokens, vision, _, has_chat = _encode_grpo_prompts(
         dataset, tokenizer, sampling, max_seq_length, max_prompt_length, processor,
-        chat_template_kwargs=chat_template_kwargs,
+        chat_template_kwargs=chat_template_kwargs, encode=encode,
     )
     seed = _normalize_seed(seed)
     order = _RepeatSamplerOrder(len(prompt_ids), seed, True)(0)
@@ -3061,7 +3086,7 @@ def create_grpo_eval_plan(
     schedule = tuple(tuple(order[start:start + chunk]) for start in range(0, len(order), chunk))
     score_temperature = sampling.temperature if score_temperature is None else score_temperature
     rollout_old = bool(rollout_logprobs_as_old)
-    return GRPOBatchPlan(
+    return plan_type(
         dataset, tokenizer, prompt_ids, max_tokens, schedule,
         cycle_length=len(schedule), num_generations=num_generations,
         batch_size=batch_size, steps_per_generation=1, num_iterations=1,
@@ -3069,7 +3094,7 @@ def create_grpo_eval_plan(
         scale_rewards=scale_rewards, mask_truncated_completions=mask_truncated_completions,
         with_old_logps=rollout_old, with_reference=with_reference, max_seq_length=max_seq_length,
         seed=_derived_seed(seed, 1), counts_tokens=False, sample_weighting=sample_weighting,
-        processor=processor, model_config=model_config, vision=vision, rollout_old=rollout_old, has_chat=has_chat,
+        processor=processor, model_config=model_config, vision=vision, rollout_old=rollout_old, has_chat=has_chat, encode=encode,
         sampler_logps=bool(sampler_logprobs) and not rollout_old, sampler_head=sampler_head,
         untruncated_logps=untruncated_logprobs,
         truncated_support=truncated_support, vllm_placeholders=vllm_placeholders, token_advantages=token_advantages,

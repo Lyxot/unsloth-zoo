@@ -635,6 +635,7 @@ from .preference import (
 )
 from .grpo import (
     AdaptiveEntropy,
+    GRPO_SCALE_REWARDS,
     GRPOBatchPlan,
     _RewardModel,
     create_grpo_batch_plan,
@@ -648,6 +649,7 @@ from .grpo import (
     grpo_objective,
     grpo_retained_rs,
     grpo_prefix_grouping,
+    check_grpo_eval_groups,
     grpo_reward_funcs,
     grpo_sample_weighting,
     grpo_sampling,
@@ -2049,6 +2051,120 @@ class MLXGRPOConfig(MLXTrainingConfig):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         resolve_grpo_config(self)
+
+
+_GRPO_ONLY_FIELDS = (
+    "delta", "sync_ref_model", "ref_model_mixup_alpha", "ref_model_sync_steps", "top_entropy_quantile", "use_liger_loss",
+    "zero_variance_exclude", "loss_aggregation", "prefix_grouper", "rollout_logprobs_as_old", "unsloth_distillation_coef",
+    "unsloth_distillation_teacher", "unsloth_distillation_terminal_tokens",
+    "sapo_temperature_pos", "sapo_temperature_neg", "vespo_k_pos", "vespo_lambda_pos", "vespo_k_neg", "vespo_lambda_neg",
+    "unsloth_sampler_kl_coef", "unsloth_sampler_kl_estimator", "entropy_coef", "use_bias_correction_kl",
+    "vllm_importance_sampling_correction", "vllm_importance_sampling_mode", "vllm_importance_sampling_cap",
+    "vllm_importance_sampling_clip_min", "vllm_importance_sampling_clip_max", "off_policy_mask_threshold",
+    "use_adaptive_entropy", "entropy_coef_min", "entropy_coef_max", "entropy_coef_delta", "entropy_target",
+)
+
+
+@dataclass(init=False)
+class _MLXSelfDistillationConfig(MLXGRPOConfig):
+    """The fields TRL's SDFTConfig and SDPOConfig share."""
+
+    _foreign_fields = ()  # inherited fields TRL's config does not have
+
+    learning_rate: float = field(default=5e-5, kw_only=True)
+    model_init_kwargs: dict | str | None = field(default=None, kw_only=True)
+    trust_remote_code: bool = field(default=False, kw_only=True)
+    remove_unused_columns: bool = field(default=False, kw_only=True)
+    ds3_gather_for_generation: bool = field(default=True, kw_only=True)
+    cache_implementation: str | None = field(default=None, kw_only=True)
+    chat_template_kwargs: dict | None = field(default=None, kw_only=True)
+    num_generations_eval: int | None = field(default=None, kw_only=True)
+    max_prompt_length: int | None = field(default=512, kw_only=True)
+    disable_dropout: bool = field(default=True, kw_only=True)
+    use_teacher_server: bool = field(default=False, kw_only=True)
+    teacher_model_kind: str = field(default="base", kw_only=True)
+    teacher_update_rate: float = field(default=0.05, kw_only=True)
+    teacher_sync_steps: int = field(default=1, kw_only=True)
+    distillation_alpha: float = field(default=0.5, kw_only=True)
+    distillation_mode: str = field(default="topk_logits", kw_only=True)
+    distillation_topk: int | None = field(default=100, kw_only=True)
+    distillation_is_clip: float | None = field(default=2.0, kw_only=True)
+    distillation_add_tail: bool = field(default=False, kw_only=True)
+    vllm_mode: str = field(default="colocate", kw_only=True)
+    vllm_model_impl: str = field(default="vllm", kw_only=True)
+    vllm_enable_sleep_mode: bool = field(default=False, kw_only=True)
+    vllm_server_base_url: str | None = field(default=None, kw_only=True)
+    vllm_server_host: str = field(default="0.0.0.0", kw_only=True)
+    vllm_server_port: int = field(default=8000, kw_only=True)
+    vllm_server_timeout: float = field(default=240.0, kw_only=True)
+    vllm_group_port: int = field(default=51216, kw_only=True)
+    vllm_gpu_memory_utilization: float = field(default=0.3, kw_only=True)
+    vllm_max_model_length: int | None = field(default=None, kw_only=True)
+    vllm_tensor_parallel_size: int = field(default=1, kw_only=True)
+
+    def __init__(self, *args, **kwargs):
+        from .self_distill import resolve_self_distillation_config
+
+        MLXTrainingConfig.__init__(self, *args, **kwargs)
+        resolve_self_distillation_config(self, set(kwargs) & {*_GRPO_ONLY_FIELDS, *self._foreign_fields})
+
+
+@dataclass(init=False)
+class MLXSDFTConfig(_MLXSelfDistillationConfig):
+    """TRL's SDFTConfig: the student learns from itself (teacher_model_kind "base", "live" or "ema") reading each row's
+    privileged_context through teacher_prompt_template."""
+
+    _foreign_fields = ("beta", "epsilon", "epsilon_high", "importance_sampling_level", "reward_weights", "scale_rewards",
+                       "loss_type", "mask_truncated_completions")
+    loss_type: str = "grpo"  # each completion's token mean, averaged
+    beta: float = field(default=0.0, kw_only=True)
+    generate_from_teacher: bool = field(default=False, kw_only=True)
+    teacher_prompt_template: str = field(default="{prompt}\n\n{privileged_context}", kw_only=True)
+    num_loss_tokens_to_skip: int = field(default=0, kw_only=True)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not all(name in self.teacher_prompt_template for name in ("{prompt}", "{privileged_context}")):
+            raise ValueError("teacher_prompt_template must contain {prompt} and {privileged_context}.")
+
+
+@dataclass(init=False)
+class MLXSDPOConfig(_MLXSelfDistillationConfig):
+    """TRL's SDPOConfig: (1 - distillation_weight) of a clipped policy loss on rewards plus distillation_weight of
+    distillation from the model's own successful rollouts and, optionally, the environment's feedback."""
+
+    loss_type: str = "dapo"
+    beta: float = field(default=0.0, kw_only=True)
+    teacher_model_kind: str = field(default="ema", kw_only=True)
+    distillation_alpha: float = field(default=1.0, kw_only=True)
+    distillation_mode: str = field(default="sampled_token", kw_only=True)
+    distillation_topk: int | None = field(default=None, kw_only=True)
+    distillation_weight: float = field(default=1.0, kw_only=True)
+    dont_reprompt_on_self_success: bool = field(default=True, kw_only=True)
+    max_reprompt_len: int = field(default=10240, kw_only=True)
+    use_successful_as_teacher: bool = field(default=True, kw_only=True)
+    success_reward_threshold: float = field(default=1.0, kw_only=True)
+    reprompt_template: str = field(
+        default="{prompt}{solution}{feedback}\n\nCorrectly solve the original question.\n", kw_only=True)
+    solution_template: str = field(
+        default="\nCorrect solution:\n\n{successful_previous_attempt}\n\n", kw_only=True)
+    feedback_template: str = field(
+        default="\nThe following is feedback from your unsuccessful earlier attempt:\n\n{feedback_raw}\n\n", kw_only=True)
+    include_environment_feedback: bool = field(default=False, kw_only=True)
+    environment_feedback_only_without_solution: bool = field(default=False, kw_only=True)
+    remove_thinking_from_demonstration: bool = field(default=False, kw_only=True)
+    diagnostics_warning_interval: int = field(default=10, kw_only=True)
+    diagnostics_flat_tolerance: float = field(default=1e-8, kw_only=True)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.loss_type not in ("grpo", "bnpo", "dr_grpo", "dapo"):
+            raise ValueError(f"Unsupported SDPO loss_type: {self.loss_type!r}.")
+        if not 0 <= self.distillation_weight <= 1:
+            raise ValueError(f"distillation_weight must be in [0, 1], got {self.distillation_weight}.")
+        if self.scale_rewards not in GRPO_SCALE_REWARDS:
+            raise ValueError(f"scale_rewards must be one of {', '.join(GRPO_SCALE_REWARDS)}, got {self.scale_rewards!r}.")
+        grpo_objective(self)
 
 
 @dataclass(init=False)
@@ -6401,13 +6517,10 @@ class MLXTrainer:
                 if objective.use_adaptive_entropy:
                     adaptive = AdaptiveEntropy(**ts.get("grpo_entropy", {"coefficient": objective.entropy_coef}))
                     batches.entropy_bonus = adaptive.bonus(args)
-                loss_fn = (make_grpo_cce_loss_fn(model, objective, report_logps=_returns_step_logps)
-                           if args.use_cce else make_grpo_loss_fn(objective, report_logps=_returns_step_logps))
+                loss_fn, preference_eval_fn, _objective_text = self._build_grpo_losses(
+                    model, reference_policy, objective, report_logps=_returns_step_logps)
                 use_cce = hasattr(loss_fn, "_unsloth_cce_backend")
-                _main_print(
-                    f"Unsloth: Using GRPO loss (beta={objective.beta}, "
-                    f"loss_type={objective.loss_type})."
-                )
+                _main_print(f"Unsloth: Using {_objective_text}.")
             elif preference_kind == "cpo":
                 objective = resolve_preference_objective(
                     "cpo",
@@ -6457,11 +6570,7 @@ class MLXTrainer:
                 model, enabled=bool(getattr(args, "disable_dropout", True)),
             )
             # Not the training loss: that one normalizes across a window.
-            if preference_kind == "grpo":
-                preference_eval_fn = make_grpo_eval_fn(
-                    objective, scorer=loss_fn._unsloth_grpo_scorer,
-                )
-            else:
+            if preference_kind != "grpo":
                 preference_eval_fn = make_preference_eval_fn(
                     objective, reference_policy=_sampling_reference,
                     model=model if args.use_cce else None,
@@ -7236,19 +7345,7 @@ class MLXTrainer:
             else:
                 def _create_eval_batches(eval_dataset, _split_name=None):
                     if self.preference_kind == "grpo":
-                        plan = create_grpo_eval_plan(
-                            eval_dataset, self.tokenizer,
-                            num_generations=args.num_generations_eval or args.num_generations, batch_size=eval_batch_size,
-                            max_seq_length=args.max_seq_length, scale_rewards=args.scale_rewards,
-                            mask_truncated_completions=args.mask_truncated_completions,
-                            with_reference=self._uses_reference(args),
-                            max_prompt_length=args.max_prompt_length, seed=args.seed,
-                            chat_template_kwargs=args.chat_template_kwargs,
-                            **self._grpo_vision_options(),
-                            **(getattr(self, "_grpo_rollout_settings", None)
-                               or self._grpo_rollout_options(args, objective.score_centering, objective.truncated_support)),
-                            token_advantages=bool(grpo_distillation_coef(args)),
-                        )
+                        plan = self._create_grpo_eval_plan(eval_dataset, eval_batch_size, objective)
                         plan.bind(
                             model, self.reward_funcs, trainer_state=self.state,
                             reward_weights=args.reward_weights,
@@ -9896,6 +9993,8 @@ class MLXGRPOTrainer(MLXTrainer):
 
     config_class = MLXGRPOConfig
     preference_kind = "grpo"
+    _takes_rewards = True
+    _plans_eval = lambda self: True  # noqa: E731 - a callback may ask for one
 
     def __init__(self, *args, reward_funcs=None, reward_processing_classes=None, teacher_model=None, **kwargs):
         super().__init__(*args, **kwargs)
@@ -9903,22 +10002,18 @@ class MLXGRPOTrainer(MLXTrainer):
         self.reward_funcs = grpo_reward_funcs(
             reward_funcs, reward_processing_classes, model_init_kwargs=args.model_init_kwargs,
             trust_remote_code=args.trust_remote_code,
-        ) if reward_funcs not in (None, [], ()) else []
+        ) if self._takes_rewards and reward_funcs not in (None, [], ()) else []
         for func in self.reward_funcs:
             if isinstance(func, _RewardModel):
                 func.chat_template_kwargs = dict(args.chat_template_kwargs or {})
-        if not self.reward_funcs and not grpo_distillation_coef(args):
+        if self._takes_rewards and not self.reward_funcs and not grpo_distillation_coef(args):
             raise ValueError("Unsloth MLX GRPO: reward_funcs needs at least one reward function.")
         self._grpo_teacher_model = self._grpo_distillation_teacher(args, teacher_model)
         self._grpo_terminal_ids = grpo_distillation_terminal_ids(args, self.tokenizer)
         eval_batch_size = args.per_device_eval_batch_size or args.per_device_train_batch_size
-        generations = args.num_generations_eval or args.num_generations
-        if self.eval_dataset is not None and eval_batch_size % generations:
-            raise ValueError(
-                f"Unsloth MLX GRPO: per_device_eval_batch_size={eval_batch_size} must be "
-                f"divisible by the {generations} generations evaluation samples per prompt "
-                "(num_generations_eval, else num_generations), so each evaluation batch holds whole groups."
-            )
+        generations = getattr(args, "num_generations_eval", None) or args.num_generations
+        if self.eval_dataset is not None and self._plans_eval():
+            check_grpo_eval_groups(eval_batch_size, generations)
         if args.reward_weights is not None and len(args.reward_weights) != len(self.reward_funcs):
             raise ValueError(
                 f"Unsloth MLX GRPO: {len(args.reward_weights)} reward_weights for "
@@ -9935,7 +10030,7 @@ class MLXGRPOTrainer(MLXTrainer):
         if self._grpo_vllm and args.vllm_importance_sampling_correction is None:
             args.vllm_importance_sampling_correction = not grpo_vllm_bans_tokens(args)
         grpo_warn_unreplayed_penalties(args, self._grpo_vllm)
-        max_tokens = grpo_sampling(args).max_tokens
+        max_tokens = self._grpo_sampling().max_tokens
         if max_tokens >= args.max_seq_length:
             raise ValueError(
                 f"Unsloth MLX GRPO: completions of up to {max_tokens} tokens leave no "
@@ -10016,6 +10111,9 @@ class MLXGRPOTrainer(MLXTrainer):
             return None
         return vllm_rollout_params(plan.sampling, plan.stop_ids_for(self.model), self.args.vllm_sampling_params, captures=plan.captures)
 
+    def _grpo_sampling(self):
+        return grpo_sampling(self.args)
+
     def _syncs_reference(self, args):
         adapted = next(iter_mlx_lora_modules(self.model), None) is not None
         return super()._syncs_reference(args) and not adapted
@@ -10039,6 +10137,28 @@ class MLXGRPOTrainer(MLXTrainer):
             sampler_logprobs=self._grpo_reads_sampler(args, centering), sampler_head=centering,
             untruncated_logprobs=grpo_untruncated_logprobs(args), truncated_support=support,
             vllm_placeholders=image_placeholders(self.model) if self._grpo_vllm else None,
+        )
+
+    def _build_grpo_losses(self, model, reference_policy, objective, report_logps):
+        """(training loss, evaluation loss, what to print)"""
+        loss_fn = (make_grpo_cce_loss_fn(model, objective, report_logps=report_logps)
+                   if self.args.use_cce else make_grpo_loss_fn(objective, report_logps=report_logps))
+        return loss_fn, make_grpo_eval_fn(objective, scorer=loss_fn._unsloth_grpo_scorer), (
+            f"GRPO loss (beta={objective.beta}, loss_type={objective.loss_type})")
+
+    def _create_grpo_eval_plan(self, eval_dataset, eval_batch_size, objective=None):
+        args = self.args
+        return create_grpo_eval_plan(
+            eval_dataset, self.tokenizer, chat_template_kwargs=args.chat_template_kwargs,
+            num_generations=args.num_generations_eval or args.num_generations, batch_size=eval_batch_size,
+            max_seq_length=args.max_seq_length, scale_rewards=args.scale_rewards,
+            mask_truncated_completions=args.mask_truncated_completions,
+            with_reference=self._uses_reference(args),
+            max_prompt_length=args.max_prompt_length, seed=args.seed,
+            **self._grpo_vision_options(),
+            **(getattr(self, "_grpo_rollout_settings", None)
+               or self._grpo_rollout_options(args, objective.score_centering, objective.truncated_support)),
+            token_advantages=bool(grpo_distillation_coef(args)),
         )
 
     def _create_grpo_plan(self, dataset, num_batches, num_epochs):
@@ -10089,7 +10209,11 @@ class MLXGRPOTrainer(MLXTrainer):
             token_advantages=bool(grpo_distillation_coef(args)),
         )
         grpo_warn_full_vocabulary_scoring(args, plan)
+        return self._start_grpo_plan(plan)
+
+    def _start_grpo_plan(self, plan):
         # A resumed run generates at once, so its widths are planned from there.
+        args = self.args
         resume = getattr(self, "_resume_from_checkpoint", None)
         if resume:
             _require_complete_resume_checkpoint(resume)
@@ -10103,6 +10227,176 @@ class MLXGRPOTrainer(MLXTrainer):
                 args.gradient_accumulation_steps,
             ))
         return plan
+
+
+class _MLXSelfDistillationTrainer(MLXGRPOTrainer):
+    """What TRL's SDFTTrainer and SDPOTrainer share: GRPO's rollouts and a teacher made from the student itself."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.train_dataset is not None and not hasattr(self.train_dataset, "__len__"):
+            raise ValueError(
+                f"Unsloth MLX: {type(self).__name__} needs a dataset that reports its own length; streams are not supported.")
+        if getattr(self.args, "model_init_kwargs", None) is not None:
+            warnings.warn("Unsloth: model_init_kwargs are ignored: the model is already instantiated.", stacklevel=2)
+
+    def _uses_reference(self, args):
+        return args.teacher_model_kind != "live" and getattr(args, "distillation_weight", 1.0) > 0
+
+    def _syncs_reference(self, args):
+        return self._uses_reference(args) and args.teacher_model_kind == "ema"
+
+    def _grpo_sampling(self):
+        sampling, length = _distillation_sampling(self.args), _vllm_generation_kwargs(self.args).get("max_tokens")
+        return sampling if length is None else replace(sampling, max_tokens=int(length))
+
+    def _grpo_vllm_params(self, plan):  # as in TRL, only use_vllm asks for the engine
+        if not self.args.use_vllm:
+            return None
+        own, sampling, extra = self.args.vllm_sampling_params, self._grpo_sampling(), _vllm_request_options(self.args)
+        for name in ("max_tokens", "seed"):  # each rollout has its own
+            extra.pop(name, None)
+        ignore_eos = extra.get("ignore_eos", getattr(own, "ignore_eos", False))
+        params = vllm_rollout_params(sampling, () if ignore_eos else plan.stop_ids_for(self.model), own)
+        if sampling.top_p == 0:  # greedy, whatever top_p the caller's SamplingParams hold
+            params.update(temperature=0.0, top_p=1.0, top_k=1)
+        stops = [*(params["stop_token_ids"] or ()), *(extra.pop("stop_token_ids", None) or ())]
+        return {**params, **extra, "stop_token_ids": stops}
+
+    def _plans_eval(self):  # as in TRL, a kept eval_dataset is not checked while nothing evaluates it
+        scheduled = _resolve_interval_steps(self.args.eval_steps, 1) > 0 and self._static_eval_cadence_enabled()
+        return scheduled or self._epoch_cadence_enabled("eval_strategy")
+
+    def _build_reference(self, model, *, resume_provenance):
+        from .self_distill import ema_adapter_teacher
+
+        if not self._syncs_reference(self.args) or next(iter_mlx_lora_modules(model), None) is None:
+            return super()._build_reference(model, resume_provenance=resume_provenance)
+        neftune = [self._neftune_emb] if getattr(self, "_neftune_emb", None) is not None else []
+        return ema_adapter_teacher(model, resume_provenance, neftune, self._distillation_name.upper())
+
+    def _build_grpo_losses(self, model, reference_policy, objective, report_logps):
+        from .distill import _gkd_head_spec
+        from .preference import _make_preference_cce_scorer
+        from .self_distill import SelfDistillation, as_eval_loss, build_self_distillation_loss_fn, live_teacher
+
+        args, weight = self.args, float(getattr(self.args, "distillation_weight", 1.0))
+        options = SelfDistillation(
+            mode=args.distillation_mode, alpha=float(args.distillation_alpha), top_k=args.distillation_topk,
+            add_tail=bool(args.distillation_add_tail), is_clip=args.distillation_is_clip, temperature=float(args.temperature),
+            skip=int(getattr(args, "num_loss_tokens_to_skip", 0)), weight=weight,
+            policy=grpo_objective(args) if weight < 1 else None,
+        )
+        loss_fn = build_self_distillation_loss_fn(
+            options, live_teacher if reference_policy is None else reference_policy.activate, _gkd_head_spec(model),
+            self._distillation_name, _gkd_chunk_size(args),
+            _make_preference_cce_scorer(model, temperature=args.temperature) if args.use_cce else None)
+        return loss_fn, as_eval_loss(loss_fn), (
+            f"{self._distillation_name.upper()} loss ({args.distillation_mode}, {args.teacher_model_kind} teacher)")
+
+    def _plan_options(self):
+        """What the training and evaluation plans share."""
+        from .self_distill import prompt_ids
+
+        args = self.args
+
+        def encode(row):
+            _refuse_images(row)
+            return prompt_ids(self.tokenizer, row["prompt"], args.max_prompt_length, args.chat_template_kwargs)
+
+        vision = {"encode": encode}
+        if getattr(self, "_is_vlm", False):
+            from .distill_vision import ImagePrompts
+
+            from .vllm_utils import image_placeholders
+
+            vision = self._grpo_vision_options()
+            if args.use_vllm:
+                vision["vllm_placeholders"] = image_placeholders(self.model)
+            prompts = ImagePrompts(vision["processor"], vision["model_config"], args.chat_template_kwargs)
+            def encode_media(row, limit=args.max_prompt_length):
+                from .distill_vision import row_images
+
+                text = prompts.render(row, row["prompt"])
+                media = row_images(row, prompts.processor)
+                encoded = prompts.encode(text, media)
+                if limit and len(encoded.ids) > limit:
+                    if media:
+                        raise ValueError(f"Unsloth: a {len(encoded.ids)}-token media prompt exceeds its limit of {limit}.")
+                    ids = encoded.ids[-limit:]
+                    text = prompts.tokenizer.decode(list(ids), skip_special_tokens=False, clean_up_tokenization_spaces=False)
+                    return encoded._replace(ids=ids, text=text)
+                return encoded
+
+            vision["encode"] = encode_media
+        return dict(
+            sampling=self._grpo_sampling(), max_seq_length=args.max_seq_length, score_temperature=args.temperature,
+            scale_rewards=args.scale_rewards, mask_truncated_completions=args.mask_truncated_completions, seed=args.seed,
+            plan_type=self._plan_type(), **vision,
+        )
+
+    def _create_grpo_eval_plan(self, eval_dataset, eval_batch_size, objective=None):
+        args = self.args
+        plan = create_grpo_eval_plan(
+            eval_dataset, self.tokenizer, batch_size=eval_batch_size,
+            num_generations=args.num_generations_eval or args.num_generations, **self._plan_options(),
+        )
+        if args.distillation_is_clip is not None and args.distillation_is_clip < 1:  # TRL caps a fresh rollout's ratio of 1
+            plan.with_old_logps = args.gradient_accumulation_steps % (args.steps_per_generation * args.num_iterations) != 0
+        return self._with_teacher(plan, eval_dataset)
+
+    def _create_grpo_plan(self, dataset, num_batches, num_epochs):
+        args = self.args
+        return self._start_grpo_plan(self._with_teacher(create_grpo_batch_plan(
+            dataset, self.tokenizer, num_generations=args.num_generations, batch_size=args.per_device_train_batch_size,
+            steps_per_generation=args.steps_per_generation, num_iterations=args.num_iterations,
+            grad_accum=args.gradient_accumulation_steps, shuffle=args.shuffle_dataset, num_batches=num_batches,
+            num_epochs=num_epochs, **self._plan_options(),
+        ), dataset))
+
+    def _with_teacher(self, plan, dataset):
+        plan.options = self.args
+        return plan
+
+
+class MLXSDFTTrainer(_MLXSelfDistillationTrainer):
+    """TRL's SDFTTrainer: rows hold a prompt and its privileged_context, which only the teacher reads."""
+
+    config_class = MLXSDFTConfig
+    _takes_rewards = False
+    _distillation_name = "sdft"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, reward_funcs=None, **kwargs)
+
+    def _plan_type(self):
+        from .self_distill import SDFTPlan
+
+        return SDFTPlan
+
+    def _with_teacher(self, plan, dataset):
+        from .self_distill import sdft_teacher_ids
+
+        plan.teacher_ids = sdft_teacher_ids(self.tokenizer, dataset, self.args, getattr(plan, "_encode_media", None))
+        if self.args.generate_from_teacher:  # sampled from another prompt, so there is no ratio to clip
+            plan.rollout_ids, plan.with_old_logps = plan.teacher_ids, False
+            plan._teacher_text = {}
+            plan._max_tokens = [min(n, self.args.max_seq_length - len(ids)) for n, ids in zip(plan._max_tokens, plan.teacher_ids)]
+            if min(plan._max_tokens) < 1:
+                raise ValueError("Unsloth: a teacher prompt leaves no room to generate within max_seq_length; raise it.")
+        return super()._with_teacher(plan, dataset)
+
+
+class MLXSDPOTrainer(_MLXSelfDistillationTrainer):
+    """TRL's SDPOTrainer: GRPO-style rollouts and rewards; a row's privileged_context is its environment feedback."""
+
+    config_class = MLXSDPOConfig
+    _distillation_name = "sdpo"
+
+    def _plan_type(self):
+        from .self_distill import SDPOPlan
+
+        return SDPOPlan
 
 
 class MLXCPOTrainer(MLXTrainer):

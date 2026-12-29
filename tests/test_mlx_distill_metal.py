@@ -17,14 +17,15 @@ from unsloth_zoo.mlx.grpo import (  # noqa: E402
     GRPOSampling, completion_logps, create_grpo_batch_plan, grpo_distillation_teacher, grpo_terminal_logps,
 )
 from unsloth_zoo.mlx.trainer import MLXGRPOConfig, MLXGRPOTrainer  # noqa: E402
+from test_mlx_on_policy_trainers import _tokenizer  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Apple Silicon Metal")
 
 
-def _lora_llama(dropout=0.0):
+def _lora_llama(dropout=0.0, vocab=64):
     mx.random.seed(0)
     model = llama.Model(llama.ModelArgs(model_type="llama", hidden_size=32, num_hidden_layers=2, intermediate_size=64,
-                                        num_attention_heads=4, num_key_value_heads=2, rms_norm_eps=1e-5, vocab_size=64))
+                                        num_attention_heads=4, num_key_value_heads=2, rms_norm_eps=1e-5, vocab_size=vocab))
     model.freeze()
     linear_to_lora_layers(model, 2, {"rank": 4, "scale": 2.0, "dropout": dropout, "keys": ["self_attn.q_proj"]})
     return model
@@ -103,6 +104,32 @@ def test_grpo_trains_and_evaluates_on_a_teacher_alone(tmp_path, teacher):
     assert any(not mx.array_equal(before[name], value).item() for name, value in tree_flatten(trainer.model.trainable_parameters()))
 
 
+_CORPUS = "the cat sat there and the cat sat here"
+_ROWS = [{"prompt": f"the {word}", "completion": f" {word} sat", "privileged_context": word,
+          "messages": [{"role": "user", "content": f"the {word}"}, {"role": "assistant", "content": f"{word} sat"}]}
+         for word in ("cat", "hat", "there", "here")]
+
+
+def _policy_run(tmp_path, stem, teacher, rows=_ROWS, trainer_options=None, **options):
+    """Two steps of a trainer on a tiny LoRA model: its log, and how far each adapter weight moved."""
+    from unsloth_zoo.mlx import trainer as module
+
+    model = _perturb(_lora_llama(vocab=300))
+    before = {name: value + 0 for name, value in tree_flatten(model.trainable_parameters())}
+    config = getattr(module, f"MLX{stem}Config")(output_dir=str(tmp_path), **{**dict(
+        per_device_train_batch_size=2, gradient_accumulation_steps=1, max_steps=2, logging_steps=1, learning_rate=1e-2,
+        max_seq_length=48, max_completion_length=4, report_to="none", seed=0), **options})
+    trainer = getattr(module, f"MLX{stem}Trainer")(
+        model, _tokenizer(_CORPUS, 280), rows, args=config, **({} if teacher is None else {"teacher_model": teacher}),
+        **(trainer_options or {}))
+    trainer.train()
+    logs = [entry for entry in trainer.state.log_history if "loss" in entry]
+    assert len(logs) == 2 and all(np.isfinite(entry["loss"]) for entry in logs)
+    moved = {name: mx.abs(value - before[name]).max().item() for name, value in tree_flatten(model.trainable_parameters())}
+    assert min(moved.values()) > 0
+    return {name for entry in logs for name in entry}, trainer
+
+
 def test_grpo_terminal_scores_keep_media(monkeypatch):
     from unsloth_zoo.mlx import utils
 
@@ -116,6 +143,36 @@ def test_grpo_terminal_scores_keep_media(monkeypatch):
     assert mx.abs(scored[0] - scored[1]).max().item() > 1e-4
     filtered = grpo_terminal_logps(model, {"input_ids": tokens, "pixel_values": pixels}, 1., suppressed=(4, 5))
     assert (filtered > scored).all().item()
+
+
+def test_a_vllm_completion_is_kept_past_an_eos():
+    from unsloth_zoo.mlx.grpo import _VLLMRollout
+
+    model = _lora_llama()
+    plan = _grpo_plan(model, (1.0, grpo_distillation_teacher(teacher_policy=adapter_off_teacher(model)), None))
+    plan._vllm_params, tokens = {}, [5, plan.stop_ids[0], 7]  # as with ignore_eos
+    plan._generate_vllm = lambda visit, prompts, encoded: [_VLLMRollout(SimpleNamespace(token_ids=tokens)) for _ in prompts]
+    plan.materialize(0)
+    assert all(list(row[-3:]) == tokens for row in plan._current.sequences)
+
+
+@pytest.mark.parametrize("kind", ["base", "ema"])
+def test_sdft_and_sdpo_train_from_the_model_itself(tmp_path, monkeypatch, kind):
+    from unsloth_zoo.mlx.trainer import MLXSDFTTrainer
+
+    built, build = [], MLXSDFTTrainer._build_reference
+    monkeypatch.setattr(MLXSDFTTrainer, "_build_reference", lambda *args, **kwargs: built.append(build(*args, **kwargs)) or built[-1])
+    logged, trainer = _policy_run(tmp_path, "SDFT", None, teacher_model_kind=kind, num_generations=2, per_device_eval_batch_size=3,
+                                  trainer_options={"eval_dataset": _ROWS},  # uneven groups, but nothing evaluates it
+                                  teacher_update_rate=0.25, teacher_sync_steps=2)
+    assert "sdft/distillation_loss" in logged
+    if kind == "ema":  # from zero adapters, one sync after both steps
+        teacher, student = built[0][0], dict(tree_flatten(trainer.model.trainable_parameters()))
+        assert all(mx.allclose(value, 0.25 * student[path], atol=1e-6).item() for path, value in zip(teacher.paths, teacher.values))
+    logged, _ = _policy_run(
+        tmp_path, "SDPO", None, teacher_model_kind=kind, num_generations=2, distillation_weight=0.5,
+        include_environment_feedback=True, trainer_options={"reward_funcs": lambda completions, **_: [len(c) % 3 for c in completions]})
+    assert {"self_distillation/policy_loss", "self_distillation/distillation_loss", "self_distillation/reward_mean"} <= logged
 
 
 def test_grpo_terminal_set_and_separate_teacher():
