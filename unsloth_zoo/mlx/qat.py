@@ -46,12 +46,22 @@ def validate_mlx_qat_request(model, qat_scheme, *, lora_dropout=0, use_dora=Fals
     return None
 
 
+def _qat_switch_types():
+    from .loader import _mlx_lora_type_specs
+
+    return {
+        spec.wrapper_type: base
+        for spec in _mlx_lora_type_specs()
+        for base in spec.base_types
+        if base.__name__ == "QuantizedSwitchLinear"
+    }
+
+
 def validate_mlx_qat_targets(named_modules, qat_scheme, towers=(), *, merged=True):
     """Without merged, as under the dropout or DoRA fallback, the targets only need to be quantized on the scheme."""
     import mlx.nn as nn
 
-    from mlx_lm.models.switch_layers import QuantizedSwitchLinear
-
+    switches = _qat_switch_types().values()
     requested = _requested_grid(qat_scheme)
     quantized_tower = False
     for name, module in towers:
@@ -68,7 +78,7 @@ def validate_mlx_qat_targets(named_modules, qat_scheme, towers=(), *, merged=Tru
         if quantized_tower:
             return
         raise ValueError("Unsloth: qat_scheme needs quantized LoRA targets; none were selected.")
-    merges = lambda m: isinstance(m, nn.QuantizedLinear) or type(m) is QuantizedSwitchLinear
+    merges = lambda m: isinstance(m, nn.QuantizedLinear) or type(m) in switches
     quantized = lambda m: all(hasattr(m, a) for a in ("scales", "group_size", "bits"))
     bad = [n for n, m in named_modules if not (merges(m) if merged else quantized(m))]
     if bad:
@@ -208,9 +218,9 @@ def _qat_call(self, x):
 
 def apply_mlx_qat(model):
     import mlx.nn as nn
-    from mlx_lm.models.switch_layers import QuantizedSwitchLinear
-    from mlx_lm.tuner.lora import LoRALinear, LoRASwitchLinear
+    from mlx_lm.tuner.lora import LoRALinear
 
+    switches = _qat_switch_types()
     patched = active = 0
     for _, module in model.named_modules():
         if getattr(module, _QAT_FLAG, False):
@@ -218,7 +228,7 @@ def apply_mlx_qat(model):
             continue
         if isinstance(module, LoRALinear) and isinstance(module.linear, nn.QuantizedLinear):
             call = lambda self, x: _qat_call(self, x)
-        elif type(module) is LoRASwitchLinear and type(module.linear) is QuantizedSwitchLinear:
+        elif type(module) in switches and type(module.linear) is switches[type(module)]:
             call = lambda self, *args, **kwargs: _qat_switch_call(self, *args, **kwargs)
         else:
             continue

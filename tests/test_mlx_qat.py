@@ -106,7 +106,7 @@ def test_straight_through_gradients_match_the_dense_reference():
         assert float(mx.abs(g).max()) > 0
 
 
-@pytest.mark.parametrize("scaled", [False, pytest.param(True, marks=pytest.mark.skipif(
+@pytest.mark.parametrize("scaled", [False, "vlm", pytest.param(True, marks=pytest.mark.skipif(
     mx.default_device() != mx.gpu, reason="mlx multiplies with a global scale on the GPU only"))])
 def test_moe_expert_qat_forward_is_the_fused_module_and_its_gradients_are_straight_through(scaled):
     from mlx_lm.models.switch_layers import _quantize_experts
@@ -115,6 +115,11 @@ def test_moe_expert_qat_forward_is_the_fused_module_and_its_gradients_are_straig
     from unsloth_zoo.mlx import qat
     from unsloth_zoo.mlx.utils import _fuse_mlx_module
 
+    if scaled == "vlm":
+        from mlx_vlm.models.switch_layers import SwitchLinear
+        from unsloth_zoo.mlx.loader import _mlx_lora_type_specs
+        LoRASwitchLinear = next(s.wrapper_type for s in _mlx_lora_type_specs() if SwitchLinear in s.base_types)
+        scaled = False
     mx.random.seed(2)
     grid = dict(group_size=16, bits=4, mode="nvfp4") if scaled else dict(group_size=64, bits=4)
     dense = SwitchLinear(128, 64, 4)
