@@ -178,6 +178,17 @@ def test_gold_takes_a_tokenized_stream():
     assert list(encoded) == [{"input_ids": [5, n], "labels": [-100, n]} for n in (6, 6, 7, 7)]
 
 
+def test_gold_sequence_teacher_uses_the_students_token_space():
+    from unsloth_zoo.mlx.trainer import MLXGOLDConfig, MLXGOLDTrainer
+
+    trainer = object.__new__(MLXGOLDTrainer)
+    trainer.args = MLXGOLDConfig(output_dir="o", lmbda=0., seq_kd=True)
+    assert trainer._distillation_spec().seq_kd
+    trainer.args.use_uld_loss = True
+    with pytest.raises(ValueError, match="shared tokenizer"):
+        trainer._distillation_spec()
+
+
 def test_gold_config_checks():
     from unsloth_zoo.mlx.trainer import MLXGOLDConfig, _validate_gold_config
 
@@ -190,6 +201,136 @@ def test_gold_config_checks():
     config.vllm_sync_frequency = 4
     with pytest.warns(UserWarning, match="live weights"):
         _validate_gold_config(config)
+
+
+def _cross_batch():
+    """Two rows whose tokens end on different bytes: groups ([0, 1], [0]), ([2], [1]), ([3], [2, 3]) and ([0], [0, 1])."""
+    rows = [gold.CrossRow([1, 2, 3, 4, 5, 6, 0], 2, [1, 3, 4, 6, 6], [7, 8, 9, 1, 2, 3, 9], 2, [3, 4, 5, 6, 6]),
+            gold.CrossRow([5, 4, 3, 0], 2, [2, 2], [3, 2, 1, 5, 9], 2, [1, 2, 2])]
+    groups = [(0, [0, 1], [0]), (0, [2], [1]), (0, [3], [2, 3]), (1, [0], [0, 1])]
+    ids, lengths, labels = _batch(*((row.ids, row.cut) for row in rows))
+    padding = ((0, 0), (0, 2))  # a batch may be wider than its longest row
+    return rows, groups, (mx.pad(ids, padding), lengths, mx.pad(labels, padding, constant_values=-100))
+
+
+def _merged(probs, row, cut, ids, group, bayesian):
+    base = group[-1] if bayesian else group[0]
+    out = probs[row, cut + base - bayesian]
+    for k in group:
+        out = out if k == base else out * probs[row, cut + k - bayesian, ids[cut + k]]
+    return out
+
+
+@pytest.mark.parametrize("chunk_size", [0, 2])
+@pytest.mark.parametrize("bayesian, hybrid", [(False, False), (True, False), (False, True)])
+def test_uld_compares_sorted_probabilities_of_byte_aligned_groups(bayesian, hybrid, chunk_size):
+    student, teacher, (rows, groups, batch) = _Table(8, 0), _Table(10, 1), _cross_batch()
+    options = gold.ULDOptions(eos_token_id=0, teacher_eos_token_id=9, bayesian=bayesian,
+                              crossentropy_weight=0.3, student_temperature=2.0, distillation_weight=0.7,
+                              matched=([1, 2], [3, 0]) if hybrid else None)
+    short = gold.CrossRow([1, 2], 1, [1], [3, 4, 9], 1, [1, 1])
+    assert gold.uld_view([short], 2, options, 9).scored_rows == 1
+    view = gold.GOLDView(gold.uld_view(rows, batch[0].shape[1], options, 9, chunk_size), False)
+    other = mx.softmax(teacher(_batch(*((row.teacher_ids, 0) for row in rows))[0]), axis=-1)
+
+    def l1(a, b):
+        a, b = -mx.sort(-a), -mx.sort(-b)
+        return mx.abs(mx.concatenate([a, mx.zeros(len(b) - len(a))]) - b).sum()
+
+    def reference(logits):
+        probs, total = mx.softmax(logits / 2.0, axis=-1), 0.0
+        for row, mine, theirs in groups:
+            s = _merged(probs, row, rows[row].cut, rows[row].ids, mine, bayesian)
+            t = _merged(other, row, rows[row].teacher_cut, rows[row].teacher_ids, theirs, bayesian)
+            if hybrid:  # the JSD of the shared tokens at their vocabulary share, the L1 of the rest
+                a, b = mx.log(s[mx.array([1, 2])]), mx.log(t[mx.array([3, 0])])
+                mix = mx.logaddexp(a, b) - np.log(2)
+                jsd = 0.5 * (mx.exp(a) * (a - mix) + mx.exp(b) * (b - mix)).sum()
+                rest = l1(s[mx.array([0, 3, 4, 5, 6, 7])], t[mx.array([1, 2, 4, 5, 6, 7, 8, 9])])
+                part = 0.2 * jsd + 0.8 * rest
+            else:
+                part = l1(s, t)
+            total = total + part / (3 if row == 0 else 1) / 2
+        logs = nn.log_softmax(logits, axis=-1)
+        ce = [-logs[i, k - 1, row.ids[k]] for i, row in enumerate(rows) for k in range(row.cut, len(row.ids))]
+        return 0.7 * total + 0.3 * mx.stack(ce).mean()
+
+    loss_fn = gold.build_uld_loss_fn(options, distill.teacher_context(teacher, None), None, None, 8, 10, chunk_size)
+    _agree(loss_fn, reference, student, *batch, view)
+    assert loss_fn(student, *batch, view)[1].item() == 2  # eval_loss weighs rows, as the loss does
+
+
+def test_gold_reads_the_teachers_tokenizer_at_the_teachers_revision(monkeypatch):
+    from transformers import AutoTokenizer
+    from unsloth_zoo.mlx.trainer import MLXGOLDConfig, MLXGOLDTrainer
+
+    asked, trainer = [], object.__new__(MLXGOLDTrainer)
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda name, revision: asked.append((name, revision)) or 1 / 0)
+    trainer.args = MLXGOLDConfig(output_dir="o", use_uld_loss=True, teacher_tokenizer_name_or_path="t",
+                                 teacher_model_init_kwargs={"revision": "r"})
+    for trainer._gkd_teacher in ("t", "other"):
+        with pytest.raises(ZeroDivisionError):
+            trainer._check_distillation_tokenizers(None, 8, 8)
+    assert asked == [("t", "r"), ("t", None)]
+
+
+def test_cross_rows_share_text_and_bytes():
+    ours = _tokenizer("the café and the naïve cat sat there", 280)
+    theirs = _tokenizer("a naïve café: the cat, sat. there there there", 275)
+    row = gold.gold_row(ours, {"prompt": "the café", "completion": " naïve cat"})
+    batch, note = _batch((row.ids, row.cut)), (row.prompt, row.completion, row.ends)
+    (read,) = gold.cross_rows(batch, False, [note], ours, theirs, True)
+    assert theirs.decode(read.teacher_ids) == "the café naïve cat<eos>"
+    assert theirs.decode(read.teacher_ids[:read.teacher_cut]) == "the café"
+    (sampled,) = gold.cross_rows(batch, True, None, ours, theirs, True)  # its text comes from its ids, EOS included
+    assert sampled.teacher_ids == read.teacher_ids[:-1] + [theirs.eos_token_id] * 2
+    assert sampled.ends[:-1] == read.ends[:-1]
+    assert [e for _, group in gold.aligned_groups(read.ends, read.teacher_ends) for e in group] == list(range(len(read.teacher_ends)))
+    assert gold.cross_rows(batch, False, [None], ours, theirs, True)[0].teacher_ids == []  # a masked row
+
+
+@pytest.mark.parametrize("chunk_size", [0, 2])
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_xtoken_reads_the_teacher_through_a_projection(tmp_path, hybrid, chunk_size):
+    torch = pytest.importorskip("torch")
+    student, teacher, (rows, groups, batch) = _Table(8, 0), _Table(10, 1), _cross_batch()
+    weights = np.zeros((8, 10), np.float32)  # student 5 has no teacher token, 6 and 7 share one
+    for s, t, w in ((0, 9, 1.0), (1, 3, 0.7), (1, 4, 0.3), (2, 0, 1.0), (3, 5, 0.5), (3, 6, 0.5), (4, 1, 1.0), (6, 2, 0.8), (7, 2, 0.9)):
+        weights[s, t] = w
+    order = np.argsort(-weights, axis=1, kind="stable")[:, :2]
+    kept = np.take_along_axis(weights, order, 1)
+    path = tmp_path / "projection.pt"
+    torch.save({"indices": torch.tensor(np.where(kept > 0, order, -1)), "likelihoods": torch.tensor(kept)}, path)
+    options = gold.XTokenOptions(8, 10, 0, 9, hybrid=hybrid, temperature=2.0, dynamic_scaling=False, kl_weight=0.6,
+                                 ce_scale=0.3, uncommon_topk=2)
+    view = gold.GOLDView(gold.xtoken_view(rows, batch[0].shape[1], options, 9, chunk_size), None)
+    other = mx.softmax(teacher(_batch(*((row.teacher_ids, 0) for row in rows))[0]) / 2.0, axis=-1)
+    logs_t = mx.log(other)
+    common = [0, 1, 2, 4, 7], [9, 3, 0, 1, 2]
+
+    def reference(logits):
+        probs, total = mx.softmax(logits / 2.0, axis=-1), 0.0
+        for row, mine, theirs in groups:
+            at, there = mx.array(mine) + rows[row].cut - 1, mx.array(theirs) + rows[row].teacher_cut - 1
+            t = logs_t[row, there].mean(0)
+            if hybrid:
+                s, (a, b) = mx.log(probs[row, at]).mean(0), map(mx.array, common)
+                rest = -mx.sort(-mx.exp(s[mx.array([3, 5, 6])]))[:2], -mx.sort(-mx.exp(t[mx.array([4, 5, 6, 7, 8])]))[:2]
+                total = total + (mx.exp(t[b]) * (t[b] - s[a])).sum() + mx.abs(rest[0] - rest[1]).sum()
+            else:
+                s = probs[row, at].mean(0) @ mx.array(weights)
+                total = total + (mx.exp(t) * (t - mx.log(s / (s.sum() + 1e-10) + 1e-10))).sum()
+        logs = nn.log_softmax(logits, axis=-1)
+        ce = [-logs[i, k - 1, row.ids[k]] for i, row in enumerate(rows) for k in range(row.cut, len(row.ids))]
+        return 0.6 * 4 * total / 4 + 0.3 * mx.stack(ce).mean()
+
+    loss_fn = gold.build_xtoken_loss_fn(options, str(path), distill.teacher_context(teacher, None), None, None, chunk_size)
+    _agree(loss_fn, reference, student, *batch, view)
+    scaled = gold.build_xtoken_loss_fn(options._replace(dynamic_scaling=True), str(path),
+                                       distill.teacher_context(teacher, None), None, None)
+    loss, _, stats = scaled(student, *batch, view)
+    report = scaled._unsloth_preference_report(stats.tolist())
+    assert loss.item() == pytest.approx(2 * report["xtoken/ce_loss"], rel=1e-5) and report["xtoken/num_valid_pairs"] == 2
 
 
 def test_sft_distillation_stages_eval_like_train(monkeypatch):
@@ -562,6 +703,73 @@ def test_image_prompts_carry_earlier_tool_turns():
     turns = _trl_multimodal_messages([{"role": "user", "content": "see"}, call, {"role": "tool", "content": "a cat"}], 1)
     assert turns[0]["content"] == [{"type": "image"}, {"type": "text", "text": "see"}]
     assert turns[1] == call and turns[2] == {"role": "tool", "content": [{"type": "text", "text": "a cat"}]}
+
+
+def test_gold_image_rows_encode_the_completion_after_the_prompt(monkeypatch):
+    from PIL import Image
+
+    from unsloth_zoo.mlx.trainer import MLXGOLDConfig, MLXGOLDTrainer, MLXTrainer
+
+    seen, tokenizer = [], _tokenizer("the café and the naïve cat sat there", 280)
+    clip = [{"role": "user", "content": [{"type": "audio", "audio": "a"}]}]
+    asked = {"role": "user", "content": [{"type": "image", "image": Image.new("RGB", (8, 8))}, {"type": "text", "text": "what"}]}
+    for media in ({"audio": "a"}, {"video": "a"}, {"prompt": clip}, {"completion": [asked]}, {"image_url": "a"}, {"prompt": [{"value": asked["content"]}]}):
+        with pytest.raises((NotImplementedError, ValueError), match="media in completions|not read there"):
+            gold.row_images({"prompt": "a", **media})
+    images = SimpleNamespace(
+        tokenizer=tokenizer, render=lambda row, prompt, completion: (f"<{len(row['images'])}>the", "a:" + completion[0]["content"]),
+        encode=lambda text, held: seen.append(held) or SimpleNamespace(ids=(1, 2, 3)))
+    gold.image_gold_row(images, {"images": [], "messages": [asked, {"role": "assistant", "content": "naïve cat"}]})
+    assert seen == [(asked["content"][0]["image"],)]  # an image inside the messages is read
+    vars(text := object.__new__(MLXGOLDTrainer)).update(_image_prompts=None)
+    turn, staged = [{"role": "user", "content": "the cat"}], {}
+    with monkeypatch.context() as patched, pytest.raises(ZeroDivisionError):
+        patched.setattr(MLXTrainer, "__init__", lambda self, _model, _tokenizer, *rows, **_: staged.update(zip(("train", "eval"), rows)) or 1 / 0)
+        MLXGOLDTrainer(None, tokenizer, *[[{"prompt": turn, "completion": []}]] * 2, args=MLXGOLDConfig(output_dir="o", lmbda=1.0))
+    ((train,), (held,)) = staged.values()
+    assert tokenizer.decode(train["input_ids"]) == "u:the cat<eos>a:<eos>" and train["labels"][-2] == -100  # sampled from its end
+    assert set(held["labels"]) == {-100}  # an evaluation row is not, and has nothing to score
+    for crosses in (False, True):  # its note rides on the marker
+        text.args, text._row_notes, text._gold_cross = MLXGOLDConfig(output_dir="o", lmbda=0.5, use_uld_loss=crosses), distill.RowNotes(), None
+        text.tokenizer, text._recorded_sampler = tokenizer, lambda sampler, mode: sampler
+        (open_row,) = text._distillation_dataset([{"prompt": turn, "completion": []}], tokenizer, text.args)
+        ids, labels = mx.array([open_row["input_ids"]]), mx.array([open_row["labels"]])
+        start = len(tokenizer.encode("u:the cat<eos>a:", add_special_tokens=False))
+        for drawn in (True, False):  # sampled from its end; an off-policy step has nothing to score
+            seen = []
+            hook = text._distillation_batch_hook(lambda batch, *_: seen.append(np.array(batch[2])) or (batch, drawn), None)
+            got = np.array(hook((ids, mx.array([[0, ids.shape[1]]]), labels), 0)[0][2])
+            assert np.flatnonzero(seen[0][0] != -100).tolist() == [start] and (got == -100).all() == (not drawn)
+    text._recorded_sampler, text._notes_rows = lambda *_: None, lambda args: False
+    assert text._distillation_batch_hook(None, None, "eval")((ids, mx.array([[0, 2]]), None), 0)[0][2] is None  # ids without labels
+    row = {"prompt": [], "images": ["a", "b"], "completion": [{"role": "assistant", "content": "naïve cat"}]}
+    got = gold.image_gold_row(images, row)
+    assert (got.ids[:3], got.cut, got.prompt, got.completion) == ([1, 2, 3], 3, "<2>the", "naïve cat")
+    assert tokenizer.decode(got.ids[3:]) == "a:naïve cat" and got.ends[-1] == len("a:naïve cat".encode())
+    short = gold.image_gold_row(images, row, 5)
+    assert short.ids == got.ids[:5] and short.completion == tokenizer.decode(got.ids[3:5])
+    slow = SimpleNamespace(encode=tokenizer.encode, convert_ids_to_tokens=tokenizer.convert_ids_to_tokens)  # as ERNIE 4.5 VL's
+    assert gold.image_gold_row(SimpleNamespace(**{**vars(images), "tokenizer": slow}), row).ids == got.ids
+    with pytest.raises(ValueError, match="leaves no completion"):
+        gold.image_gold_row(images, row, 3)
+    unanswered = SimpleNamespace(tokenizer=tokenizer, render=lambda *_: ("the", ""), encode=images.encode)
+    bare = gold.image_gold_row(unanswered, {**row, "completion": []}, 9)
+    assert (bare.cut, bare.ids) == (3, [1, 2, 3])  # nothing to score, as TRL
+    vars(vision := object.__new__(MLXGOLDTrainer)).update(_image_prompts=unanswered, _row_notes=distill.RowNotes())
+    for vision._stages_eval_rows in (False, True):  # an on-policy training row is still sampled over
+        (kept,) = vision._distillation_dataset([{"prompt": "the", "completion": ""}], tokenizer, MLXGOLDConfig(output_dir="o", lmbda=1.0))
+        assert sum(label != -100 for label in kept["labels"]) == (not vision._stages_eval_rows)
+
+
+def test_gold_refuses_a_vision_teacher_that_cannot_read_images(monkeypatch):
+    from unsloth_zoo.mlx import trainer as module
+
+    trainer, teacher = object.__new__(module.MLXGOLDTrainer), SimpleNamespace(_is_vlm_model=True)
+    trainer.args, trainer._image_prompts = module.MLXGOLDConfig(output_dir="o", use_uld_loss=True), object()
+    monkeypatch.setattr(module.MLXDistillationTrainer, "_resolve_distillation_teacher", lambda self, _: (
+        setattr(self, "_gold_cross", SimpleNamespace(processor=None)), (teacher, None, 8, "t"))[1])
+    with pytest.raises(ValueError, match="came without its processor"):
+        trainer._resolve_distillation_teacher(None)
 
 
 def test_gold_vision_rollouts_start_where_trl_starts_them(monkeypatch):

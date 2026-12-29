@@ -232,3 +232,34 @@ def test_gold_trains_on_and_off_policy(tmp_path, monkeypatch, options, metrics):
     assert logged & {"on_policy_loss", "off_policy_loss"} == metrics
     assert (len(plans), windows) == ((0, [1]) if stream else (copies > 1, []))
     assert all(ids[0].tolist() == ids[1].tolist() for plan in plans for ids, *_ in plan.materialize_all())
+
+
+def _teacher(vocab=290, size=270):
+    teacher = _perturb(_lora_llama(vocab=vocab), seed=2)
+    teacher._tokenizer = _tokenizer(_CORPUS, size)  # which, at 270, spells the rows with other tokens than the student's
+    return teacher
+
+
+@pytest.mark.parametrize("options, metrics", [
+    ({"lmbda": 1.0}, {"on_policy_loss"}),
+    ({"lmbda": 0.0, "uld_use_hybrid_loss": True, "gradient_accumulation_steps": 2}, {"off_policy_loss", "matched_loss"}),
+    ({"lmbda": 0.0, "streaming": True}, {"off_policy_loss"}),
+])
+def test_gold_trains_on_a_teacher_with_its_own_tokenizer(tmp_path, monkeypatch, options, metrics):
+    from unsloth_zoo.mlx import trainer as module
+    seen, plan, stream = [], module._create_ordered_text_plan, module.iterate_training_batches
+    monkeypatch.setattr(module, "_create_ordered_text_plan", lambda **kw: seen.append(kw["length_sorted_windows"]) or plan(**kw))
+    monkeypatch.setattr(module, "iterate_training_batches", lambda **kw: seen.append(kw["dataset_order"]) or stream(**kw))
+    rows = type("Stream", (), {"__iter__": lambda self: iter(_ROWS)})() if "streaming" in options else _ROWS
+    logged, _ = _policy_run(tmp_path, "GOLD", _teacher(), rows, use_uld_loss=True, **options)
+    assert metrics <= logged and seen == ["sequential" if "streaming" in options else False]  # batches stay as drawn
+
+
+@pytest.mark.parametrize("options", [{}, {"use_uld_loss": True, "use_extended_uld": True}])
+def test_gold_off_policy_steps_skip_unanswered_rows(tmp_path, options):
+    turns = _ROWS[0]["messages"]
+    rows = [{"prompt": turns[:1], "completion": turns[1:]}, {"prompt": turns[:1], "completion": []}]
+    _, trainer = _policy_run(tmp_path, "GOLD", _teacher() if options else "base", rows, lmbda=1e-9,  # never drawn, but could be
+                             per_device_train_batch_size=1, dataset_order="sequential", **options)
+    losses = [entry["loss"] for entry in trainer.state.log_history if "loss" in entry]
+    assert losses[0] > 0 == losses[1]

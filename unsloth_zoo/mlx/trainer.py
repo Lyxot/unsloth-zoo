@@ -2202,6 +2202,7 @@ class MLXGOLDConfig(MLXTrainingConfig):
     max_completion_length: int = field(default=128, kw_only=True)
     teacher_model_revision: str | None = field(default=None, kw_only=True)
     teacher_model_init_kwargs: dict | str | None = field(default=None, kw_only=True)
+    teacher_tokenizer_name_or_path: str | None = field(default=None, kw_only=True)
     disable_dropout: bool = field(default=True, kw_only=True)
     seq_kd: bool = field(default=False, kw_only=True)
     use_privileged_context: bool = field(default=False, kw_only=True)
@@ -2209,6 +2210,26 @@ class MLXGOLDConfig(MLXTrainingConfig):
     privileged_context_column: str = field(default="privileged_context", kw_only=True)
     num_generations: int = field(default=1, kw_only=True)
     generation_batch_size: int | None = field(default=None, kw_only=True)
+    use_uld_loss: bool = field(default=False, kw_only=True)
+    uld_token_merge_strategy: str = field(default="observed", kw_only=True)
+    use_extended_uld: bool = field(default=True, kw_only=True)
+    uld_use_hybrid_loss: bool = field(default=False, kw_only=True)
+    uld_hybrid_matched_weight: float | None = field(default=None, kw_only=True)
+    uld_hybrid_unmatched_weight: float | None = field(default=None, kw_only=True)
+    uld_crossentropy_weight: float = field(default=0.0, kw_only=True)
+    uld_distillation_weight: float = field(default=1.0, kw_only=True)
+    uld_student_temperature: float = field(default=1.0, kw_only=True)
+    uld_teacher_temperature: float = field(default=1.0, kw_only=True)
+    uld_skip_student_eos: bool = field(default=True, kw_only=True)
+    uld_skip_teacher_eos: bool = field(default=True, kw_only=True)
+    xtoken_loss_type: str = field(default="none", kw_only=True)
+    xtoken_projection_matrix_path: str | None = field(default=None, kw_only=True)
+    xtoken_temperature: float = field(default=1.0, kw_only=True)
+    xtoken_dynamic_scaling: bool = field(default=True, kw_only=True)
+    xtoken_uncommon_topk: int = field(default=8192, kw_only=True)
+    xtoken_vocab_topk: int = field(default=8192, kw_only=True)
+    xtoken_kl_weight: float = field(default=1.0, kw_only=True)
+    xtoken_ce_scale: float = field(default=0.1, kw_only=True)
     truncation_mode: str = field(default="keep_start", kw_only=True)
     use_vllm: bool = field(default=False, kw_only=True)
     vllm_mode: str = field(default="colocate", kw_only=True)
@@ -11187,16 +11208,54 @@ def _validate_mixed_policy_config(args):
 def _validate_gold_config(args):
     """GOLDConfig's own checks, in TRL's words."""
     _validate_mixed_policy_config(args)
+    if args.seq_kd and _gold_crosses(args):
+        raise ValueError("Unsloth: GOLD seq_kd requires a shared tokenizer for the teacher's rollouts.")
     if args.use_privileged_context:
         for broken, message in (
             (args.lmbda > 0, "requires `lmbda=0` (off-policy training only)."),
             (args.seq_kd, "cannot be combined with `seq_kd=True`."),
+            (args.use_uld_loss, "cannot be combined with `use_uld_loss=True`."),
+            (args.xtoken_loss_type != "none", "cannot be combined with X-Token KD."),
             (args.packing, "does not support packing."),
         ):
             if broken:
                 raise ValueError(f"`use_privileged_context=True` {message}")
         if args.teacher_prompt_template is not None and "{prompt}" not in args.teacher_prompt_template:
             raise ValueError("`teacher_prompt_template` must contain the `{prompt}` placeholder.")
+    if args.use_uld_loss:
+        for name in ("uld_crossentropy_weight", "uld_distillation_weight"):
+            if getattr(args, name) < 0:
+                raise ValueError(f"{name} must be non-negative.")
+        for name in ("uld_student_temperature", "uld_teacher_temperature"):
+            if getattr(args, name) <= 0:
+                raise ValueError(f"{name} must be positive.")
+        if args.uld_token_merge_strategy not in ("observed", "bayesian"):
+            raise ValueError(
+                f'uld_token_merge_strategy must be either "observed" or "bayesian", got "{args.uld_token_merge_strategy}".')
+        weights = (args.uld_hybrid_matched_weight, args.uld_hybrid_unmatched_weight)
+        if args.uld_use_hybrid_loss and ((weights[0] is None) != (weights[1] is None) or min(w or 0 for w in weights) < 0):
+            raise ValueError(
+                "uld_hybrid_matched_weight and uld_hybrid_unmatched_weight must both be None (for adaptive weighting) or "
+                f"both be non-negative. Got {weights[0]} and {weights[1]}."
+            )
+    if args.xtoken_loss_type not in ("none", "p_kl", "h_kl"):
+        raise ValueError(f"xtoken_loss_type must be one of ('none', 'p_kl', 'h_kl'), got '{args.xtoken_loss_type}'.")
+    if args.xtoken_loss_type != "none":
+        for broken, message in (
+            (args.use_uld_loss, "`xtoken_loss_type` and `use_uld_loss` are mutually exclusive — use one cross-tokenizer KD "
+                                "approach at a time."),
+            (args.lmbda != 0, "X-Token KD is off-policy only: set lmbda=0.0 when xtoken_loss_type != 'none'. Got "
+                              f"lmbda={args.lmbda}."),
+            (args.xtoken_projection_matrix_path is None,
+             "xtoken_projection_matrix_path must be set when xtoken_loss_type != 'none'."),
+            (args.xtoken_temperature <= 0, "xtoken_temperature must be positive."),
+            *((getattr(args, name) < 0, f"{name} must be non-negative.") for name in (
+                "xtoken_kl_weight", "xtoken_ce_scale", "xtoken_uncommon_topk", "xtoken_vocab_topk")),
+        ):
+            if broken:
+                raise ValueError(message)
+    if args.packing and _gold_crosses(args):
+        raise ValueError("Packing is not supported with cross-tokenizer KD: tokens are aligned per example.")
 
 
 def _vllm_top_k(args):
@@ -11204,6 +11263,12 @@ def _vllm_top_k(args):
 
 
 class MLXGOLDTrainer(MLXDistillationTrainer):
+    """TRL's GOLDTrainer: on lmbda of micro-batches the student samples from the last max_length -
+    max_completion_length tokens of each prompt; with use_privileged_context the teacher reads each row's privileged
+    prompt before the completion instead of the student's. With use_uld_loss the teacher keeps its own tokenizer: it
+    reads the row's text, and TRL's ULD loss compares the two models over the bytes their tokens share; xtoken_loss_type
+    does so through a projection between the two vocabularies."""
+
     _takes_formatting = False
     config_class = MLXGOLDConfig
     _resizes_teacher = property(lambda self: not _gold_crosses(self.args))
@@ -11322,7 +11387,9 @@ class MLXGOLDTrainer(MLXDistillationTrainer):
             if mode == "train" and not sampled and not noted:
                 return batch, False
             view = None
-            if self.args.use_privileged_context:
+            if cross is not None:
+                view = cross.view(batch, sampled, notes, rows, images)
+            elif self.args.use_privileged_context:
                 view = privileged_view(batch, notes, fill)
             vision = None if images is None else self._vision_batch(None if cross else teacher, batch, images)
             student = sampled and samples_at(self.args.lmbda, int(self.args.seed or 0), visit)
@@ -11330,14 +11397,43 @@ class MLXGOLDTrainer(MLXDistillationTrainer):
 
         return hook
 
+    def _check_distillation_tokenizers(self, teacher_tokenizer, student_vocab, teacher_vocab):
+        from .gold import CrossTokenizer
+
+        args = self.args
+        if not _gold_crosses(args):
+            return super()._check_distillation_tokenizers(teacher_tokenizer, student_vocab, teacher_vocab)
+        name = args.teacher_tokenizer_name_or_path
+        if name is not None and not _looks_like_processor(teacher_tokenizer):  # a vision teacher reads its own
+            from transformers import AutoTokenizer
+
+            teacher_tokenizer = AutoTokenizer.from_pretrained(
+                name, revision=self._distillation_teacher_load_kwargs()["revision"] if name == self._gkd_teacher else None)
+        if teacher_tokenizer is None:
+            raise ValueError("`teacher_tokenizer_name_or_path` must be set when using ULD or X-Token with a pre-instantiated teacher model.")
+        self._gold_cross = CrossTokenizer(
+            args, self.tokenizer, _get_processor_tokenizer(teacher_tokenizer), student_vocab, teacher_vocab)
+        if _looks_like_processor(teacher_tokenizer):
+            self._gold_cross.processor = teacher_tokenizer
+
     def _resolve_distillation_teacher(self, model):
         self._gold_cross = None
         resolved = super()._resolve_distillation_teacher(model)
+        if self._gold_cross is None and _gold_crosses(self.args):  # "base" reads the student's own tokens
+            reader = self.tokenizer if self._image_prompts is None else self._image_prompts.processor
+            self._check_distillation_tokenizers(reader, resolved[2], resolved[2])
+        cross, sees = self._gold_cross, resolved[0] is not None and _is_vlm_model(resolved[0])
+        if sees and self._image_prompts is not None and cross is not None and cross.processor is None:
+            raise ValueError("Unsloth: this vision teacher came without its processor, so it would not see the images. Pass "
+                             "teacher_model as a path, or load it with FastVisionModel.from_pretrained.")
         return resolved
 
     def _build_distillation_loss(self, teacher, spec, **options):
         from .gold import build_gold_loss_fn
 
+        if self._gold_cross is not None:
+            self._gold_cross.config = getattr(teacher or self.model, "_config", None) or {}
+            return self._gold_cross.loss(teacher, spec, **options)
         return build_gold_loss_fn(super()._build_distillation_loss(teacher, spec, **options))
 
 
