@@ -1030,7 +1030,6 @@ def _apply_peft_config(model, peft_config, train_embeddings=False, merge_existin
     flags, selected = {}, None
     if utils._is_vlm_model(model):
         prepare_backbone(model)
-        target, flags, selected = _media_targets(model, target)
     elif isinstance(target, str) and target != "all-linear":
         target = _pattern_targets(model, target)
     existing = list(iter_mlx_lora_modules(model))
@@ -1047,6 +1046,8 @@ def _apply_peft_config(model, peft_config, train_embeddings=False, merge_existin
         # TRL trains a cloned template's new token rows; MLX trains the embedding they live in.
         keep.append("embed_tokens")
     try:
+        if utils._is_vlm_model(model):
+            target, flags, selected = _media_targets(model, target)
         adapted = FastMLXModel.get_peft_model(
             model, r=peft_config.r, lora_alpha=peft_config.lora_alpha, lora_dropout=peft_config.lora_dropout,
             target_modules=sorted(target) if isinstance(target, (set, frozenset)) else target,
@@ -1743,11 +1744,70 @@ def _response_positions(prompt_lengths, response_width):
     return starts + mx.arange(response_width, dtype=mx.int32)[None, :]
 
 
-def _response_logprobs(policy, ids, positions, responses, temperature, with_entropy=False):
-    from .utils import _model_logits
+@dataclass
+class _MediaPrompt:
+    ids: list
+    inputs: dict
 
-    logits = _model_logits(policy(ids))
-    logits = logits[mx.arange(ids.shape[0])[:, None], positions].astype(mx.float32) / (temperature + 1e-7)
+    def generation_inputs(self):
+        fields = {k: v for k, v in self.inputs.items() if k not in ("input_ids", "attention_mask", "labels")
+                  and not k.startswith("_unsloth_")}
+        timing = self.inputs.get("_unsloth_second_per_grid_ts")
+        if timing is not None:
+            fields["second_per_grid_ts"] = timing
+        return fields
+
+
+def _tokens(prompt):
+    return prompt.ids if isinstance(prompt, _MediaPrompt) else prompt
+
+
+def _query_tokens(prompt):
+    # Phi-3 Vision represents image patches with negative IDs outside the text vocabulary.
+    return [token for token in _tokens(prompt) if token >= 0]
+
+
+def _processor(model):
+    # RewardTrainer may have trained with a processor supplied separately from the base.
+    return getattr(model, "_tokenizer", None) or getattr(model, "_processor", None)
+
+
+def _rollout_inputs(prompts, ids, policy):
+    if not any(isinstance(p, _MediaPrompt) for p in prompts):
+        return None
+    from .preference import _VLM_TOKEN_SPAN_KEYS, _follows_prompt_layout
+
+    rows = []
+    for i, prompt in enumerate(prompts):
+        inputs = prompt.inputs if isinstance(prompt, _MediaPrompt) else {}
+        for key, value in inputs.items():
+            if key in ("input_ids", "attention_mask", "labels") or key.startswith("_unsloth_"):
+                continue
+            # with_tokens continues positions, and absolute bounds in the unchanged prefix stay valid.
+            if key == "position_ids" or key in utils._VLM_RELOCATABLE_SIDECAR_KEYS or key in _VLM_TOKEN_SPAN_KEYS:
+                continue
+            if _follows_prompt_layout(key, value, inputs["input_ids"].shape):
+                raise NotImplementedError(f"Unsloth MLX PPO: cannot extend prompt-aligned {key} over responses.")
+        rows.append(with_tokens(inputs, ids[i:i + 1], policy.config))
+    return rows
+
+
+def _response_logprobs(policy, ids, positions, responses, temperature, with_entropy=False, media=None):
+    from .preference import _preference_logits
+
+    if media is None:
+        if utils._is_vlm_model(policy):
+            logits = _preference_logits(policy, with_tokens(None, ids, policy.config))
+        else:
+            logits = utils._model_logits(policy(ids))
+        logits = logits[mx.arange(ids.shape[0])[:, None], positions]
+    else:
+        parts = []
+        for i, row in enumerate(media):
+            with audio_merge(policy, row):
+                parts.append(_preference_logits(policy, row)[0, positions[i]])
+        logits = mx.stack(parts)
+    logits = logits.astype(mx.float32) / (temperature + 1e-7)
     logprobs = nn.log_softmax(logits, axis=-1)
     taken = mx.take_along_axis(logprobs, responses[..., None], axis=-1)[..., 0]
     if not with_entropy:
@@ -1756,9 +1816,18 @@ def _response_logprobs(policy, ids, positions, responses, temperature, with_entr
     return taken, entropy
 
 
-def _token_values(value_model, ids, positions):
+def _token_values(value_model, ids, positions, media=None):
+    if media is not None:
+        return mx.stack([value_model.token_scores(row)[0, positions[i], 0] for i, row in enumerate(media)])
     scores = value_model.token_scores(ids)[..., 0]
     return scores[mx.arange(ids.shape[0])[:, None], positions]
+
+
+def _scores(reward, ids, indices, media):
+    if media is None:
+        return reward(ids, indices)[:, 0]
+    return mx.concatenate([reward(dict(row, input_ids=ids[i:i + 1]), indices[i:i + 1])[:, 0]
+                           for i, row in enumerate(media)])
 
 
 def _first_true(mask):
@@ -1780,7 +1849,8 @@ class MLXPPOTrainer:
     """TRL's PPOTrainer on MLX, with its arguments: the policy `model` (LoRA or full), an optional `ref_model`
     (adapters-off policy, else the starting weights, when None), a frozen `reward_model` and a trained `value_model`,
     both `MLXRewardModel`s (`load_reward_model` reads a saved one), and prompts in `train_dataset`
-    as ``input_ids`` (or a ``prompt`` text or message list, rendered with the generation prompt).
+    as ``input_ids`` or a ``prompt`` text or message list. Media prompts need compatible multimodal models
+    and the policy processor. Supply media in the messages or in image, video and audio columns.
 
     Each update samples ``per_device_train_batch_size * gradient_accumulation_steps`` responses, then trains
     ``num_ppo_epochs`` passes over them in ``num_mini_batches`` mini-batches, stepping every
@@ -1832,6 +1902,9 @@ class MLXPPOTrainer:
         if peft_config is not None:
             model = _apply_peft_config(model, peft_config, merge_existing=True)
         self.policy = _absolute_base(model)
+        if utils._is_vlm_model(model):
+            prepare_backbone(model)
+            utils.freeze_audio_modules(model)
         # TRL's default collator only pads, which batching here does; another one's input_ids are the prompts.
         self.data_collator = None if type(data_collator).__name__ in ("NoneType", "DataCollatorWithPadding") else data_collator
         self.reward_model = _as_reward_model(reward_model, "reward_model")
@@ -1853,8 +1926,9 @@ class MLXPPOTrainer:
             ref_adapter_name=args.ref_adapter_name, model_adapter_name=args.model_adapter_name,
             objective_name="PPO",
         )
-        rows = list(train_dataset)
-        self.train_dataset = [self._prompt_ids(row) for row in rows] if self.data_collator is None else rows
+        self._media_checked = False
+        self._checked_components = set()
+        self.train_dataset = [self._prepare_prompt(row) for row in train_dataset]
         self.eval_dataset = eval_dataset
 
         args.local_batch_size = args.per_device_train_batch_size * max(1, args.gradient_accumulation_steps)
@@ -1890,6 +1964,63 @@ class MLXPPOTrainer:
     def _default_callback_eval_strategy(self):
         return "no"
 
+    def _prepare_prompt(self, row):
+        if not has_media(row):
+            return self._prompt_ids(row) if self.data_collator is None else row
+        if "input_ids" in row or row.get("prompt") is None or self.data_collator is not None:
+            raise ValueError("Unsloth MLX PPO: use raw media prompts and the built-in collator, without input_ids.")
+        if not self._media_checked:
+            self._check_media_models()
+            self._media_checked = True
+        return row
+
+    def _media_models(self):
+        return (("policy", self.policy), ("value_model", self.value_model.model),
+                ("reward_model", self.reward_model.model), ("ref_model", self.reference.model))
+
+    def _check_media_models(self):
+        config = None
+        for role, model in self._media_models():
+            if model is None:
+                continue
+            if not utils._is_vlm_model(model):
+                raise ValueError(f"Unsloth MLX PPO: {role} must be multimodal for media prompts.")
+            utils.refuse_released_vision(model, "PPO media prompts")
+            current = utils._get_model_config(model)
+            if config is None:
+                config = current
+            for name in ("model_type", "image_token_id", "video_token_id", "audio_token_id", "image_token_index",
+                         "video_token_index", "audio_token_index", "vision_start_token_id"):
+                if config.get(name) != current.get(name):
+                    raise ValueError(f"Unsloth MLX PPO: {role} and policy have incompatible {name} for media prompts.")
+            processor = _processor(model)
+            if processor is not None and _hf_tokenizer(processor).get_vocab() != self.tokenizer.get_vocab():
+                raise ValueError(f"Unsloth MLX PPO: {role} needs the policy vocabulary for media prompts.")
+
+    def _check_components(self, inputs):
+        needed = set()
+        if utils._vlm_batch_carries_audio(inputs):
+            needed.add("feature_extractor")
+        if inputs.get("pixel_values") is not None:
+            needed.add("image_processor")
+        if inputs.get("pixel_values_videos") is not None or inputs.get("video_grid_thw") is not None:
+            needed.add("video_processor")
+        for name in needed - self._checked_components:
+            expected = getattr(self.processing_class, name, None)
+            for role, model in self._media_models():
+                if model is None:
+                    continue
+                if name == "feature_extractor" and not utils._model_carries_audio_modules(model):
+                    raise ValueError(f"Unsloth MLX PPO: {role} needs an audio tower for audio prompts.")
+                actual = getattr(_processor(model), name, None)
+                if actual is None or actual is expected:
+                    continue
+                for key in ("size", "patch_size", "merge_size", "temporal_patch_size", "min_pixels", "max_pixels",
+                            "image_mean", "image_std", "do_normalize", "rescale_factor", "sampling_rate", "hop_length"):
+                    if not np.array_equal(getattr(expected, key, None), getattr(actual, key, None)):
+                        raise ValueError(f"Unsloth MLX PPO: {role} has incompatible {name}.{key} for policy inputs.")
+            self._checked_components.add(name)
+
     def _prompt_ids(self, row):
         if "input_ids" in row:
             # TRL masks PAD anywhere in tokenized prompts; ones tokenized below keep EOS delimiters when PAD is EOS.
@@ -1912,9 +2043,21 @@ class MLXPPOTrainer:
 
     def _collate(self, rows):
         """Prompt ids of `rows`, through the data collator when one is set: its input_ids less PAD, which TRL masks."""
+        rows = [row if isinstance(row, list) else self._prepare_prompt(row) for row in rows]
         if self.data_collator is None:
-            return [row if isinstance(row, list) else self._prompt_ids(row) for row in rows]
-        ids = self.data_collator([dict(row) for row in rows])["input_ids"]
+            prompts = []
+            for row in rows:
+                if isinstance(row, list):
+                    prompts.append(row)
+                else:
+                    inputs = encode_media(row, self.processing_class, self.policy)
+                    self._check_components(inputs)
+                    prompts.append(_MediaPrompt(inputs["input_ids"][0].tolist(), inputs))
+            return prompts
+        batch = self.data_collator([dict(row) for row in rows])
+        if has_media(batch):
+            raise ValueError("Unsloth MLX PPO: custom collators cannot supply media with tokenized prompts.")
+        ids = batch["input_ids"]
         ids = np.asarray(ids.detach().cpu() if hasattr(ids, "detach") else ids)
         return [[int(token) for token in row if int(token) != self.pad_token_id] for row in ids]
 
@@ -1935,7 +2078,7 @@ class MLXPPOTrainer:
         args, table = self.args, {"query": [], "model response": [], "score": []}
         rows, size = list(self.eval_dataset or ()), args.per_device_eval_batch_size or args.per_device_train_batch_size
         was_training = self.policy.training
-        for start in range(0, len(rows) - size + 1, size):
+        for start in range(0, len(rows), size):
             prompts = self._collate(rows[start:start + size])
             self.policy.eval()
             try:
@@ -1944,13 +2087,16 @@ class MLXPPOTrainer:
                 self.policy.train(was_training)
             ids, responses, positions = self._pad(prompts, responses)
             processed, lengths = self._postprocess(responses)
-            scores = self.reward_model(_scatter_rows(ids, positions + 1, processed), positions[:, 0] + 1 + lengths)[:, 0]
-            table["query"] += self.tokenizer.batch_decode(prompts, skip_special_tokens=True)
+            scores = _scores(self.reward_model, _scatter_rows(ids, positions + 1, processed),
+                             positions[:, 0] + 1 + lengths, _rollout_inputs(prompts, ids, self.policy))
+            queries = [_query_tokens(p) for p in prompts]
+            table["query"] += self.tokenizer.batch_decode(queries, skip_special_tokens=True)
             table["model response"] += self.tokenizer.batch_decode(np.array(processed).tolist())
             table["score"] += np.array(scores.astype(mx.float32)).tolist()
             if sampling:
                 # accelerate leaves TRL's eval dataloader active after this break, until the next training pass.
-                self._eval_loader_ended = len(rows) < 2 * size
+                if len(rows) >= size:
+                    self._eval_loader_ended = len(rows) < 2 * size
                 break
         for query, response, score in list(zip(*table.values()))[:5]:
             print(f"{score:+.4f} | {query!r} -> {response!r}")
@@ -1970,7 +2116,8 @@ class MLXPPOTrainer:
         stop = () if self.stop_token_id is None else (int(self.stop_token_id),)
         requests = [
             GenerationRequest(
-                prompt_token_ids=prompt, max_tokens=args.response_length,
+                prompt_token_ids=_tokens(prompt), max_tokens=args.response_length,
+                vision_inputs=prompt.generation_inputs() if isinstance(prompt, _MediaPrompt) else None,
                 sampling=SamplingParams(
                     temperature=(args.temperature if temperature is None else temperature) + 1e-7,
                     seed=args.seed * 100003 + update * 4099 + row,
@@ -1979,14 +2126,18 @@ class MLXPPOTrainer:
             for row, prompt in enumerate(prompts)
         ]
         width = max(1, min(len(prompts), args.local_rollout_forward_batch_size))
+        if any(request.vision_inputs is not None for request in requests):
+            width = 1
         defaults = GenerationDefaults(
             max_tokens=args.response_length, stop_token_ids=stop, token_ids_only=True,
             prefill_batch_size=width, completion_batch_size=width,
         )
         # Chunked as TRL's rollout: mlx-lm can merge finished prefills past completion_batch_size.
         with _training_patches_paused():
-            results = [result for start in range(0, len(requests), width)
-                       for result in generate_batch(self.policy, self.processing_class, requests[start:start + width], defaults=defaults)]
+            results = []
+            for start in range(0, len(requests), width):
+                with audio_merge(self.policy, requests[start].vision_inputs or {}):
+                    results.extend(generate_batch(self.policy, self.processing_class, requests[start:start + width], defaults=defaults))
         responses = []
         for result in results:
             ids = [int(token) for token in result.token_ids]
@@ -1997,6 +2148,7 @@ class MLXPPOTrainer:
         return responses
 
     def _pad(self, prompts, responses):
+        prompts = [_tokens(p) for p in prompts]
         width = max(len(response) for response in responses)
         responses = [response + [self.pad_token_id] * (width - len(response)) for response in responses]
         rows = [prompt + response for prompt, response in zip(prompts, responses)]
@@ -2016,6 +2168,7 @@ class MLXPPOTrainer:
         responses = self._generate(prompts, update)
         ids, responses, positions = self._pad(prompts, responses)
         rows = ids.shape[0]
+        media = _rollout_inputs(prompts, ids, self.policy)
         chunk = max(1, args.local_rollout_forward_batch_size)
         logprobs, ref_logprobs, values, scores = [], [], [], []
         processed, sequence_lengths = self._postprocess(responses)
@@ -2025,11 +2178,12 @@ class MLXPPOTrainer:
         processed_ids = _scatter_rows(processed_ids, response_slots, processed)
         for start in range(0, rows, chunk):
             part = slice(start, start + chunk)
-            logprob, _ = _response_logprobs(self.policy, ids[part], positions[part], responses[part], args.temperature)
+            inputs = None if media is None else media[part]
+            logprob, _ = _response_logprobs(self.policy, ids[part], positions[part], responses[part], args.temperature, media=inputs)
             with self.reference.activate(self.policy) as reference:
-                ref_logprob, _ = _response_logprobs(reference, ids[part], positions[part], responses[part], args.temperature)
-            value = _token_values(self.value_model, ids[part], positions[part])
-            score = self.reward_model(processed_ids[part], prompt_lengths[part] + sequence_lengths[part])[:, 0]
+                ref_logprob, _ = _response_logprobs(reference, ids[part], positions[part], responses[part], args.temperature, media=inputs)
+            value = _token_values(self.value_model, ids[part], positions[part], inputs)
+            score = _scores(self.reward_model, processed_ids[part], prompt_lengths[part] + sequence_lengths[part], inputs)
             mx.eval(logprob, ref_logprob, value, score)
             logprobs.append(logprob)
             ref_logprobs.append(ref_logprob)
@@ -2059,16 +2213,17 @@ class MLXPPOTrainer:
         return types.SimpleNamespace(
             ids=ids, responses=responses, positions=positions, logprobs=logprobs, values=values,
             advantages=advantages, returns=returns, padding_mask=padding_mask, padding_mask_p1=padding_mask_p1,
-            scores=scores, kl=kl, non_score_reward=non_score_reward,
+            scores=scores, kl=kl, non_score_reward=non_score_reward, media=media,
         )
 
     def _loss(self, container, batch):
         args = self.args
         new_logprobs, entropy = _response_logprobs(
             container.policy, batch.ids, batch.positions, batch.responses, args.temperature, with_entropy=True,
+            media=batch.media,
         )
         new_logprobs = mx.where(batch.padding_mask, INVALID_LOGPROB, new_logprobs)
-        vpred = mx.where(batch.padding_mask_p1, 0.0, _token_values(container.value_model, batch.ids, batch.positions))
+        vpred = mx.where(batch.padding_mask_p1, 0.0, _token_values(container.value_model, batch.ids, batch.positions, batch.media))
         loss, stats = ppo_losses(
             new_logprobs, batch.logprobs, batch.advantages, vpred, batch.values, batch.returns,
             mx.logical_not(batch.padding_mask), mx.logical_not(batch.padding_mask_p1), args,
@@ -2161,12 +2316,14 @@ class MLXPPOTrainer:
                 for mini_index, mini_start in enumerate(range(0, args.local_batch_size, args.local_mini_batch_size)):
                     mini = order[mini_start:mini_start + args.local_mini_batch_size]
                     for micro_index, micro_start in enumerate(range(0, len(mini), args.per_device_train_batch_size)):
-                        index = mx.array(mini[micro_start:micro_start + args.per_device_train_batch_size])
+                        selected = mini[micro_start:micro_start + args.per_device_train_batch_size]
+                        index = mx.array(selected)
                         batch = types.SimpleNamespace(**{
                             name: getattr(rollout, name)[index]
                             for name in ("ids", "responses", "positions", "logprobs", "values", "advantages",
                                          "returns", "padding_mask", "padding_mask_p1")
                         })
+                        batch.media = None if rollout.media is None else [rollout.media[i] for i in selected]
                         (_, stat), grads = step(self.model, batch)
                         accumulated = grads if accumulated is None else tree_map(mx.add, accumulated, grads)
                         mx.eval(accumulated, stat)

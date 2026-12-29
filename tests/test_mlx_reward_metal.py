@@ -935,3 +935,65 @@ def test_value_model_cannot_share_the_reward_model(tmp_path):
     reward_model = MLXRewardModel(_decoder(lora = False), pad_token_id = PAD)
     with pytest.raises(ValueError, match = "share a model"):
         reward.MLXPPOTrainer(reward.MLXPPOConfig(output_dir = str(tmp_path)), _Tokenizer(), _decoder(), None, reward_model, [{"input_ids": [2, 3]}] * 16, value_model = reward_model)
+
+
+def test_ppo_media_follow_rollouts_and_shuffled_updates(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from PIL import Image
+    from test_mlx_vlm_mixed_media_metal import _qwen25
+    from unsloth_zoo.mlx import generate
+
+    def vlm():
+        model, _ = _qwen25()
+        model._is_vlm_model = True
+        return model
+
+    mx.random.seed(42)
+    rows = [dict(prompt = "t2", image = Image.new("RGB", (56, 56), (v, 0, 0))) for v in (255, 0, 90, 120)]
+    args = reward.MLXPPOConfig(output_dir = str(tmp_path), per_device_train_batch_size = 2, gradient_accumulation_steps = 2,
+                           num_mini_batches = 2, num_ppo_epochs = 1, total_episodes = 4, response_length = 2,
+                           num_sample_generations = 0, learning_rate = 0.0, save_steps = 0)
+    reward_model, value = MLXRewardModel(vlm()), MLXRewardModel(vlm())
+    with pytest.raises(ValueError, match = "value_model must be multimodal"):
+        reward.MLXPPOTrainer(args, _MediaProcessor(), vlm(), None, reward_model, rows, value_model = _decoder())
+    with pytest.raises(ValueError, match = "reward_model must be multimodal"):
+        reward.MLXPPOTrainer(args, _MediaProcessor(), vlm(), None, MLXRewardModel(_decoder()), rows, value_model = value)
+    trainer = reward.MLXPPOTrainer(args, _MediaProcessor(), vlm(), None, reward_model, rows, value_model = value, eval_dataset = rows[:1])
+    seen = []
+
+    def generate_batch(model, processor, requests, defaults):
+        seen.extend(request.vision_inputs["pixel_values"][0, 0].item() for request in requests)
+        return [SimpleNamespace(token_ids = [5, 6], finish_reason = "length") for _ in requests]
+
+    monkeypatch.setattr(generate, "generate_batch", generate_batch)
+    trainer.model.eval()
+    assert reward._query_tokens(reward._MediaPrompt([2, -1, 4, -2, 0], {})) == [2, 4, 0]
+    with monkeypatch.context() as patch:
+        original = type(trainer.policy).__call__
+        patch.setattr(type(trainer.policy), "__call__", lambda m, ids, pixel_values, mask, **kw:
+                      original(m, ids, pixel_values = pixel_values, mask = mask, **kw))
+        ids, responses, positions = trainer._pad([[2], [3, 4]], [[5], [6]])
+        assert reward._response_logprobs(trainer.policy, ids, positions, responses, 1.0)[0].shape == (2, 1)
+        patch.setattr(trainer.reference, "model", vlm())
+        for role, missing in trainer._media_models():
+            patch.setattr(reward.utils, "_model_carries_audio_modules", lambda model: model is not missing)
+            with pytest.raises(ValueError, match = role + " needs an audio tower"):
+                trainer._check_components({"input_features": mx.ones((1, 4, 8))})
+        patch.setattr(reward_model.model, "_tokenizer", SimpleNamespace(image_processor = SimpleNamespace(min_pixels = 123)), raising = False)
+        with pytest.raises(ValueError, match = "reward_model.*min_pixels"):
+            trainer._check_components({"pixel_values": mx.ones((1, 4))})
+    prompt = reward._MediaPrompt([2, 3], {"input_ids": mx.array([[2, 3]]), "image_bound": [(0, 1)],
+                                        "_unsloth_second_per_grid_ts": (2.0,)})
+    assert prompt.generation_inputs()["second_per_grid_ts"] == (2.0,)
+    assert reward._rollout_inputs([prompt], mx.array([[2, 3, 5]]), trainer.policy)[0]["image_bound"] == [(0, 1)]
+    rollout = trainer._rollout(trainer._collate(rows), 0)
+    assert seen == pytest.approx([1, 0, 90 / 255, 120 / 255])
+    assert mx.abs(rollout.kl).max().item() < 1e-5
+    for values in (rollout.logprobs, rollout.values, rollout.scores):
+        assert mx.abs(values[0] - values[1]).max().item() > 1e-6
+    trainer._eval_loader_ended = None
+    assert trainer.generate_completions(sampling = True)["score"] == pytest.approx([rollout.scores[0].item()], abs = 1e-5)
+    assert trainer._eval_loader_ended is None
+    trainer.train()
+    assert trainer.state.global_step == 1
+    assert trainer.state.log_history[-1]["policy/approxkl_avg"] < 1e-9
