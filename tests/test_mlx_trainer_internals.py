@@ -6195,7 +6195,8 @@ def test_missing_best_weights_clears_callback_best_state(monkeypatch, best_weigh
             json.dump([3, 0.8], fh)  # the first run went on to a better step 3
         assert resume(1.5)[1] == "checkpoint-2"
         assert resume(1.5, os.path.join(dir_a, "checkpoint-4"), 6)[1] == "checkpoint-2", "nor after a second resume"
-        assert resume(1.5, best_step=1)[1] == "checkpoint-2", "the last saved best stands in for an unsaved one"
+        again, loaded = resume(1.5, best_step=1)
+        assert (again._best_metric, again._best_step, loaded) == (1.5, 4, "best")
         again, loaded = resume(1.5, best_model_checkpoint=None)
         assert (again._best_metric, again._best_step, loaded) == (1.5, 4, "best"), "no weights of the recorded best are left"
         assert resume(0.5)[1] == "best"

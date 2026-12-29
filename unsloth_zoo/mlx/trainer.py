@@ -3931,7 +3931,9 @@ class MLXTrainer:
         if (_restored_name.startswith("checkpoint-") and os.path.isdir(_restored_best)
                 and (self._best_step is None or self._resumed_best_weights
                      or os.path.realpath(_restored_dir) == os.path.realpath(args.output_dir))):
-            self.state.best_model_checkpoint = self._best_checkpoint_dir = _restored_best
+            self._best_checkpoint_dir = _restored_best
+            if self._best_step is None or _restored_name == f"checkpoint-{self._best_step}":
+                self.state.best_model_checkpoint = _restored_best
         self.control = _MLXTrainerControl()
 
     def _sync_callback_stop(self):
@@ -6236,7 +6238,9 @@ class MLXTrainer:
                 )
                 if _best_weights_missing:
                     _numbered = f"{ts.get('best_model_checkpoint') or ''}/adapters.safetensors"
-                    if os.path.basename(os.path.dirname(_numbered)).startswith("checkpoint-") and os.path.exists(_numbered):
+                    # Rotation can retain an earlier save when the best evaluation fell between saves.
+                    if (os.path.basename(os.path.dirname(_numbered)) == f"checkpoint-{self._best_step}"
+                            and os.path.exists(_numbered)):
                         self._resumed_best_weights, _best_weights_missing = _numbered, False
                 if _best_weights_missing:
                     _main_print(
@@ -6255,7 +6259,7 @@ class MLXTrainer:
                     "callback_best_step", self._best_step,
                 )
                 self._best_checkpoint_dir = None if _best_weights_missing else ts.get(
-                    "best_model_checkpoint")
+                    "rotation_checkpoint", ts.get("best_model_checkpoint"))
                 _main_print(
                     f"Unsloth: Resuming from {_resume_from} "
                     f"(step={_resume_step}, loss_history={len(self._train_loss_history)} entries)."
@@ -7902,7 +7906,11 @@ class MLXTrainer:
                         else int(self.state.best_global_step)
                     ),
                     # As HF writes it: already this save when it is the best.
-                    "best_model_checkpoint": best_checkpoint,
+                    "best_model_checkpoint": (
+                        self.state.best_model_checkpoint
+                        if self._best_step is not None and self._best_step != current_step else best_checkpoint
+                    ),
+                    "rotation_checkpoint": best_checkpoint,
                     # HF writes this into every checkpoint;
                     # without it the field stays permanently
                     # empty and no later release can recover it.
