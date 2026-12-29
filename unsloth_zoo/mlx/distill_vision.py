@@ -21,6 +21,7 @@ from typing import NamedTuple
 
 import numpy as np
 
+from .distill import _backend, _byte_level, _piece_bytes
 from .grpo import (
     _encode_grpo_text,
     _grpo_images,
@@ -240,3 +241,71 @@ def check_vision_teacher(student, teacher, crosses):
         raise ValueError(
             f"Unsloth: a {kinds[1]} teacher cannot read the images of a {kinds[0]} student through its processor. Use a "
             "teacher of the student's model type, or GOLDTrainer with use_uld_loss or X-Token.")
+
+
+class GoldRow(NamedTuple):
+    ids: list
+    cut: int  # completion start
+    prompt: str
+    completion: str
+    ends: list  # each completion token's end, from the completion's start
+
+
+def _chatml(example):
+    """TRL's maybe_convert_to_chatml: ``from``/``value`` turns become ``role``/``content``, ``conversations`` ``messages``."""
+    names, row = {"from": "role", "value": "content"}, dict(example)
+    for key in ("prompt", "completion", "messages", "conversations"):
+        if isinstance(row.get(key), list):
+            row[key] = [{names.get(name, name): held for name, held in turn.items()} if isinstance(turn, dict) else turn
+                        for turn in row[key]]
+    if row.get("conversations") is not None:
+        row["messages"] = row.pop("conversations")
+    return row
+
+
+def _sides(example, is_vlm = False):
+    """A row's (prompt, completion) before rendering: a prompt/completion pair, or its messages split at their last
+    assistant turn; (None, None) without one."""
+    example = _chatml(example)
+    if "prompt" in example:
+        return example["prompt"], example["completion"]
+    messages = example.get("messages")
+    if messages is None:
+        return None, None
+    messages = _normalize_mlx_messages(messages, is_vlm = is_vlm)
+    last = max((i for i, message in enumerate(messages) if message["role"] == "assistant"), default = None)
+    return (None, None) if last is None else (messages[:last], [messages[last]])
+
+
+def image_row(example):
+    """``example`` as a prompt and a completion, with the images its messages hold."""
+    prompt, completion = _sides(example, is_vlm = True)
+    if prompt is None:
+        raise KeyError("GOLD on a vision student needs 'prompt' and 'completion', or messages ending with an assistant turn.")
+    return {**example, "prompt": prompt, "completion": completion}
+
+
+def image_gold_row(images, example, max_length = None):
+    """TRL's vision collator for one row: the prompt through the processor, the completion's text encoded after it, the
+    start kept over ``max_length``; ``completion`` is the message text without its template, which a cross-tokenizer
+    teacher reads."""
+    example = image_row(example)
+    prompt, completion, held = example["prompt"], example["completion"], row_images(example, getattr(images, "processor", None))
+    text, answer = images.render(example, prompt, completion)
+    ids = list(images.encode(text, held).ids)
+    written = [int(t) for t in images.tokenizer.encode(answer, add_special_tokens = False)]
+    written = written[:None if max_length is None else max(max_length - len(ids), 0)]
+    if not written and max_length is not None and len(ids) >= max_length:
+        raise ValueError(f"Unsloth: a GOLD image prompt of {len(ids)} tokens leaves no completion under max_length={max_length}.")
+    if isinstance(completion, list):
+        completion = "\n".join(filter(None, (_message_text(message) for message in completion)))
+    return GoldRow(ids + written, len(ids), text, completion, _byte_ends(images.tokenizer, written, _backend(images.tokenizer) is not None))
+
+
+def _message_text(message):
+    return _normalize_mlx_messages([message])[0]["content"]
+
+
+def _byte_ends(tokenizer, ids, extended):
+    level = extended and _byte_level(_backend(tokenizer))
+    return np.cumsum([_piece_bytes(piece, level) for piece in tokenizer.convert_ids_to_tokens(ids)]).tolist()
