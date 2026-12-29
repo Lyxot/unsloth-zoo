@@ -3253,27 +3253,27 @@ _SHORTLIST_COLLECT = """
     threadgroup uint greater_before;
     if (tid == 255) greater_before = prefix + before;
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    static_assert(CHUNK % 256 == 0 && CHUNK / 256 <= 32, "one bit per column");
     uint first = chunk * CHUNK + tid * (CHUNK / 256);
     uint greater = 0, equal = 0;
     for (uint j = 0; j < CHUNK / 256; ++j) {
         uint col = first + j;
         if (col < N) {
             uint key = order_key(values[row * N + col]);
-            greater += key > cut;
-            equal += key == cut;
+            greater |= uint(key > cut) << j;
+            equal |= uint(key == cut) << j;
         }
     }
-    uint prior_equal = equal_before + block_prefix(equal, scratch, lane, sg);
-    uint take_equal = prior_equal < ties ? min(equal, ties - prior_equal) : 0;
-    uint offset = greater_before + min(equal_before, ties) + block_prefix(greater + take_equal, scratch, lane, sg);
-    for (uint j = 0; j < CHUNK / 256; ++j) {
-        uint col = first + j;
-        if (col < N) {
-            uint key = order_key(values[row * N + col]);
-            bool take = key > cut || (key == cut && prior_equal < ties);
-            prior_equal += key == cut;
-            if (take) ids[row * K_SELECT + offset++] = col;
-        }
+    uint prior_equal = equal_before + block_prefix(popcount(equal), scratch, lane, sg);
+    uint take_equal = prior_equal < ties ? min(popcount(equal), ties - prior_equal) : 0;
+    uint offset = greater_before + min(equal_before, ties) + block_prefix(popcount(greater) + take_equal, scratch, lane, sg);
+    for (uint i = 0; i < take_equal; ++i) {
+        greater |= equal & (-equal);
+        equal &= equal - 1;
+    }
+    while (greater != 0) {
+        ids[row * K_SELECT + offset++] = first + ctz(greater);
+        greater &= greater - 1;
     }
 """
 
@@ -3300,6 +3300,7 @@ def _shortlist_collect():
                                 source = _SHORTLIST_COLLECT)
 
 
+@mx.compile
 def radix_shortlist(values):
     """512 largest per row of 16-bit values, N > 512, as ascending ids; cut ties keep lowest ids, NaN ranks last."""
     M, N = values.shape

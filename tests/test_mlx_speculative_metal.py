@@ -6451,7 +6451,7 @@ def test_grouped_draft_head_rescore_matches_each_candidate(bits):
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_radix_shortlist_keeps_the_top_columns_and_the_lowest_tied_ones(dtype):
     from unsloth_zoo.mlx import matmul
-    for N in (520, 8192, 8200, 16400, 70000):
+    for N in (513, 520, 8192, 8200, 8223, 16400, 70000):
         base = mx.random.normal((7, N), key = mx.random.key(N)).astype(dtype)
         signed_zeros = mx.where(mx.arange(N)[None] % 2 == 0, mx.array(0.0, dtype = dtype), mx.array(-0.0, dtype = dtype))
         rows = [base, mx.round(base * 2) / 2, mx.zeros_like(base), mx.where(mx.arange(N)[None] % 11 == 0, -float("inf"), base),
@@ -6460,7 +6460,8 @@ def test_radix_shortlist_keeps_the_top_columns_and_the_lowest_tied_ones(dtype):
                 mx.where(mx.arange(N)[None] % 7 == 0, mx.array(float("nan"), dtype = dtype),
                          mx.where(mx.arange(N)[None] % 3 == 0, -float("inf"), base)),
                 mx.where(mx.arange(N)[None] % 10 == 0, base, mx.array(float("nan"), dtype = dtype)),
-                mx.where(mx.arange(N)[None] // 32 % 2 == 0, mx.array(1.0, dtype = dtype), base)]
+                mx.where(mx.arange(N)[None] // 32 % 2 == 0, mx.array(1.0, dtype = dtype), base),
+                mx.broadcast_to((mx.arange(N) % 32 == 31).astype(dtype), base.shape)]
         for values in rows:
             shards = -(-N // matmul._SHORTLIST_CHUNK)
             histogram = matmul._shortlist_histogram(False)(
