@@ -1681,15 +1681,14 @@ class SizedTreeBudget:
             est = min(est, recent[len(recent) // 4])
         return est
 
-    def _update_prices(self) -> None:
-        observed = {
-            rows: self._observed_duration(durations)
-            for rows, durations in self._durations.items()
-            if durations
-        }
-        scale = median(value / self.prior_work[rows] for rows, value in observed.items())
-        for rows, work in self.prior_work.items():
-            self._prices[rows] = observed.get(rows, work * scale)
+    def _update_prices(self, rows: int, observed: float) -> None:
+        self._prices[rows] = observed
+        if all(self._durations.values()):
+            return
+        scale = median(self._prices[w] / work for w, work in self.prior_work.items() if self._durations[w])
+        for w, work in self.prior_work.items():
+            if not self._durations[w]:
+                self._prices[w] = work * scale
 
     def size(self, nodes: Sequence[tuple[float, int]]) -> int:
         """The rows to verify, from each node after the anchor, best first: its path probability and depth."""
@@ -1773,7 +1772,7 @@ class SizedTreeBudget:
         if sampled:
             self._probe_after = min(2 * self._probe_after, self.YIELD_PROBES[1])
         win = self._durations[rows]
-        prev = self._observed_duration(win) if win else None
+        prev = self._cost(rows) if win else None
         prev_round = self._last_sample_round[rows]
         win.append(seconds)
         self._last_sample_round[rows] = self._rounds
@@ -1794,7 +1793,7 @@ class SizedTreeBudget:
             self.live[rows].value = obs
         else:
             self._probe_due = 0
-            self._update_prices()
+            self._update_prices(rows, obs)
         self.samples[rows] += 1
         self._emitted.update(1 + len(ranks), self.RATE_ALPHA)
         self._spent.update(self._cost(rows), self.RATE_ALPHA)

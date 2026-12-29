@@ -2193,6 +2193,22 @@ def test_a_width_its_prior_prices_too_high_is_served_once_timed_cheaper(frontier
     assert _verify_work(3, 0, True) < _verify_work(4, 0, True) < _verify_work(5, 0, True)
 
 
+def test_frontier_updates_only_the_changed_timing_and_untimed_prices():
+    budget = SizedTreeBudget({3: 1.0, 5: 2.0, 8: 4.0}, frontier = True)
+    estimate = budget._observed_duration = Mock(wraps = budget._observed_duration)
+    for rows, seconds, prices in (
+        (5, 8, {3: 4, 5: 8, 8: 16}),
+        (3, 2, {3: 2, 5: 8, 8: 12}),
+        (5, 4, {3: 2, 5: 4, 8: 8}),
+        (8, 10, {3: 2, 5: 4, 8: 10}),
+        (3, 1, {3: 1, 5: 4, 8: 10}),
+    ):
+        estimate.reset_mock()
+        budget.observe(rows, (), seconds)
+        assert budget._prices == prices
+        estimate.assert_called_once_with(budget._durations[rows])
+
+
 def test_a_frontier_budget_prices_a_width_by_its_first_timing():
     budget = SizedTreeBudget({5: 1.12, 6: 1.18}, frontier = True)
     for rows, seconds in ((5, 0.019), (6, 0.0185)):
