@@ -222,7 +222,7 @@ def _gkd_head_spec(model):
             softcap = float(softcap or 0.0),
             quantization = quantization,
             trainable = (not desc.quantized) and bool(utils._is_lm_head_trainable(model)),
-            kept = utils._kept_head_rows(model, desc.module.weight.shape[0]),
+            kept = getattr(model, "_unsloth_logit_width", None) or utils._kept_head_rows(model, desc.module.weight.shape[0]),
         )
     except Exception:  # noqa: BLE001 - an unexpected layout keeps the logits route
         return None
@@ -248,7 +248,8 @@ def forward_logits(model, inputs):
     if isinstance(inputs, Mapping) or utils._is_vlm_model(model):
         # Some audio models mask speech placeholders with -inf. Zero mass must contribute zero to KL.
         logits = mx.where(logits == -mx.inf, -1e4, logits)
-    return logits
+    width = getattr(model, "_unsloth_logit_width", None)  # a teacher's, cut to the student's
+    return logits if width is None else logits[..., :width]
 
 
 def _head_inputs(model, spec, inputs):
@@ -380,6 +381,15 @@ def scored_in_chunks(student, spec, chunks, score):
             grads[1 + i].astype(a.dtype) if trainable else mx.zeros_like(a) for i, a in enumerate(head))
 
     return forward(*student)
+
+
+def token_log_probs(temperature = 1.0):
+    """A ``scored_in_chunks`` score: the log-prob of one token per row."""
+    def score(logits, tokens):
+        logits = logits / temperature
+        return mx.take_along_axis(logits, tokens[:, None], axis = -1)[:, 0] - mx.logsumexp(logits, axis = -1)
+
+    return score
 
 
 def chunks_of(positions, *aligned, chunk_size = DEFAULT_CHUNK_SIZE):
@@ -734,6 +744,7 @@ class GKDSpec(NamedTuple):
     seed: int = 0
     seq_kd: bool = False
     report_entropy: bool = False
+    prompt_budget: int | None = None  # sample from each prompt's last this many tokens
 
 
 def gkd_spec(args):
@@ -827,7 +838,7 @@ def samples_at(lmbda, seed, visit):
 
 
 def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcontext, teacher_of = None,
-                               vllm_params = None, tools = None, vision = None):
+                               vllm_params = None, tools = None, vision = None, shared_vocab = None):
     """TRL GKDTrainer's on-policy branch: with probability lmbda, a micro-batch's completions are replaced by the
     student's own (else, with seq_kd, by the teacher's), sampled from each row's prompt (the tokens before its last
     supervised span) as the spec says, through the first of the tokenizer's EOS ids; the draw is seeded per
@@ -840,7 +851,7 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
 
     spec = gkd_spec(args)
     lmbda, sampling, max_seq_length, seed = spec.lmbda, spec.sampling, spec.max_seq_length, spec.seed
-    max_new_tokens = sampling.max_tokens
+    max_new_tokens, budget = sampling.max_tokens, spec.prompt_budget
     eos_id = int(tokenizer.eos_token_id)
     stop_ids = gkd_stop_ids(tokenizer, model)
     pad_id = getattr(tokenizer, "pad_token_id", None)
@@ -848,12 +859,14 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
     unsampled = vision.unsampled() if vision is not None else ()
 
     def withheld(logits):
+        if shared_vocab is not None:
+            logits = mx.where(mx.arange(logits.shape[-1]) < shared_vocab, logits, -mx.inf)
         banned = [token for token in unsampled if token < logits.shape[-1]]
         return logits.at[..., mx.array(banned)].add(-mx.inf) if banned else logits
 
     def shaping(prompt):  # a row's own processors, or one warp for every row: never both
         processors, warp = _rollout_sampling(sampling, prompt)
-        if not unsampled:
+        if not unsampled and shared_vocab is None:
             return processors, warp
         if processors:
             return (lambda _, logits: withheld(logits), *processors), None
@@ -931,7 +944,7 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
                     "row has no prompt before its supervised tokens. Use a prompt/completion or conversational "
                     "dataset trained on completions only."
                 )
-            prompts.append(ids[row, :boundary].tolist())
+            prompts.append(ids[row, max(0, boundary - budget) if budget and not images else 0:boundary].tolist())
         live = {row: prompt for row, prompt in enumerate(prompts) if prompt is not None and len(prompt) < max_seq_length}
         completions, trained = complete(live, visit, writer, images), {}
         if tools is not None:
@@ -1599,9 +1612,10 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
         losses = scored_in_chunks(score_rows(model, student, inputs), student, chunks, score)
         return (losses * mask).sum() / mx.maximum(mask.sum(), 1), mask.sum()
 
-    def loss_fn(model, batch, lengths, labels=None, vision=None):
+    def loss_fn(model, batch, lengths, labels=None, teacher_view=None, vision=None):
         # Same positions as make_baseline_loss_fn: lengths window AND labels != -100.
         inputs = batch[:, :-1] if vision is None else vision  # a vision batch runs whole: its last position is dropped
+        teacher_inputs = inputs if teacher_view is None else teacher_view.inputs
         steps = mx.arange(1, batch.shape[1])
         mask = mx.logical_and(steps >= lengths[:, 0:1], steps < lengths[:, 1:])
         if labels is not None:
@@ -1609,21 +1623,24 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
         if hidden_route is not None:
             weights = mask.astype(mx.float32) / mx.maximum(mask.sum(), 1)
             with teacher_of(model) as teacher:
-                teacher_hidden, teacher_head = _head_inputs(teacher, hidden_route[1], inputs)
+                teacher_hidden, teacher_head = _head_inputs(teacher, hidden_route[1], teacher_inputs)
             student_hidden, student_head = _head_inputs(model, hidden_route[0], inputs)
             student_hidden = student_hidden[:, :mask.shape[1]]
-            teacher_hidden = mx.stop_gradient(teacher_hidden[:, :mask.shape[1]])
+            teacher_hidden = mx.stop_gradient(aligned(teacher_hidden, teacher_view, mask.shape[1]))
             teacher_head = tuple(mx.stop_gradient(a) for a in teacher_head)
             loss_sum = _hidden_chunked_jsd_sum(beta, temperature, chunk_size, *hidden_route, candidate_k, entropy)
             loss, *_, spread = loss_sum(student_hidden, teacher_hidden, weights, student_head, teacher_head)
             return finish(loss, mask.sum(), spread)
         with teacher_of(model) as teacher:
-            teacher_logits = mx.stop_gradient(forward_logits(teacher, inputs)[:, :mask.shape[1]])
+            teacher_logits = mx.stop_gradient(aligned(forward_logits(teacher, teacher_inputs), teacher_view, mask.shape[1]))
         student_logits = forward_logits(model, inputs)[:, :mask.shape[1]]
         weights = mask.astype(mx.float32) / mx.maximum(mask.sum(), 1)
         loss, _, spread = _chunked_jsd_sum(beta, temperature, int(chunk_size or 0), candidate_k, entropy)(
             student_logits, teacher_logits, weights)
         return finish(loss, mask.sum(), spread)
+
+    def aligned(x, view, width):
+        return x[:, :width] if view is None else x[mx.arange(x.shape[0])[:, None], view.align]
 
     def finish(loss, count, spread):
         if not entropy:

@@ -294,7 +294,10 @@ def image_gold_row(images, example, max_length = None):
     text, answer = images.render(example, prompt, completion)
     ids = list(images.encode(text, held).ids)
     written = [int(t) for t in images.tokenizer.encode(answer, add_special_tokens = False)]
-    written = written[:None if max_length is None else max(max_length - len(ids), 0)]
+    if max_length is not None and len(ids) + len(written) > max_length:
+        written = written[:max(max_length - len(ids), 0)]
+        if written:
+            completion = images.tokenizer.decode(written, skip_special_tokens = False, clean_up_tokenization_spaces = False)
     if not written and max_length is not None and len(ids) >= max_length:
         raise ValueError(f"Unsloth: a GOLD image prompt of {len(ids)} tokens leaves no completion under max_length={max_length}.")
     if isinstance(completion, list):
