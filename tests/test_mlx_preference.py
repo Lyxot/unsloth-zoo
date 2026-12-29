@@ -3782,6 +3782,21 @@ def video_prompt(monkeypatch):  # "<n>.mp4" decodes to 4 frames of shade n at 2 
     return lambda clip, text="hi": [{"role": "user", "content": [{"type": "video", "video": clip}, {"type": "text", "text": text}]}]
 
 
+def test_preference_rereads_fresh_media_only():
+    from unsloth_zoo.mlx.preference import _dataset_image_reader
+
+    class Source:
+        _unsloth_reloads_media = True
+
+        def __getitem__(self, index):
+            return [index]
+
+    read = _dataset_image_reader(Source(), None, tuple)
+    assert read(1) == (1,) and read(0) == (0,)
+    assert _dataset_image_reader(Source(), tuple, tuple) is None
+    assert _dataset_image_reader([[1]], None, tuple) is None
+
+
 def test_dpo_rows_carry_their_own_clips(video_prompt):
     from unsloth_zoo.mlx.preference import create_preference_batch_plan
     pairs = [{"prompt": video_prompt(f"{n}.mp4"), **{k: [{"role": "assistant", "content": k}] for k in ("chosen", "rejected")}} for n in (1, 2)]

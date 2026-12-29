@@ -1528,7 +1528,9 @@ def _window_normalizers(rows, schedule, cycle_length, grad_accum, kind):
 
 
 def _reads_rows_by_index(dataset):
-    """A Hugging Face Dataset decodes fresh rows; others may return stored objects that callers close."""
+    """Only readers providing fresh media by index can release pictures between batches."""
+    if getattr(type(dataset), "_unsloth_reloads_media", False) is True:
+        return True
     return all(
         f"{owner.__module__}.{owner.__qualname__}" == "datasets.arrow_dataset.Dataset"
         for owner in (
@@ -1539,7 +1541,7 @@ def _reads_rows_by_index(dataset):
 
 
 def _dataset_image_reader(dataset, formatting_func, row_images):
-    """Only plain Hugging Face rows can be re-read by index: a formatting_func may return images the caller owns."""
+    """A formatting_func may return images the caller owns."""
     if formatting_func is not None or not _reads_rows_by_index(dataset):
         return None
     return lambda index: row_images(dataset[index])
@@ -1573,7 +1575,7 @@ def create_preference_batch_plan(
     shared_prompt_notices=None,
     length_sorted_windows=False,
 ):
-    """Image rows are re-read per batch only from a Hugging Face Dataset without formatting_func."""
+    """Re-read fresh images per batch when the source supports it."""
     if processor is not None:
         tokenizer = _get_processor_tokenizer(processor)
         media_token_ids = frozenset(_image_truncation_token_ids(
