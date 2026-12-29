@@ -3068,7 +3068,7 @@ class MLXTrainer:
         if self._is_vlm and self.args.teacher_model_name_or_path and self.args.gkd_lmbda:
             self._stage_sampled_vision_rows(data_collator)
         elif self._is_vlm and not self.preference_kind and self.formatting_func is None and (
-            self.args.teacher_model_name_or_path
+            self.args.teacher_model_name_or_path or self._qat_distillation()
         ):
             from .distill_vision import place_column_images
 
@@ -5840,7 +5840,7 @@ class MLXTrainer:
         sft_loss_type = "nll" if preference_kind else _resolve_sft_loss_type(
             args, fused=use_cce and label_smoothing == 0.0 and _distill_spec is None,
         )
-        _teacher_policy = None
+        _teacher_policy = _qat_eval_fn = None
         _vlm_ignore_token_ids = None
         _gkd_on_policy = None
 
@@ -5854,6 +5854,7 @@ class MLXTrainer:
         elif _distill_spec is not None:
             import psutil as _psutil
             from .distill import make_gkd_on_policy_sampler, teacher_context
+            from .qat import check_qat_teacher
             _spec = _distill_spec
             _vision = {}
             if is_vlm:
@@ -5892,6 +5893,15 @@ class MLXTrainer:
                 teacher_policy = _teacher_policy,
                 **_vision,
             )
+            if type(self)._distillation_spec is MLXTrainer._distillation_spec and self._qat_distillation():
+                check_qat_teacher(_teacher)
+                if is_vlm:
+                    _qat_eval_fn = make_vlm_baseline_loss_fn(
+                        model, assistant_token_id=_vision["vision_labels"][1], ignore_token_ids=_vlm_ignore_token_ids)
+                elif use_cce:
+                    _qat_eval_fn = make_cce_loss_fn(model, label_smoothing=label_smoothing)
+                else:
+                    _qat_eval_fn = make_baseline_loss_fn(label_smoothing=label_smoothing)
             use_cce = False
             _vllm_params = self._distillation_vllm_params(model) if _spec.lmbda else None
             _sampler = _eval_sampler = None
@@ -5921,7 +5931,8 @@ class MLXTrainer:
             )
             _main_print(
                 f"Unsloth: GKD {mode} {_teacher_label}{' (sequence-level KD on the other steps)' if _spec.seq_kd else ''} "
-                f"(beta={_spec.beta}, temperature={_spec.loss_temperature}{selection})."
+                f"(beta={_spec.beta}, temperature={_spec.loss_temperature}{selection}"
+                + (f", mixed with {_spec.ce_weight:g} cross-entropy" if _spec.ce_weight else "") + ")."
             )
         elif is_vlm:
             processor = self._resolve_vlm_processor()
@@ -6297,7 +6308,7 @@ class MLXTrainer:
                 ) from e
 
         _sampling_reference = None
-        preference_eval_fn = None
+        preference_eval_fn = _qat_eval_fn
         _returns_step_logps = False
         if preference_kind:
             if preference_kind == "orpo":
@@ -8921,17 +8932,31 @@ class MLXTrainer:
         return True
 
     def _distillation_spec(self):
-        if not getattr(self.args, "teacher_model_name_or_path", None):
+        """The GKD spec this run distills with, or None; an SFT config distills when it names a teacher."""
+        named, qat = getattr(self.args, "teacher_model_name_or_path", None), self._qat_distillation()
+        if not named and qat is None:
             return None
         from .distill import gkd_spec
 
-        return gkd_spec(self.args)
+        spec = gkd_spec(self.args)
+        if named:
+            return spec
+        return spec._replace(
+            beta=qat["beta"], loss_temperature=qat["temperature"], candidate_k=qat["candidate_k"], lmbda=0.0,
+            ce_weight=1 - qat["coef"], label_smoothing=_normalize_label_smoothing(self.args.label_smoothing_factor))
+
+    def _qat_distillation(self):
+        """get_peft_model's qat_distill, which SFT trains with and evaluates without."""
+        config = getattr(self.model, "_unsloth_qat_distill", None)
+        return config if config and config["coef"] and not getattr(self.args, "teacher_model_name_or_path", None) else None
 
     def _distillation_teacher(self):
-        return self.args.teacher_model_name_or_path
+        return self.args.teacher_model_name_or_path or self._qat_distillation()["teacher"]
 
     def _distillation_teacher_load_kwargs(self):
-        return {}
+        if self.args.teacher_model_name_or_path:
+            return {}
+        return {"dtype": "float16" if _model_computes_in_float16(self.model) else "bfloat16"}
 
     def _distillation_disables_dropout(self):
         return False

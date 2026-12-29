@@ -725,6 +725,8 @@ class GKDSpec(NamedTuple):
     seed: int = 0
     seq_kd: bool = False
     report_entropy: bool = False
+    ce_weight: float = 0.0  # the labels' cross-entropy share of the loss
+    label_smoothing: float = 0.0
 
 
 def gkd_spec(args):
@@ -1111,12 +1113,16 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
 
         def score(logits, positions, tokens):
             other = row_scores(teacher_rows[positions], teacher_head, teacher) / temperature
+            ce = mx.logsumexp(logits, axis = -1) - mx.take_along_axis(logits, tokens[:, None], axis = -1)[:, 0]
+            if spec.label_smoothing:
+                uniform = mx.logsumexp(logits, axis = -1) - logits.mean(axis = -1)
+                ce = (1 - spec.label_smoothing) * ce + spec.label_smoothing * uniform
             logits = logits / temperature
             if candidate_k:
                 top = mx.argpartition(-other, candidate_k - 1, axis = -1)[:, :candidate_k]
                 logits, other = (mx.take_along_axis(z, top, axis = -1) for z in (logits, other))
             kd = _log_prob_divergence(nn.log_softmax(logits, axis = -1), nn.log_softmax(other, axis = -1), beta)
-            return kd
+            return spec.ce_weight * ce + (1 - spec.ce_weight) * kd
 
         mask, targets = mask.reshape(-1), mx.where(mask, targets, 0).reshape(-1)
         chunks = [(mx.arange(a, b), mx.arange(a, b), targets[a:b]) for a, b in _spans(step, targets.size)]
@@ -1130,6 +1136,8 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
         mask = mx.logical_and(steps >= lengths[:, 0:1], steps < lengths[:, 1:])
         if labels is not None:
             mask = mx.logical_and(mask, _normalize_cce_label_dtype(labels[:, 1:]) != -100)
+        if spec.ce_weight:
+            return mixed_loss(model, inputs, batch[:, 1:] if labels is None else _normalize_cce_label_dtype(labels[:, 1:]), mask)
         if hidden_route is not None:
             weights = mask.astype(mx.float32) / mx.maximum(mask.sum(), 1)
             with teacher_of(model) as teacher:

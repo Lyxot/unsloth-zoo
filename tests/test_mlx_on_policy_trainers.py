@@ -262,6 +262,23 @@ def test_async_tools_are_refused(monkeypatch):
         _tool_loop(monkeypatch, [look])
 
 
+@pytest.mark.parametrize("candidate_k", [None, 3])
+def test_qat_distill_mixes_the_labels_with_a_tempered_divergence(candidate_k):
+    student, teacher, batch = _Table(8, 0), _Table(8, 1), _batch(([1, 2, 3, 4, 5], 2), ([6, 7, 1, 2], 1))
+    spec = _spec(beta=0.0, loss_temperature=2.0, ce_weight=0.4, label_smoothing=0.1, candidate_k=candidate_k, chunk_size=2)
+    other = teacher(batch[0]) / 2.0
+
+    def reference(logits):
+        logs, parts = nn.log_softmax(logits, axis=-1), []
+        for row, k in ((0, 1), (0, 2), (0, 3), (1, 0), (1, 1), (1, 2)):
+            top = mx.argsort(-other[row, k])[:candidate_k or 8]
+            s, t = nn.log_softmax(logits[row, k][top] / 2.0), nn.log_softmax(other[row, k][top])
+            parts.append(-0.4 * (0.9 * logs[row, k, batch[0][row, k + 1]] + 0.1 * logs[row, k].mean()) + 0.6 * (mx.exp(t) * (t - s)).sum())
+        return mx.stack(parts).mean()
+
+    _agree(_gkd_loss(teacher, spec, 8), reference, student, *batch)
+
+
 def test_image_prompts_keep_their_token_marks_over_a_longer_row(monkeypatch):
     from PIL import Image
 
@@ -486,3 +503,29 @@ def test_collated_distillation_places_column_images():
     assert held["messages"][1]["content"][0]["image"] == "tool"
     empty = place_column_images({"messages": [{"role": "user", "content": None}], "image": "x"})
     assert empty["messages"][0]["content"][0]["image"] == "x"
+
+
+def test_qat_distill_reads_collated_image_batches(monkeypatch):
+    from unsloth_zoo.mlx import utils
+
+    monkeypatch.setattr(utils, "_vlm_forward_logits", lambda model, batch: model(batch["input_ids"]) * batch["pixel_values"])
+    student, teacher, spec = _Table(8, 0), _Table(8, 1), _spec(ce_weight=0.4, chunk_size=2)
+    ids, mask = mx.array([[7, 1, 2, 7, 3], [7, 4, 2, 5, 0]]), mx.array([[1] * 5, [1, 1, 1, 1, 0]])
+    pixels = mx.random.uniform(shape=(2, 1, 1), key=mx.random.key(3))  # both models must see them
+    teacher.tower = nn.Linear(2, 3, bias=False)
+    teacher._unsloth_unread_modules = frozenset({"tower"})
+    checked = []
+    monkeypatch.setattr(distill, "preflight_memory", lambda **kw: checked.append(kw["resident_bytes"]))
+    loss = distill.build_gkd_loss_fn(teacher, spec, vocab_size=8, batch_size=2, resident_bytes=0, system_bytes=1 << 50,
+                                     vision_labels=((7,), 2))
+    batch = {"input_ids": ids, "attention_mask": mask, "pixel_values": pixels}
+    got = loss(student, batch)
+    assert checked == [0, teacher.tower.weight.nbytes]
+    labels = mx.array([[-100, -100, 2, -100, 3], [-100, -100, 2, 5, -100]])  # no image token, nor any before the assistant's (2)
+    seeing = lambda model: lambda ids: model(ids) * pixels  # noqa: E731
+    text = _gkd_loss(seeing(teacher), spec, 8)(seeing(student), ids, mx.array([[0, 5], [0, 4]]), labels)
+    assert got[1].item() == text[1].item() == 4 and got[0].item() == pytest.approx(text[0].item(), rel=1e-5)
+    labels = mx.where(ids == 5, -100, labels)
+    assert loss(student, {**batch, "labels": labels})[1].item() == 3
+    monkeypatch.setattr(utils, "_vlm_forward_logits", lambda model, batch: model(ids).at[..., 7].add(-mx.inf))
+    assert mx.isfinite(loss(student, batch)[0]).item()
