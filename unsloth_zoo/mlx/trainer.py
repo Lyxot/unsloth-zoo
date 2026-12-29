@@ -35,7 +35,7 @@ import json
 import math
 import numbers
 import os
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 import random
 import re
@@ -677,6 +677,8 @@ from .grpo import (
     OnlineDPOBatchPlan,
     judge_reward,
     make_online_dpo_loss_fn,
+    AsyncGRPOBatchPlan,
+    make_async_grpo_loss_fn,
 )
 from .compile import (
     build_compile_policy,
@@ -2056,7 +2058,12 @@ class MLXGRPOConfig(MLXTrainingConfig):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        if self.generation_batch_size is None and self.steps_per_generation is None:
+            self.generation_batch_size = self._default_generation_batch_size()
         resolve_grpo_config(self)
+
+    def _default_generation_batch_size(self):
+        return None
 
 
 @dataclass(init=False)
@@ -2133,6 +2140,105 @@ class MLXOnlineDPOConfig(MLXTrainingConfig):
     @property
     def max_completion_length(self):  # GRPO's name, read live so a later max_new_tokens edit reaches the rollout
         return self.max_new_tokens
+
+
+# TRL's AsyncGRPOConfig fields beyond TrainingArguments; every other GRPO field keeps the value a default config holds.
+ASYNC_GRPO_TRL_FIELDS = frozenset((
+    "model_init_kwargs", "dtype", "trust_remote_code", "router_aux_loss_coef", "num_generations",
+    "max_completion_length", "temperature", "top_p", "top_k", "min_p", "chat_template_kwargs",
+    "max_tool_calling_iterations", "vllm_server_base_url", "vllm_server_timeout", "epsilon", "epsilon_high",
+    "score_centering", "vllm_importance_sampling_clip_min", "vllm_importance_sampling_clip_max", "num_sampler_logprobs",
+    "token_budget", "max_concurrent_rollouts", "max_staleness", "weight_sync_steps", "rollout_worker_timeout",
+    "log_completions", "num_completions_to_print",
+))
+
+ASYNC_GRPO_REFUSED_OPTIONS = {
+    **{name: off for name, off in GRPO_LOSS_OPTIONS.items() if name != "rollout_logprobs_as_old"},
+    "rollout_logprobs_as_old": (None, True), "scale_rewards": ("group", True), "loss_type": (None,),
+    "beta": (None, 0, 0.0),
+    "num_iterations": (1,), "steps_per_generation": (None,), "generation_batch_size": (None,),
+    "mask_truncated_completions": (None, False), "reward_weights": (None,), "shuffle_dataset": (False,),
+    "repetition_penalty": (1.0,),
+    "use_vllm": (False,), "vllm_sampling_params": (None,), "vllm_importance_sampling_mode": (None,),
+    "prefix_grouper": (None, False), "sync_ref_model": (False,),
+    "token_budget": (None,), "router_aux_loss_coef": (None, 0, 0.0), "max_tool_calling_iterations": (None,),
+}
+
+ASYNC_GRPO_CUDA_LOSS_OPTIONS = {
+    "importance_sampling_mask": (False,), "unsloth_sampler_kl_coef": (0.0, None),
+    "unsloth_sampler_kl_estimator": ("k1",), "unsloth_topr": (False,),
+}
+
+
+@cache
+def _async_grpo_refused_options():
+    default = MLXAsyncGRPOConfig()
+    grpo_only = {f.name for f in fields(MLXGRPOConfig)} - {f.name for f in fields(MLXTrainingConfig)}
+    options = {name: (getattr(default, name),) for name in grpo_only - ASYNC_GRPO_TRL_FIELDS - {"num_generations_eval"}}
+    options.update({name: (*off, getattr(default, name)) for name, off in ASYNC_GRPO_REFUSED_OPTIONS.items()})
+    return options
+
+
+@dataclass(init=False)
+class MLXAsyncGRPOConfig(MLXGRPOConfig):
+    """TRL's AsyncGRPOConfig. Micro-batches hold per_device_train_batch_size completions (TRL packs them by
+    token_budget), max_completion_length keeps MLX GRPO's default 256, and the vLLM server fields are inert."""
+
+    trains_grpo_loss = False
+    learning_rate: float = 1e-6
+    lr_scheduler_type: str = "constant"
+    num_generations: int = field(default=8, kw_only=True)
+    beta: float | None = field(default=0.0, kw_only=True)
+    shuffle_dataset: bool = field(default=False, kw_only=True)
+    score_centering: bool = field(default=True, kw_only=True)
+    num_sampler_logprobs: int = field(default=8, kw_only=True)
+    vllm_importance_sampling_clip_min: float | None = field(default=0.5, kw_only=True)
+    vllm_importance_sampling_clip_max: float | None = field(default=5.0, kw_only=True)
+    max_staleness: int = field(default=4, kw_only=True)
+    weight_sync_steps: int = field(default=1, kw_only=True)
+    token_budget: int | None = field(default=None, kw_only=True)
+    router_aux_loss_coef: float | None = field(default=None, kw_only=True)
+    max_tool_calling_iterations: int | None = field(default=None, kw_only=True)
+    max_concurrent_rollouts: int = field(default=512, kw_only=True)
+    vllm_server_base_url: str = field(default="http://localhost:8000", kw_only=True)
+    vllm_server_timeout: float = field(default=1800.0, kw_only=True)
+    rollout_worker_timeout: float = field(default=300.0, kw_only=True)
+    dtype: str | None = field(default="float32", kw_only=True)
+
+    def _default_generation_batch_size(self):
+        # TRL trains a group's rows over as many steps as they fill (CUDA Unsloth keeps the batch size).
+        return math.lcm(self.per_device_train_batch_size * self.gradient_accumulation_steps, max(self.num_generations, 1))
+
+    def __init__(self, *args, **kwargs):
+        if kwargs:
+            refuse_grpo_options("AsyncGRPO", kwargs, _async_grpo_refused_options())
+        kwargs["prefix_grouper"] = False  # unused, so its environment default is not read
+        epsilon_high = kwargs.get("epsilon_high")
+        super().__init__(*args, **kwargs)
+        if self.num_generations_eval is not None and self.num_generations_eval < 2:
+            raise ValueError("Unsloth MLX AsyncGRPO: num_generations_eval must be at least 2.")
+        steps, partial = divmod(self.steps_per_generation, self.gradient_accumulation_steps)
+        if partial or steps - 1 > self.max_staleness:
+            raise ValueError(
+                f"Unsloth MLX AsyncGRPO: a generation of {self.generation_batch_size} completions must fill whole "
+                f"optimizer steps, at most max_staleness + 1 = {self.max_staleness + 1} of them; raise "
+                "per_device_train_batch_size or gradient_accumulation_steps."
+            )
+        self.epsilon_high = self.epsilon if epsilon_high is None else float(epsilon_high)
+        self.rollout_logprobs_as_old, self.mask_truncated_completions = True, False
+        low, high = self.vllm_importance_sampling_clip_min, self.vllm_importance_sampling_clip_max
+        if not all(isinstance(bound, (int, float)) and not isinstance(bound, bool) for bound in (low, high)) or low >= high:
+            raise ValueError(
+                "Unsloth MLX AsyncGRPO: vllm_importance_sampling_clip_min and vllm_importance_sampling_clip_max must "
+                f"be numbers with min < max, not {low!r} and {high!r}."
+            )
+        sampling = grpo_sampling(self)
+        if (sampling.top_p < 1.0 or sampling.min_p) and not sampling.top_k:
+            raise ValueError("Unsloth MLX AsyncGRPO: top_p < 1 or min_p > 0 needs top_k > 0, as in TRL.")
+        if self.num_generations < 2:
+            raise ValueError("Unsloth MLX AsyncGRPO: num_generations must be at least 2, as in TRL.")
+        if self.score_centering and self.num_sampler_logprobs < 1:
+            raise ValueError("Unsloth MLX AsyncGRPO: score_centering needs num_sampler_logprobs >= 1, as in TRL.")
 
 
 @dataclass(init=False)
@@ -2884,6 +2990,8 @@ def _preference_report(loss_fn, summed):
 
 
 def _empty_preference_stats(loss_fn, leading=()):
+    if not len(leading) and (empty := getattr(loss_fn, "_unsloth_preference_empty", None)):
+        return mx.array(empty(loss_fn._unsloth_preference_metrics))
     stats = [0.0] * getattr(loss_fn, "_unsloth_preference_stats_width", len(loss_fn._unsloth_preference_metrics))
     stats[:len(leading)] = map(float, leading)
     if extremes := getattr(loss_fn, "_unsloth_preference_stats_max", 0):
@@ -2892,6 +3000,8 @@ def _empty_preference_stats(loss_fn, leading=()):
 
 
 def _pool_stats(loss_fn, left, right):
+    if left is not None and hasattr(loss_fn, "_unsloth_preference_combine"):
+        return loss_fn._unsloth_preference_combine(left, right)
     count = getattr(loss_fn, "_unsloth_preference_stats_max", 0)
     if left is None or not count:
         return right if left is None else left + right
@@ -3285,6 +3395,7 @@ class MLXTrainer:
         self._global_token_count_history = []
         # Cleared so a reused trainer running without eval does not report a prior run's metrics.
         self._last_eval_metrics = {}
+        self._empty_eval_metrics = set()
         self.last_generation_samples = []
         self._early_stopped = False
         self._best_metric = None
@@ -4904,6 +5015,7 @@ class MLXTrainer:
         # Restored on every path: a raise here would leave the model in eval mode for the rest of training, silently disabling dropout and NEFTune noise.
         try:
             metrics = {}
+            empty_metrics = set()
             metric_names = getattr(loss_fn, "_unsloth_preference_metrics", None)
 
             def _record(prefix, losses, weights, stats, batches=None):
@@ -4912,9 +5024,14 @@ class MLXTrainer:
                     metrics.update(
                         (f"{prefix}{name}", value) for name, value in pop_metrics().items()
                     )
+                    empty_metrics.update(f"{prefix}{name}" for name in getattr(batches, "empty_metrics", ()))
                 if getattr(self, "_pop_distillation_metrics", None) is not None:
                     metrics.update({f"{prefix}{name}": value for name, value in self._pop_distillation_metrics("eval").items()})
                 total = weights.item()
+                if total == 0 and getattr(loss_fn, "_unsloth_skip_empty_eval", False):
+                    # Keep unobserved metrics out of early stopping callbacks.
+                    empty_metrics.update(f"{prefix}{name}" for name in ("loss", *metric_names))
+                    return math.nan
                 value = (losses / weights).item() if total > 0 else 0.0
                 metrics[f"{prefix}loss"] = value
                 if metric_names is None:
@@ -4989,6 +5106,7 @@ class MLXTrainer:
             self._save_distillation_completions(self._global_step, list(samples), mode="eval")
             samples.clear()
         self._last_eval_metrics = metrics
+        self._empty_eval_metrics = empty_metrics
         return avg_loss, metrics.get("eval_perplexity")
 
     @staticmethod
@@ -6894,16 +7012,21 @@ class MLXTrainer:
             toks_f = mx.stop_gradient(toks_f)
             return lvalue, toks, stats, (grad, toks_f), None
 
+        _skipped_weight = getattr(loss_fn, "_unsloth_skipped_weight", 1)
+
         def _skipped_grpo_step(stats, prev_state, do_update):
-            """step_fn for a GRPO micro-step whose gradient is exactly zero: it still counts its one micro-step."""
-            toks = mx.array(1, dtype=mx.int32)
+            """step_fn for a GRPO micro-step whose gradient is exactly zero: it counts its loss's skipped weight, and a
+            window that weighs nothing makes no update."""
+            toks = mx.array(_skipped_weight, dtype=mx.int32)
             if prev_state is None:
                 grad, toks_f = tree_map(mx.zeros_like, model.trainable_parameters()), toks.astype(mx.float32)
             else:
-                grad, toks_f = prev_state[0], prev_state[1] + 1
+                grad, toks_f = prev_state[0], prev_state[1] + _skipped_weight
             loss, stats = mx.array(0.0, dtype=mx.float32), _empty_preference_stats(loss_fn, stats)
             if not do_update:
                 return loss, toks, stats, (grad, toks_f), None
+            if _skipped_weight == 0 and toks_f.item() == 0:
+                return loss, toks, stats, None, None
             update = _apply_update_direct if _direct_single_step_update else _apply_update
             return loss, toks, stats, None, update(grad, toks_f)
 
@@ -7898,6 +8021,8 @@ class MLXTrainer:
             if not _track:
                 return
             _metric_name = self._resolved_best_metric_name()
+            if _metric_name in self._empty_eval_metrics:
+                return
             _em = self._last_eval_metrics or {}
             if _metric_name not in _em:
                 raise ValueError(
@@ -8657,7 +8782,7 @@ class MLXTrainer:
                 batches.keep_old_logps(scheduled_index, _step_logps)
             global_toks = self._distributed_all_sum(supervised_toks, stream=mx.cpu)
             mx.eval(global_toks)
-            if int(global_toks.item()) == 0:
+            if int(global_toks.item()) == 0 and not (_grpo_skip is not None and _skipped_weight == 0):
                 raise ValueError(
                     "Unsloth MLX: a training batch produced zero supervised "
                     "tokens after masking/truncation. Increase max_seq_length, "
@@ -10210,6 +10335,78 @@ class MLXOnlineDPOTrainer(MLXGRPOTrainer):
             score_temperature=1.0, max_seq_length=args.max_seq_length, with_reference=True, seed=args.seed,
             plan_class=self._plan_class(args), chat_template_kwargs=args.chat_template_kwargs, **self._grpo_vision_options(),
         )
+
+
+class MLXAsyncGRPOTrainer(MLXGRPOTrainer):
+    """TRL's AsyncGRPOTrainer with the in-process MLX engine as its sampler, whose log-probs are pi_old. Each
+    generation is sampled right before the first optimizer step that trains it, by that step's weights; a generation of
+    whole groups larger than a step trains over the next steps too, so its samples lag by fewer steps than it
+    spans."""
+
+    reward_model_class = _ProcessorRewardModel
+    config_class = MLXAsyncGRPOConfig
+    checkpoint_objective = "async_grpo"
+
+    def __init__(self, *args, tools=None, environment_factory=None, unsloth_ga_token_mean=True, **kwargs):
+        if tools or environment_factory is not None:
+            raise ValueError(
+                "Unsloth MLX AsyncGRPO: tool calling and environment_factory rollouts are not supported on MLX; "
+                "rewards come from reward_funcs."
+            )
+        refuse_grpo_options("AsyncGRPO", kwargs, ASYNC_GRPO_CUDA_LOSS_OPTIONS)
+        kwargs = {name: value for name, value in kwargs.items() if name not in ASYNC_GRPO_CUDA_LOSS_OPTIONS}
+        super().__init__(*args, **kwargs)
+        self._grpo_vllm = False  # vLLM's top_k keeps ties, so its head may miss candidates; TRL samples from its own server
+        self._ga_token_mean = bool(unsloth_ga_token_mean)
+        if getattr(self, "distributed_world_size", 1) > 1:
+            raise ValueError("Unsloth MLX AsyncGRPO: training runs in one process.")
+
+    def _create_grpo_eval_plan(self, dataset, batch_size, train_plan):
+        args = self.args
+        return create_grpo_eval_plan(
+            dataset, self.tokenizer, batch_size=batch_size,
+            num_generations=args.num_generations_eval or args.num_generations,
+            max_seq_length=args.max_seq_length, seed=args.seed, chat_template_kwargs=args.chat_template_kwargs,
+            plan_class=partial(AsyncGRPOBatchPlan, centering=train_plan.centering),
+            sampling=train_plan.sampling, score_temperature=train_plan.score_temperature,
+            sampler_head=train_plan._engine_head, rollout_logprobs_as_old=True,
+            **self._grpo_vision_options(),
+        )
+
+    def _uses_reference(self, args):
+        return False
+
+    def _grpo_reward_weights(self, args):
+        return None
+
+    def _grpo_plan_options(self, args):
+        centering = args.num_sampler_logprobs if args.score_centering else 0
+        return {
+            **super()._grpo_plan_options(args),
+            "num_iterations": 1, "shuffle": False, "stream": True,
+            "mask_truncated_completions": False, "first_pass_old_logps": False,
+            "plan_class": partial(AsyncGRPOBatchPlan, max_dropped_groups=len(self.train_dataset), centering=centering),
+        }
+
+    def _grpo_loss_plan_options(self, args):
+        sampling, centering = grpo_sampling(args), args.num_sampler_logprobs if args.score_centering else 0
+        return dict(
+            # The recorded head holds every candidate only if ties at the cutoff leave the draw at most top_k tokens.
+            sampler_head=max(centering, sampling.top_k or 0), sampling=replace(sampling, strict_top_k=True),
+            score_temperature=args.temperature, rollout_logprobs_as_old=True, skip_zero_advantage=True,
+        )
+
+    def _grpo_loss_fns(self, model, args, plan):
+        if not plan.rollout_old:
+            raise ValueError("Unsloth MLX AsyncGRPO: the sampler's log-probs are pi_old, and these rollouts have none.")
+        scorer = None
+        if args.use_cce and not plan.sampler_head:
+            scorer = _make_preference_cce_scorer(model, temperature=args.temperature)
+        options = dict(sampler_head=plan.sampler_head, scorer=scorer, ga_token_mean=self._ga_token_mean)
+        loss_fn = make_async_grpo_loss_fn(args, **options)
+        eval_fn = make_async_grpo_loss_fn(args, **options, differentiated=False)
+        mode = "score centering" if args.score_centering else "clipped"
+        return loss_fn, eval_fn, f"AsyncGRPO loss ({mode}, num_generations={args.num_generations})"
 
 
 class MLXCPOTrainer(MLXTrainer):

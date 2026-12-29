@@ -773,6 +773,14 @@ def _run_reward_coroutines(coroutines):
     return asyncio.run_coroutine_threadsafe(gather(), _REWARD_LOOP).result()
 
 
+def _in_event_loop():
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
 def _is_async_callable(func):
     while isinstance(func, functools.partial):  # iscoroutinefunction unwraps partial, not an async __call__
         func = func.func
@@ -793,17 +801,29 @@ def _reward_callbacks(func, callbacks):
 
 def calculate_rewards(
     reward_funcs, rows, *, prompts, completions, completion_ids, trainer_state,
-    log_extra=None, log_metric=None, media=None, excluded=("prompt", "completion", "completion_ids"),
+    log_extra=None, log_metric=None, media=None, excluded=("prompt", "completion", "completion_ids"), group_size=None,
 ):
-    """(len(rows), len(reward_funcs)) float32 rewards, NaN where a function returned None; functions are called as TRL calls them."""
-    rewards = np.full((len(rows), len(reward_funcs)), np.nan, dtype=np.float32)
+    """One reward per row and function, with NaN for None. AsyncGRPO calls per group without trainer state
+    or logging callbacks and uses float64. Other trainers use float32."""
+    if group_size is not None and len(rows) > group_size:
+        return np.concatenate([
+            calculate_rewards(
+                reward_funcs, rows[i:i + group_size], prompts=prompts[i:i + group_size],
+                completions=completions[i:i + group_size], completion_ids=completion_ids[i:i + group_size],
+                trainer_state=trainer_state, excluded=excluded, group_size=group_size,
+                media=None if media is None else media[i:i + group_size],
+            ) for i in range(0, len(rows), group_size)
+        ])
+    dtype = np.float64 if group_size is not None else np.float32
+    rewards = np.full((len(rows), len(reward_funcs)), np.nan, dtype=dtype)
     if not reward_funcs:
         return rewards
     columns = dict.fromkeys(
         key for row in rows for key in row if key not in excluded
     )
     kwargs = {key: [row.get(key) for row in rows] for key in columns}
-    kwargs["trainer_state"] = trainer_state
+    if group_size is None:
+        kwargs["trainer_state"] = trainer_state
     logging = {name: value for name, value in (("log_extra", log_extra), ("log_metric", log_metric)) if value}
     call = dict(prompts=prompts, completions=completions, completion_ids=completion_ids, **kwargs)
     calls = [{**call, **_reward_callbacks(func, logging)} for func in reward_funcs]
@@ -824,11 +844,16 @@ def calculate_rewards(
         rewards[:, index] = [np.nan if value is None else value for value in output]
 
     async def score(index):
-        store(index, await reward_funcs[index](**calls[index]))
+        func = reward_funcs[index]
+        if _is_async_callable(func):
+            store(index, await func(**calls[index]))
+        else:
+            store(index, await asyncio.to_thread(lambda: list(func(**calls[index]))))
 
+    threaded = group_size is not None and _in_event_loop()
     pending = []
     for index, func in enumerate(reward_funcs):
-        if _is_async_callable(func):
+        if threaded or _is_async_callable(func):
             pending.append(index)
         else:  # store now: a later sync call may overwrite the buffer returned here
             store(index, func(**calls[index]))
@@ -1491,6 +1516,7 @@ class GRPOSampling:
     repetition_penalty: float = 1.0
     min_p_first: bool = False  # vLLM's order: min-p before top-k and top-p
     suppressed: tuple = ()
+    strict_top_k: bool = False
 
     def __post_init__(self):
         if self.top_k == -1:
@@ -1560,8 +1586,11 @@ def hf_logits_filter(sampling, logits):
         return mx.where(mx.arange(vocab) == mx.argmax(logits, axis=-1, keepdims=True), logits, removed)
     if sampling.top_k:
         kept = vocab - min(int(sampling.top_k), vocab)
-        cutoff = mx.sort(logits, axis=-1)[..., kept:kept + 1]
-        logits = mx.where(logits < cutoff, removed, logits)
+        if sampling.strict_top_k:
+            below = mx.argsort(mx.argsort(logits, axis=-1), axis=-1) < kept
+        else:
+            below = logits < mx.sort(logits, axis=-1)[..., kept:kept + 1]
+        logits = mx.where(below, removed, logits)
     if sampling.top_p < 1.0:
         # Drops by sorted position as HF does, since a value cutoff keeps every tie; the most likely token always survives, as HF's min_tokens_to_keep=1.
         order = mx.argsort(logits, axis=-1)
@@ -2372,7 +2401,7 @@ class GRPOBatchPlan:
         defaults = GenerationDefaults(
             max_tokens=self.sampling.max_tokens, stop_token_ids=self.stop_ids,
             logits_warp=None if processed else _rollout_sampling(recorded, (), self.captures)[1], batched_draws=True,
-            logprob_arrays=self.captures, logprob_top_k=self.sampler_head, draw_filter=draw,
+            logprob_arrays=self.captures, logprob_top_k=self._engine_head, draw_filter=draw,
             token_ids_only=True,  # completions are decoded once, after the cut
             completion_batch_size=rows, share_prompt_prefill=share,
             # Rows prefilled already start decoding at once; full prompts keep the ordinary prefill width.
@@ -2494,21 +2523,15 @@ class GRPOBatchPlan:
                 ]
             reward_prompts, completions = reward_prompts_and_completions(original, texts)
         extra, logged = {}, {}
-        rewards = calculate_rewards(
-            self._reward_funcs, rows, prompts=reward_prompts, completions=completions,
-            completion_ids=self._reward_ids(completion_ids, results), trainer_state=self._trainer_state,
-            excluded=self.reward_excluded_columns,
-            media=media,
-            log_extra=lambda column, values: extra.setdefault(column, []).extend(values),
-            log_metric=lambda name, value: logged.setdefault(name, []).append(float(value)),
-        )
+        reward_ids = self._reward_ids(completion_ids, results)
+        rewards = self._rewards(rows, reward_prompts, completions, reward_ids, extra, logged, media)
         for name, values in logged.items():
             self._record(name, sum(values) / len(values))
         advantages, reward_stats = self._advantages(rewards, truncated)
         self._record_generation(lengths, truncated, rewards, reward_stats)
         if self._npr is not None:
             self._npr_record(prompts, rewards)
-        kept = ~truncated if self.mask_truncated_completions else np.ones_like(truncated)
+        kept = self._kept(truncated)
         weights = None
         if self.sample_weighting is not None:
             exclude, prompt_level = self.sample_weighting
@@ -2532,7 +2555,7 @@ class GRPOBatchPlan:
         # Shuffled before scoring so each old/reference chunk is one micro-batch at its own width, and a first iteration's ratio is exactly 1 when eager.
         order = self._shuffled(visit, len(prompts))
         # Exactly zero, not TRL's zero std: rewards closer than its tolerance still have a gradient.
-        dead = (advantages == 0) & self.skip_zero_advantage
+        dead = self._dead(advantages, kept)
         eager = False
         if self._prefix:
             # Whole groups in each micro-batch; grpo_prefix_grouping admits only layouts whose block is a whole generation.
@@ -2654,6 +2677,23 @@ class GRPOBatchPlan:
         mask = table([(np.arange(len(row)) >= prompt - 1) * np.float32(keep) for row, prompt, keep in zip(old, prompt_lengths, kept)])
         return int((rollout_rs_keep(table(old) - table(sampling), mask, self.retained_rs) & (mask > 0)).sum().item())
 
+    def _rewards(self, rows, prompts, completions, completion_ids, extra, logged, media=None):
+        return calculate_rewards(
+            self._reward_funcs, rows, prompts=prompts, completions=completions,
+            completion_ids=completion_ids, trainer_state=self._trainer_state, excluded=self.reward_excluded_columns, media=media,
+            log_extra=lambda column, values: extra.setdefault(column, []).extend(values),
+            log_metric=lambda name, value: logged.setdefault(name, []).append(float(value)),
+        )
+
+    def _dead(self, advantages, kept):
+        """Rows whose micro-steps the trainer counts unrun; exactly zero, not TRL's zero std, since a rounded group mean
+        leaves a tiny advantage that still has gradient."""
+        return (advantages == 0) & self.skip_zero_advantage
+
+    def _kept(self, truncated):
+        """Rows the loss trains on (its mask), after _advantages."""
+        return ~truncated if self.mask_truncated_completions else np.ones_like(truncated)
+
     def _skipped_stats(self, completion_length):
         stats = np.zeros(len(self._loss_metrics) + 1, dtype=np.float32)
         stats[self._loss_metrics.index("completion_length")], stats[-1] = completion_length, 1.0
@@ -2673,6 +2713,10 @@ class GRPOBatchPlan:
     @property
     def captures(self):
         return self.rollout_old or self.sampler_logps or bool(self.sampler_head)
+
+    @property
+    def _engine_head(self):
+        return self.sampler_head
 
     def _rollout_heads(self, prompts, results):
         """Each row's sampler head as _rollout_logps lays out its log-probs: id -1 over the prompt."""
@@ -2954,7 +2998,7 @@ def create_grpo_batch_plan(
     first_pass_old_logps=False,
     rollout_logprobs_as_old=False, sampler_logprobs=False, score_old_logps=False, sampler_head=0,
     untruncated_logprobs=False, truncated_support=None, retained_rs=None, vllm_placeholders=None, token_advantages=False,
-    chat_template_kwargs=None, plan_class=GRPOBatchPlan,
+    chat_template_kwargs=None, plan_class=GRPOBatchPlan, stream=False,
 ):
     """batch_size counts completions, not prompts."""
     if processor is not None:
@@ -2982,16 +3026,27 @@ def create_grpo_batch_plan(
     # Windows restart with generations, which open a multiple of gcd(repeats, grad_accum) micro-steps in.
     first_pass = math.gcd(repeats, grad_accum) if first_pass_old_logps and with_old_logps and not (rollout_old or score_old_logps) else 0
     order = _RepeatSamplerOrder(len(prompt_ids), _normalize_seed(seed), shuffle)
-    npr = _npr_settings()
+    npr = None if stream else _npr_settings()
 
     def batches_for_epoch(epoch):
         prompts = order(0 if npr else epoch)  # No-Positive-Resampling draws each later epoch as it starts
         return _grpo_batches(prompts, chunk, repeats)
 
-    schedule, cycle_length = _finite_batch_schedule(
-        batches_for_epoch, num_batches=num_batches, num_epochs=num_epochs,
-        grad_accum=grad_accum,
-    )
+    if stream and prompt_ids:
+        if num_batches is None:  # TRL stops once a step ends with its target of groups (all of a step's rows) begun
+            groups = math.ceil(len(prompt_ids) * (1 if num_epochs is None else num_epochs))
+            num_batches = ((groups - 1) * num_generations // (batch_size * grad_accum) + 1) * grad_accum
+        generations = -(-num_batches // repeats)
+        flow = [prompt for epoch in range(-(-generations * chunk // len(prompt_ids))) for prompt in order(epoch)]
+        schedule = tuple(
+            tuple(flow[start:start + chunk]) for start in range(0, generations * chunk, chunk) for _ in range(repeats)
+        )[:num_batches]
+        cycle_length = len(schedule)
+    else:
+        schedule, cycle_length = _finite_batch_schedule(
+            batches_for_epoch, num_batches=num_batches, num_epochs=num_epochs,
+            grad_accum=grad_accum,
+        )
     if not cycle_length:
         raise ValueError(
             f"Unsloth MLX GRPO: the dataset has {len(prompt_ids)} prompt(s), fewer "
@@ -4325,6 +4380,278 @@ def make_online_dpo_loss_fn(beta, loss_type, *, scorer=None, differentiated=True
     loss_fn._unsloth_preference_metrics = ONLINE_DPO_METRICS
     loss_fn._unsloth_preference_stats_width = len(ONLINE_DPO_METRICS) + 1
     loss_fn._unsloth_preference_report = report
+    loss_fn._unsloth_cce_compaction = bool(getattr(scorer, "compaction", False))
+    loss_fn._unsloth_grpo_scorer = scorer
+    if scorer is not None:
+        loss_fn._unsloth_cce_backend = "runtime-cce"
+    return loss_fn
+
+
+def async_grpo_advantages(rewards_per_func, num_generations):
+    """TRL's AsyncGRPO advantages (unweighted rewards standardized over each group's scored rows, 0 for unscored ones),
+    which rows lie in groups TRL drops (all scored rewards equal), and the reward statistics."""
+    rewards = np.nansum(rewards_per_func, axis=1).astype(np.float64)
+    rewards[np.isnan(rewards_per_func).all(axis=1)] = np.nan
+    groups = rewards.reshape(-1, num_generations)
+    advantages, dropped, stuck = np.zeros_like(groups), np.zeros(len(groups), dtype=bool), []
+    for index, group in enumerate(groups):
+        scored = group[~np.isnan(group)]
+        if len(scored):
+            advantages[index, ~np.isnan(group)] = (scored - scored.mean()) / (scored.std() + 1e-8)
+            stuck.extend([scored.mean()] if np.all(scored == scored[0]) else [])
+        dropped[index] = np.all(scored == scored[:1])
+    scored = rewards[~np.isnan(rewards)]  # TRL's rates: (sum, count) over a logging window
+    stats = {"reward": (float(scored.sum()), len(scored)), "frac_zero_std_groups": (float(dropped.sum()), len(dropped)),
+             "reward_zero_std_groups": (float(np.sum(stuck)), len(stuck))}
+    return advantages.reshape(-1).astype(np.float32), np.repeat(dropped, num_generations), stats
+
+
+class AsyncGRPOBatchPlan(GRPOBatchPlan):
+    """Groups in generation order; a dropped group's rows are never weighed or measured, as TRL never trains them, and a
+    window of only those makes no update (it still takes a step, which TRL's would not)."""
+
+    def __init__(self, *args, max_dropped_groups=None, centering=0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.max_dropped_groups, self.centering = max_dropped_groups, centering
+        self.forward_zero_advantage = False  # score centering forwards GRPO's for its metrics; TRL never forwards these
+        self._dropped = None
+        self._dropped_in_a_row = self._resumed_at = 0
+        self.sampler_head += bool(self.sampler_head)  # TRL's vLLM head: the best, and the sampled token outside them
+
+    @property
+    def _engine_head(self):
+        return max(self.sampler_head - 1, 0)
+
+    def _rollout_heads(self, prompts, results):
+        mx.eval([result.logprob_array for result in results])
+        rows = []
+        for (ids, logps), (sampled, _), result in zip(super()._rollout_heads(prompts, results), self._cut(results), results):
+            pad = len(ids) - len(sampled)
+            token = np.concatenate([np.full(pad, -1), sampled]).astype(np.int32)
+            best = np.argsort(-logps, axis=1, kind="stable")
+            ids, logps = np.take_along_axis(ids, best, axis=1), np.take_along_axis(logps, best, axis=1)
+            logp = np.concatenate([np.zeros(pad, np.float32), np.array(result.logprob_array.astype(mx.float32))])
+            outside = (token >= 0) & ~(ids[:, :self.centering] == token[:, None]).any(axis=1)
+            ids = np.where(outside[:, None] & (ids == token[:, None]), -1, ids)  # moved to the last column
+            rows.append((np.concatenate([ids, np.where(outside, token, -1)[:, None]], axis=1),
+                         np.concatenate([logps, np.where(outside, logp, 0)[:, None]], axis=1)))
+        return rows
+
+    def _shuffled(self, visit, rows):
+        return np.arange(rows)
+
+    def _rewards(self, rows, prompts, completions, completion_ids, extra, logged, media=None):
+        groups = range(0, len(completion_ids), self.num_generations)
+        distinct = sum(len(set(map(tuple, completion_ids[start:start + self.num_generations]))) for start in groups)
+        self._metrics.setdefault("completions/duplicate_frac", []).append(
+            (len(completion_ids) - distinct, len(completion_ids))
+        )
+        return calculate_rewards(
+            self._reward_funcs, rows, prompts=prompts, completions=completions, completion_ids=completion_ids,
+            trainer_state=None, excluded=self.reward_excluded_columns, media=media, group_size=self.num_generations,
+        )
+
+    def _dead(self, advantages, kept):
+        return ~kept
+
+    def _skipped_stats(self, completion_length):
+        return async_grpo_empty_stats(self._loss_metrics)
+
+    def start_at(self, visit):
+        # The prompt stream is fixed: a resumed run regenerates the generation it stopped in and trains its other slots.
+        super().start_at(visit - visit % self._repeats)
+        self._resumed_at = visit
+
+    def _warn_truncation(self, rate):
+        pass
+
+    def _record_generation(self, lengths, truncated, rewards, reward_stats):
+        super()._record_generation(lengths, truncated, rewards, {})
+        for column, reward_func in enumerate(self._reward_funcs):
+            scored = rewards[:, column][~np.isnan(rewards[:, column])]
+            means = f"rewards/{reward_function_name(reward_func)}/mean"
+            reward_stats[means] = tuple(np.add(reward_stats.get(means, (0.0, 0)), (scored.sum(), len(scored))))
+            self._metrics[means].pop()
+        for name, rate in reward_stats.items():
+            self._metrics.setdefault(name, []).append(rate)
+        terminated = lengths[~truncated]  # TRL's length rates; terminated extrema only of terminated replies
+        for name, values in (("mean_length", lengths), ("mean_terminated_length", terminated)):
+            self._metrics[f"completions/{name}"][-1] = (float(values.sum()), len(values))
+        for name in ("min", "max") if not len(terminated) else ():
+            self._metrics[f"completions/{name}_terminated_length"].pop()
+
+    def pop_metrics(self):
+        recorded, self._metrics, values = self._metrics, {}, {}
+        for name, entries in recorded.items():
+            if entries and isinstance(entries[0], tuple):
+                total, count = map(sum, zip(*entries))
+                if count:
+                    values[name] = total / count
+            elif valid := [value for value in entries if not np.isnan(value)]:
+                values[name] = float({"max": max, "min": min}.get(_extremum(name), np.mean)(valid))
+        self.empty_metrics = recorded.keys() - values.keys()
+        return values
+
+    def _finish_generation(self, visit, *args):
+        # Only groups with a slot this run trains count: not those before a resume, nor past the last step.
+        first = max(self._resumed_at - visit, 0) * self.batch_size
+        end = min(self._repeats, len(self._schedule) - visit) * self.batch_size
+        self._trained_groups = slice(first // self.num_generations, -(-end // self.num_generations))
+        return super()._finish_generation(visit, *args)
+
+    def _advantages(self, rewards, truncated):
+        advantages, self._dropped, stats = async_grpo_advantages(rewards, self.num_generations)
+        for dropped in self._dropped[::self.num_generations][self._trained_groups]:
+            self._dropped_in_a_row = self._dropped_in_a_row + 1 if dropped else 0
+            if self.max_dropped_groups is not None and self._dropped_in_a_row >= self.max_dropped_groups:
+                raise RuntimeError(
+                    f"Unsloth MLX AsyncGRPO: the last {self._dropped_in_a_row} generated groups were all dropped, "
+                    "because the rewards of each group were equal, so nothing can be trained. Check that the reward "
+                    "functions return different rewards for different completions."
+                )
+        return advantages, stats
+
+    def _kept(self, truncated):
+        return ~self._dropped
+
+
+ASYNC_GRPO_METRICS = (
+    "sampling/importance_sampling_ratio/min", "sampling/importance_sampling_ratio/mean",
+    "sampling/importance_sampling_ratio/max", "sampling/sampling_logp_difference/mean",
+    "sampling/sampling_logp_difference/max", "clip_ratio/low_mean", "clip_ratio/high_mean", "clip_ratio/region_mean",
+    "clip_ratio/low_min", "clip_ratio/high_max", "sampling/masked_mean",
+)
+
+
+def async_grpo_terms(new, old, advantages, mask, *, low, high, epsilon_low, epsilon_high, head=None, train_head=None):
+    """TRL's AsyncGRPO per-token loss against the sampler's log-probs old (score centering given the sampler's top-k
+    head and the trainer's log-probs at it, else clipped; a ratio outside [low, high] masked), log-ratio, head mass."""
+    zero = mx.array(0.0, mx.float32)
+    log_ratio = mx.where(mask > 0, new - old, zero)
+    coef_1 = mx.exp(log_ratio)
+    is_masked = (coef_1 < low) | (coef_1 > high)
+    advantages = advantages[:, None]
+    if head is None:
+        coef_2 = mx.clip(coef_1, 1 - epsilon_low, 1 + epsilon_high)
+        per_token = -mx.minimum(coef_1 * advantages, coef_2 * advantages) * (~is_masked)
+        return per_token, log_ratio, None
+    q = mx.where(head[0] >= 0, mx.exp(head[1]), zero)
+    member = q > 0
+    p = mx.where(member, mx.exp(mx.stop_gradient(train_head)), zero)
+    kept_head = mx.where((p >= low * q) & (p <= high * q), p, zero)
+    tail_ratio = mx.maximum(1 - p.sum(-1), zero) / mx.maximum(1 - q.sum(-1), mx.array(np.finfo(np.float32).tiny))
+    tail = ((tail_ratio >= low) & (tail_ratio <= high)).astype(mx.float32)
+    residual = mx.stop_gradient(kept_head - tail[..., None] * p)
+    weight = mx.stop_gradient(mx.where(is_masked, zero, coef_1))
+    correction = (residual * mx.where(member, train_head, zero)).sum(-1)
+    return -advantages * (weight * new - correction), log_ratio, q.sum(-1)
+
+
+def replay_candidates(new, train_head, old, head):
+    """The policy's (new, train_head) and the sampler's (old, head) log-probs, each renormalized over the candidates
+    top-k / top-p / min-p left the token's draw: the head's entries of nonzero probability."""
+    member = (head[0] >= 0) & (head[1] > -mx.inf)
+    drawn = member.any(-1)
+
+    def mass(logps):
+        kept = mx.where(drawn[..., None], mx.where(member, logps, -mx.inf), mx.array(0.0, mx.float32))
+        return mx.where(drawn, mx.logsumexp(kept, axis=-1), mx.array(0.0, mx.float32))
+
+    policy, sampler = mass(train_head), mass(head[1])
+    return new - policy, train_head - policy[..., None], old - sampler, (head[0], head[1] - sampler[..., None])
+
+
+def _extremum(name):
+    """TRL's reduction of a logged metric: "max" or "min" when its last part names one, else its mean."""
+    words = name.split("/")[-1].split("_")
+    return "max" if "max" in words else "min" if "min" in words else None
+
+
+def async_grpo_empty_stats(names):
+    """A micro-batch with no trained token: no count, and extrema any trained one replaces."""
+    return np.array([{"max": -np.inf, "min": np.inf}.get(_extremum(name), 0.0) for name in names] + [0.0], np.float32)
+
+
+def async_grpo_stats(log_ratio, advantages, mask, epsilon_low, epsilon_high, low, high, mass=None, entropies=None):
+    """A micro-batch's metrics over its trained tokens, as TRL logs them per micro-batch; one with none counts 0."""
+    keep = mask > 0
+    coef_1 = mx.exp(log_ratio)
+    count = mx.maximum(mask.sum(), mx.array(1.0))
+    tokens = lambda values: (values * mask).sum() / count  # noqa: E731
+    advantages = advantages[:, None]
+    low_clip = ((coef_1 < 1 - epsilon_low) & (advantages < 0)).astype(mx.float32)
+    high_clip = ((coef_1 > 1 + epsilon_high) & (advantages > 0)).astype(mx.float32)
+    rows = mask.sum(-1) > 0
+    per_row = lambda values: (values * mask).sum(-1) / mx.maximum(mask.sum(-1), mx.array(1.0))  # noqa: E731
+    difference = mx.abs(log_ratio)
+    values = [
+        mx.where(keep, coef_1, mx.inf).min(), tokens(coef_1), mx.where(keep, coef_1, -mx.inf).max(),
+        tokens(difference), mx.where(keep, difference, -mx.inf).max(),
+        tokens(low_clip), tokens(high_clip), tokens(mx.maximum(low_clip, high_clip)),
+        mx.where(rows, per_row(low_clip), mx.inf).min(), mx.where(rows, per_row(high_clip), -mx.inf).max(),
+        tokens(((coef_1 < low) | (coef_1 > high)).astype(mx.float32)),
+    ]
+    values += [] if mass is None else [tokens(mass)]
+    values += [] if entropies is None else [tokens(entropies)]
+    return mx.stop_gradient(mx.stack([*values, rows.any().astype(mx.float32)]).astype(mx.float32))
+
+
+def make_async_grpo_loss_fn(args, *, sampler_head, scorer=None, differentiated=True, ga_token_mean=True):
+    """AsyncGRPO's per-micro-batch token-mean loss, weighed by its trained tokens (CUDA Unsloth's default token mean over
+    the accumulation window) or, without ga_token_mean, equally (TRL's before 1.20); one with none weighs nothing. Score
+    centering, filtered sampling and entropy need the full logits, so CCE scores only the plain clipped objective."""
+    scorer = None if sampler_head else scorer
+    centering, replays = args.num_sampler_logprobs if args.score_centering else 0, _filtered(grpo_sampling(args))
+    entropy = False if scorer is None else None
+    logps = grpo_logps(args.temperature, scorer, differentiated=differentiated, entropy=entropy)
+    low, high = args.vllm_importance_sampling_clip_min, args.vllm_importance_sampling_clip_max
+    bounds = dict(low=low, high=high, epsilon_low=args.epsilon, epsilon_high=args.epsilon_high)
+    names = (*ASYNC_GRPO_METRICS, *(("sampling/sampler_mass",) if centering else ()),
+             *(("entropy",) if entropy is not None else ()))
+
+    def loss_fn(
+        model, batch, lengths, normalizers, advantages, kept, old=None, ref=None, cce_indices=None, weights=None,
+        prefix=None, sampling=None, head=None,
+    ):
+        new = logps(model, batch, lengths, cce_indices, prefix, **({} if head is None else {"head": head[0]}))
+        train_head = entropies = None
+        if head is not None:
+            new, train_head = new
+        if entropy is not None:
+            new, entropies = new
+        if replays:
+            new, train_head, old, head = replay_candidates(new, train_head, old, head)
+        if not centering:
+            head = None
+        elif head[0].shape[-1] > centering + 1:  # TRL centers on the sampler's num_sampler_logprobs best, and the sampled token
+            top = mx.array([*range(centering), -1])
+            head, train_head = (head[0][..., top], head[1][..., top]), train_head[..., top]
+        mask = _response_mask(_preference_ids(batch)[:, 1:], lengths) * kept[:, None].astype(mx.float32)
+        per_token, log_ratio, mass = async_grpo_terms(
+            new, old, advantages, mask, head=head, train_head=train_head, **bounds,
+        )
+        tokens = mask.sum()
+        loss = (per_token * mask).sum() / mx.maximum(tokens, mx.array(1.0))
+        stats = async_grpo_stats(
+            log_ratio, advantages, mask, args.epsilon, args.epsilon_high, low, high, mass, entropies,
+        )
+        return loss, (tokens if ga_token_mean else tokens > 0).astype(mx.int32), stats
+
+    loss_fn._unsloth_supervised_tokens = lambda batch_data: _supervised_tokens((None, batch_data[1] * batch_data[4][:, None]))  # kept rows'  # noqa: E501
+    loss_fn._unsloth_preference_metrics = names
+    loss_fn._unsloth_skip_empty_eval = True
+    loss_fn._unsloth_preference_empty = async_grpo_empty_stats
+    loss_fn._unsloth_preference_stats_width = len(names) + 1
+    kinds = [_extremum(name) for name in names] + [None]
+    is_max, is_min = mx.array([kind == "max" for kind in kinds]), mx.array([kind == "min" for kind in kinds])
+    loss_fn._unsloth_preference_combine = lambda total, stats: mx.where(
+        is_max, mx.maximum(total, stats), mx.where(is_min, mx.minimum(total, stats), total + stats),
+    )
+    loss_fn._unsloth_preference_report = lambda summed: {  # TRL logs no window without a trained token
+        name: summed[index] if kinds[index] else summed[index] / summed[len(names)]
+        for index, name in enumerate(names) if summed[len(names)]
+    }
+    loss_fn._unsloth_skipped_weight = 0
     loss_fn._unsloth_cce_compaction = bool(getattr(scorer, "compaction", False))
     loss_fn._unsloth_grpo_scorer = scorer
     if scorer is not None:
