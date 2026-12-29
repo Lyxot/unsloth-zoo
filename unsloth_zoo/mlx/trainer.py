@@ -522,6 +522,7 @@ from .utils import (
     apply_gelu_approx_finite_grad,
     audio_merge_patch_needed,
     freeze_audio_modules,
+    _raw_row_has_audio,
     install_audio_merge_patch,
     remove_audio_merge_patch,
     make_cce_loss_fn,
@@ -5661,6 +5662,9 @@ class MLXTrainer:
                     wait_for_async_checkpoint(self)
                     return result
         finally:
+            for module, keys in getattr(self, "_temporary_audio_freezes", ()):
+                module.unfreeze(keys=keys, recurse=False)
+            self._temporary_audio_freezes = []
             if getattr(self, "_audio_merge_patched", False):
                 remove_audio_merge_patch(self.model)
                 self._audio_merge_patched = False
@@ -6094,7 +6098,17 @@ class MLXTrainer:
                     "(its own merge misplaces padded rows)."
                 )
         if self._is_vlm:
-            frozen_audio = freeze_audio_modules(self.model)
+            full_sft = not preference_kind and getattr(self.model, "_unsloth_full_finetuning", False)
+            self._temporary_audio_freezes = []
+            train_audio = full_sft
+            if full_sft and isinstance(batches, FiniteVLMBatchPlan):
+                train_audio = self._distributed_any_flag(
+                    any(_raw_row_has_audio(row.item) for row in batches.rows)
+                )
+            frozen_audio = freeze_audio_modules(
+                self.model, train_inputs=train_audio,
+                temporary=self._temporary_audio_freezes if full_sft else None,
+            )
             if frozen_audio:
                 print(
                     "Unsloth: audio modules kept frozen during training "

@@ -10650,7 +10650,7 @@ def _audio_fixed_budget(processor, config=None):
 
 _AUDIO_TOWER_ATTRS = (
     "audio_tower", "embed_audio", "audio_encoder", "audio_projection",
-    "audio_projection_layer", "sound_encoder", "sound_projection",
+    "audio_projection_layer", "audio_projector", "sound_encoder", "sound_projection",
 )
 _AUDIO_OUTPUT_ATTRS = ("talker", "code2wav")
 
@@ -10780,11 +10780,12 @@ def _masked_scatter_rowwise(embeds, mask, source):
     return mx.where(flat_mask, aligned, embeds.flatten()).reshape(embeds.shape)
 
 
-def freeze_audio_modules(model):
-    """Audio modules are inference-only here: the merge assumes output is a fixed function of the clip."""
+def freeze_audio_modules(model, *, train_inputs=False, temporary=None):
+    """Only audio inputs participate in a full audio-to-text fine-tune."""
     frozen = []
     seen = set()
-    for attr in _AUDIO_TOWER_ATTRS + _AUDIO_OUTPUT_ATTRS:
+    attrs = _AUDIO_OUTPUT_ATTRS if train_inputs else _AUDIO_TOWER_ATTRS + _AUDIO_OUTPUT_ATTRS
+    for attr in attrs:
         for owner in (
             model,
             getattr(model, "language_model", None),
@@ -10797,7 +10798,13 @@ def freeze_audio_modules(model):
             if id(module) in seen:
                 continue
             seen.add(id(module))
+            if temporary is not None:
+                before = [(m, set(m._no_grad)) for _, m in module.named_modules()]
             module.freeze(recurse=True)
+            if temporary is not None:
+                for child, previous in before:
+                    if added := child._no_grad - previous:
+                        temporary.append((child, list(added)))
             frozen.append(attr)
     return frozen
 

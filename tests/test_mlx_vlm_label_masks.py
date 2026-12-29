@@ -4766,6 +4766,8 @@ def test_the_projection_after_the_audio_tower_is_frozen_too():
             self.audio_projection_layer = _Module()
 
     model = _MiniCPMOish()
+    assert not freeze_audio_modules(model, train_inputs=True)
+    assert not model.audio_tower.frozen and not model.audio_projection_layer.frozen
     assert set(freeze_audio_modules(model)) == {
         "audio_tower", "audio_projection_layer",
     }
