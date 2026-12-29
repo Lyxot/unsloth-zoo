@@ -4263,6 +4263,24 @@ def test_disagreeing_captures_of_one_sequence_route_naturally():
     assert state.r3_match(1, (7, 8))[0].tolist() == a.tolist()
 
 
+def test_media_rows_with_equal_tokens_keep_distinct_routes(monkeypatch):
+    monkeypatch.setenv(rr.ROUTING_REPLAY_ENV, "1")
+    monkeypatch.setenv(rr.ROUTING_REPLAY_R2_ENV, "1")
+    model, owner = _qwen3_moe(), object()
+    rr.install_routing_replay(model)
+    state, prompt = rr._state(model), (5, 6, 7)
+    routes = np.arange(8, dtype=np.int16).reshape(2, 4)
+    state.capture = {(i,): [prompt, [[row] * len(prompt) for _ in range(2)]] for i, row in enumerate(routes)}
+    state.finish_capture(id(owner))
+    sequences = [prompt + (8,)] * 2
+    rr.bind_rows(model, owner, sequences, 4, [1, 0])
+    assert np.array_equal(np.array(state.binding.forced[0])[:, 2], routes[::-1])
+    model(mx.array(sequences))
+    rr.bind_rows(model, owner, sequences, 4, [0, 1])
+    assert not state.binding.wanted
+    assert np.array_equal(np.array(state.binding.forced[1])[:, 2], routes)
+
+
 def test_r2_records_what_a_prefix_capture_misses_and_keeps_its_prefix(monkeypatch):
     monkeypatch.setenv(rr.ROUTING_REPLAY_ENV, "1")
     monkeypatch.setenv(rr.ROUTING_REPLAY_R2_ENV, "1")

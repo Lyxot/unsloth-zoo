@@ -1887,6 +1887,8 @@ class GRPOBatchPlan:
         self._current = None
         self._features = None
         self._model = None
+        self._vision_rollout = False
+        self._route_rows = None
         self._shape_plan = None
         self._cce_bounds = None
         self._families = None  # per schedule entry, once a compiled vision run surveys them
@@ -2203,7 +2205,7 @@ class GRPOBatchPlan:
 
     def _prefix_ids(self, batch, lengths, media=None, features=None):
         """The shared prefix stops short of the last prompt token, which predicts the completion."""
-        if not self._prefix or any(isinstance(item, _AudioClip) for _, items in media or () for item in items):
+        if not self._prefix or replay_installed(getattr(self, "_model", None)) or any(isinstance(item, _AudioClip) for _, items in media or () for item in items):
             return None
         size = self.num_generations
         rows, width = batch.shape
@@ -2267,7 +2269,7 @@ class GRPOBatchPlan:
                 values.extend([None] * len(chunk))
                 continue
             inputs, lengths, width, prefix = self._slot_inputs(visit, start, chunk, prompt_lengths, media, held)
-            self._bind_routes(chunk, width, None if media is None else media[start:start + self.batch_size])
+            self._bind_routes(chunk, width, start)
             logps = np.array(
                 scorer(inputs, mx.array(lengths), self._cce_indices(lengths, width), prefix), dtype=np.float32,
             )
@@ -2284,10 +2286,10 @@ class GRPOBatchPlan:
             batch, lengths, media, ids_only=prefix is not None, features=features, held=held, key=(start, width),
         ), lengths, width, prefix
 
-    def _bind_routes(self, sequences, width, media):
-        """Replayed MoE routes for the next forwards over these rows; media rows keep theirs."""
-        natural = () if media is None else {row for row, item in enumerate(media) if len(item[1])}
-        bind_rows(getattr(self, "_model", None), self, sequences, width, natural)
+    def _bind_routes(self, sequences, width, start):
+        rows = getattr(self, "_route_rows", None)
+        bind_rows(getattr(self, "_model", None), self, sequences, width,
+                  None if rows is None else rows[start:start + len(sequences)])
 
     def _generation_family_drift(self, visit, sequences, prompt_lengths, media):
         """The first micro-batch of a generation whose vision family left its survey, found before any is scored."""
@@ -2320,6 +2322,7 @@ class GRPOBatchPlan:
         # Read again each generation and held only for it: the plan keeps no pixels.
         encoded = {prompt: self._reencode(prompt, row) for prompt, row in read.items()} if self.vision else {}
         images = any(inputs is not None for *_, inputs in encoded.values())
+        self._vision_rollout = images
         if self._vllm_params is not None and (not images or self._vllm_takes(encoded)):
             with rollout(self._model, self, capture=False):
                 results = self._generate_vllm(visit, prompts, encoded if images else {})
@@ -2364,7 +2367,8 @@ class GRPOBatchPlan:
             # Rows prefilled already start decoding at once; full prompts keep the ordinary prefill width.
             prefill_batch_size=rows if text and share else GenerationDefaults.prefill_batch_size,
         )
-        with self._rollout_context(), rollout(self._model, self, capture=text):
+        self._vision_rollout = not text
+        with self._rollout_context(), rollout(self._model, self, capture=True):
             results = generate_module.generate_batch(
                 engine or self._model,
                 (getattr(self._processor, "tokenizer", self._processor) if text else self._processor) or self._tokenizer,
@@ -2534,6 +2538,7 @@ class GRPOBatchPlan:
         sequences = [
             tuple(self._prompt_ids[prompts[row]]) + tuple(completion_ids[row]) for row in order
         ]
+        self._route_rows = order.tolist() if self._vision_rollout and replay_installed(self._model) else None
         prompt_lengths = prompt_lengths[order]
         media = [encoded[prompts[row]][1:3] for row in order] if encoded else None
         eager = eager or any(_vlm_batch_carries_audio(inputs) for *_, inputs in encoded.values())
@@ -2604,7 +2609,8 @@ class GRPOBatchPlan:
                 scored = score(lambda batch: grpo_terminal_logps(
                     self._model, batch, self.score_temperature, terminal, excess=sampler is not None))
                 sampler = scored if sampler is None else [q + e for q, e in zip(sampler, scored)]
-            teacher = score(lambda batch: teacher_logps(self._model, batch, terminal))
+            with natural_routes(self._model):
+                teacher = score(lambda batch: teacher_logps(self._model, batch, terminal))
         finally:
             generate_module._restore_training_flags(flags)
         rows, gap, count = [], 0.0, 0
@@ -2792,7 +2798,7 @@ class GRPOBatchPlan:
         normalizers = [self.steps_per_generation, generation.generation_tokens]
         if self.entropy_bonus is not None:
             normalizers.append(self.entropy_bonus)
-        self._bind_routes(sequences, width, media)
+        self._bind_routes(sequences, width, position)
         materialized = (
             self._inputs(batch, lengths, media, ids_only=prefix is not None, features=features,
                          held=generation.vision_inputs, key=(position, width)), mx.array(lengths),
@@ -3963,7 +3969,8 @@ class _Binding:
     """The routes forced in the forwards over `sequences` (padded to `width`), per slot; `record` asks R2 to store
     the routes of rows `wanted` for `owner`."""
 
-    def __init__(self, owner, sequences, width, forced, valid, active, wanted):
+    def __init__(self, owner, sequences, width, forced, valid, active, wanted, keys=None):
+        self.keys = sequences if keys is None else keys
         self.owner, self.sequences, self.width, self.rows = owner, sequences, width, len(sequences)
         self.forced, self.valid, self.active = forced, valid, active
         self.wanted, self.records = wanted, {}
@@ -4154,7 +4161,7 @@ class _Replay:
                    for row, s in enumerate(binding.sequences))
 
     def _capture(self, picked):
-        """Rollout forward: attribute this router's picks to the rows mlx-lm is running."""
+        """Rollout forward: attribute this router's picks to the rows the engine is running."""
         if self.capture_broken:
             return
         found = _batch_frame()
@@ -4192,7 +4199,7 @@ class _Replay:
         for row in binding.wanted:
             sequence = binding.sequences[row]
             routes = _padded([None if r is None else r[row] for r in records], len(sequence), -1, np.int16)
-            if table.setdefault(sequence, routes) is routes:
+            if table.setdefault(binding.keys[row], routes) is routes:
                 self.stats["r2_recorded"] += 1
         while len(table) > _MAX_R2_ROWS:
             table.pop(next(iter(table)))
@@ -4213,19 +4220,24 @@ class _Replay:
             return
         broken, self.capture_broken, self.capture_slot = self.capture_broken, False, None
         table = self.rollouts[owner] = {}
-        for tokens, ids in streams.values():
+        for uid, (tokens, ids) in streams.items():
             if broken or not tokens or any(len(routes) not in (0, len(tokens)) for routes in ids):
                 self.stats["missing_captures"] += 1
                 continue
             routes = _padded([np.stack(r) if r else None for r in ids], len(tokens), -1, np.int16)
             key = tuple(tokens)
-            table[key] = _agreed(routes, table[key]) if key in table else routes
+            if isinstance(uid, tuple):
+                table[uid[0]] = (key, routes)
+            else:
+                table[key] = _agreed(routes, table[key]) if key in table else routes
             self.stats["recorded"] += 1
 
-    def r3_match(self, owner, sequence):
+    def r3_match(self, owner, sequence, request=None):
         """(ids, tokens covered) of the latest rollout's longest capture sharing this row's start, its own first."""
         best, best_rank = None, (0, False)
-        for key, found in self.rollouts.get(owner, {}).items():
+        table = self.rollouts.get(owner, {})
+        matches = table.items() if request is None else ([table[request]] if request in table else [])
+        for key, found in matches:
             n = min(len(key), len(sequence))
             rank = (n, len(key) <= len(sequence))
             if n == 0 or rank < best_rank or key[:n] != sequence[:n]:
@@ -4279,7 +4291,18 @@ def _state(model):
 
 
 def _batch_frame():
-    """(uids, token chunk [rows, columns], real columns per row) of the mlx-lm batch calling the model now."""
+    """Attribute the current router call to the active tokens of each generation request."""
+    def rows(uids, chunk):
+        # Each mlx-vlm chunk starts its uid counter over. The adapter maps it back to the rollout.
+        outer = frame.f_back
+        while outer is not None:
+            if outer.f_code.co_name == "_drive" and "row_of" in outer.f_locals:
+                indices = outer.f_locals["row_of"]
+                uids = [(indices[uid],) for uid in uids]
+                break
+            outer = outer.f_back
+        return uids, chunk, [chunk.shape[1]] * len(uids)
+
     frame = sys._getframe(2)
     while frame is not None:
         local = frame.f_locals
@@ -4287,7 +4310,11 @@ def _batch_frame():
         uids = getattr(batch, "uids", None)
         if isinstance(uids, list) and frame.f_code.co_name == "_step" and "inputs" in local:
             chunk = np.array(local["inputs"]).reshape(len(uids), 1)
-            return uids, chunk, [1] * len(uids)
+            return rows(uids, chunk)
+        if isinstance(uids, list) and frame.f_code.co_name in ("prompt_step", "generate"):
+            ids = getattr(batch, "_input_ids", None)
+            if isinstance(ids, mx.array):
+                return rows(uids, np.array(ids[:, :local.get("n")]))
         if isinstance(uids, list) and frame.f_code.co_name == "prompt" and "lengths" in local and "tokens" in local:
             tokens, n = local["tokens"], local.get("n_to_process")
             if not isinstance(tokens, mx.array) or n is None:
@@ -4434,7 +4461,7 @@ def natural_routes(model):
 
 @contextmanager
 def rollout(model, owner, capture=True):
-    """A rollout of `owner`'s rows: R2 starts afresh, and the text engine's forwards are captured for R3."""
+    """A rollout of `owner`'s rows: R2 starts afresh, and the MLX engine's forwards are captured for R3."""
     state = _state(model)
     if state is None:
         yield False
@@ -4450,8 +4477,7 @@ def rollout(model, owner, capture=True):
             pass
     capturing = state.r3 and capture
     if state.r3 and not capture:
-        state.warn("uncaptured", "Unsloth: MLX routing replay captures rollout routes from mlx-lm text generation "
-                                 "only; rollouts of vision models, with images or from vLLM route naturally.")
+        state.warn("uncaptured", "Unsloth: vllm-metal does not return routed experts for rollout replay.")
     if capturing:
         state.capture = {}
         state.reset_visits()
@@ -4462,9 +4488,8 @@ def rollout(model, owner, capture=True):
             state.finish_capture(id(owner))
 
 
-def bind_rows(model, owner, sequences, width, natural=()):
-    """Force the routes of these rows (token tuples, padded to `width`) in the next forwards over them; rows in
-    `natural` (media) keep the trainer's routing. None unbinds."""
+def bind_rows(model, owner, sequences, width, request_rows=None):
+    """Bind padded sequences to their rollout. Equal token ids can carry different media."""
     state = _state(model)
     if state is None:
         return
@@ -4473,19 +4498,17 @@ def bind_rows(model, owner, sequences, width, natural=()):
         return
     owner = id(owner)
     sequences = [tuple(int(t) for t in sequence) for sequence in sequences]
+    keys = sequences if request_rows is None else list(zip(request_rows, sequences))
     found, wanted = [], []
     replayed = r2_replayed = unmatched = 0
     for row, sequence in enumerate(sequences):
-        routes = stored = None
-        if row not in natural:
-            stored = state.r2_tables.get(owner, {}).get(sequence) if state.r2 else None
-            covered = 0
-            if state.r3 and stored is None:
-                routes, covered = state.r3_match(owner, sequence)
-            routes = stored if stored is not None else routes
-            # As on torch, R2 records over a prefix capture only; mlx-lm feeds every token, so exact covers the row.
-            if state.r2 and stored is None and covered < len(sequence):
-                wanted.append(row)
+        stored = state.r2_tables.get(owner, {}).get(keys[row]) if state.r2 else None
+        routes, covered = stored, 0
+        if state.r3 and stored is None:
+            request = None if request_rows is None else request_rows[row]
+            routes, covered = state.r3_match(owner, sequence, request)
+        if state.r2 and stored is None and covered < len(sequence):
+            wanted.append(row)
         if stored is not None:
             r2_replayed += _tokens_replayed(stored)
         if routes is None:
@@ -4515,7 +4538,7 @@ def bind_rows(model, owner, sequences, width, natural=()):
         valid, active = [mx.array(v) for v in ok], [bool(v.any()) for v in ok]
     state.reset_visits()
     state.bound = owner
-    state.binding = _Binding(owner, sequences, width, forced, valid, active, wanted)
+    state.binding = _Binding(owner, sequences, width, forced, valid, active, wanted, keys)
 
 
 def routing_replay_stats(model):
