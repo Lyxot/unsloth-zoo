@@ -2423,16 +2423,20 @@ class GRPOBatchPlan:
         return [_VLLMRollout(output.outputs[0], eos, self._max_tokens[prompt], head)
                 for output, prompt in zip(outputs, prompts)]
 
-    def _finish_generation(self, visit, prompts, read, encoded, results):
+    def _cut(self, results):
         cut = [
             cut_completion(result.token_ids, result.finish_reason, eos_id=self.stop_ids, pad_id=self.pad_id,
                            stop_id=getattr(result, "stop_token_id", None), whole=isinstance(result, _VLLMRollout))
             for result in results
         ]
+        return [(ids, flag and getattr(result, "capped", True)) for (ids, flag), result in zip(cut, results)]
+
+    def _finish_generation(self, visit, prompts, read, encoded, results):
+        cut = self._cut(results)
         completion_ids = [ids for ids, _ in cut]
         rollout = self._rollout_logps(prompts, results, completion_ids) if self.rollout_old or self.sampler_logps else None
         heads = self._rollout_heads(prompts, results) if self.sampler_head else None
-        truncated = np.array([flag and getattr(result, "capped", True) for (_, flag), result in zip(cut, results)], dtype=bool)
+        truncated = np.array([flag for _, flag in cut], dtype=bool)
         rows = [read[prompt] for prompt in prompts]
         texts = [self._decode(ids) for ids in completion_ids]
         lengths = np.array([len(ids) for ids in completion_ids])
@@ -2458,9 +2462,7 @@ class GRPOBatchPlan:
         )
         for name, values in logged.items():
             self._record(name, sum(values) / len(values))
-        advantages, reward_stats = group_advantages(
-            rewards, self._reward_weights, self.num_generations, self.scale_rewards,
-        )
+        advantages, reward_stats = self._advantages(rewards, truncated)
         self._record_generation(lengths, truncated, rewards, reward_stats)
         if self._npr is not None:
             self._npr_record(prompts, rewards)
@@ -2639,6 +2641,9 @@ class GRPOBatchPlan:
             rows.append((np.concatenate([np.full((pad, ids.shape[1]), -1, np.int32), ids.astype(np.int32)]),
                          np.concatenate([np.zeros((pad, ids.shape[1]), np.float32), logps.astype(np.float32)])))
         return rows
+
+    def _advantages(self, rewards, truncated):
+        return group_advantages(rewards, self._reward_weights, self.num_generations, self.scale_rewards)
 
     def _reencode(self, prompt, row):
         encoded = _encode_grpo_prompt(
@@ -2893,7 +2898,7 @@ def create_grpo_batch_plan(
     first_pass_old_logps=False,
     rollout_logprobs_as_old=False, sampler_logprobs=False, score_old_logps=False, sampler_head=0,
     untruncated_logprobs=False, truncated_support=None, retained_rs=None, vllm_placeholders=None, token_advantages=False,
-    chat_template_kwargs=None,
+    chat_template_kwargs=None, plan_class=GRPOBatchPlan,
 ):
     """batch_size counts completions, not prompts."""
     if processor is not None:
@@ -2936,7 +2941,7 @@ def create_grpo_batch_plan(
             f"Unsloth MLX GRPO: the dataset has {len(prompt_ids)} prompt(s), fewer "
             f"than the {chunk} one generation samples from."
         )
-    return GRPOBatchPlan(
+    return plan_class(
         dataset, tokenizer, prompt_ids, max_tokens, schedule,
         cycle_length=cycle_length, num_generations=num_generations,
         batch_size=batch_size, steps_per_generation=steps_per_generation,
@@ -2964,7 +2969,7 @@ def create_grpo_eval_plan(
     with_reference=False, max_prompt_length=None, seed=None, processor=None, model_config=None, sample_weighting=None,
     rollout_logprobs_as_old=False, sampler_logprobs=False, sampler_head=0, untruncated_logprobs=False,
     truncated_support=None, vllm_placeholders=None, token_advantages=False,
-    chat_template_kwargs=None,
+    chat_template_kwargs=None, plan_class=GRPOBatchPlan,
 ):
     """Uses its own seed stream and does not advance num_input_tokens_seen."""
     if processor is not None:
@@ -2979,7 +2984,7 @@ def create_grpo_eval_plan(
     schedule = tuple(tuple(order[start:start + chunk]) for start in range(0, len(order), chunk))
     score_temperature = sampling.temperature if score_temperature is None else score_temperature
     rollout_old = bool(rollout_logprobs_as_old)
-    return GRPOBatchPlan(
+    return plan_class(
         dataset, tokenizer, prompt_ids, max_tokens, schedule,
         cycle_length=len(schedule), num_generations=num_generations,
         batch_size=batch_size, steps_per_generation=1, num_iterations=1,
@@ -3247,16 +3252,17 @@ def grpo_layout_options(objective, *, distributed=False):
 
 
 def grpo_prefix_grouping(
-    config, *, distributed=False, model=None, announced=None, hint=True, score_centering=0, truncated_support=None,
+    config, *, distributed=False, model=None, announced=None, hint=True, score_centering=0, truncated_support=None, objective=None,
 ):
     """prefix_grouper=None turns it on for the text models it fits; True warns why it is refused."""
     asked = config.prefix_grouper
     if asked is False or (not asked and model is None):
         return False
     batch_size, size = config.per_device_train_batch_size, config.num_generations
+    objective = objective or grpo_objective(config)
     checks = (
-        (config.loss_type == "bnpo", "loss_type='bnpo' normalizes each micro-batch by its own tokens"),
-        (grpo_objective(config).scores_entropy, "entropies are scored on the full logits"),
+        (objective.loss_type == "bnpo", "loss_type='bnpo' normalizes each micro-batch by its own tokens"),
+        (objective.scores_entropy, "entropies are scored on the full logits"),
         (score_centering, "score centering scores the full logits"),
         (truncated_support, "kept-set scoring scores the full logits"),
         (batch_size % size, f"per_device_train_batch_size={batch_size} holds no whole groups of num_generations={size}"),
@@ -3534,6 +3540,30 @@ def grpo_scores_old_apart():
     )
 
 
+GRPO_LOSS_OPTIONS = {
+    "unsloth_distillation_coef": (None, 0.0),
+    "delta": (None,), "importance_sampling_level": ("token",), "scale_rewards": ("group", True, "none", False),
+    "sapo_temperature_pos": (1.0,), "sapo_temperature_neg": (1.05,), "vespo_k_pos": (2.0,),
+    "vespo_lambda_pos": (3.0,), "vespo_k_neg": (3.0,), "vespo_lambda_neg": (2.0,),
+    "unsloth_sampler_kl_coef": (0.0, None), "unsloth_sampler_kl_estimator": ("k1", None),
+    "top_entropy_quantile": (1.0,), "entropy_coef": (0.0, None), "use_liger_loss": (False, None),
+    "zero_variance_exclude": (None, False), "loss_aggregation": (None, "token"),
+    "rollout_logprobs_as_old": (None, False), "vllm_importance_sampling_correction": (None, False),
+    "use_bias_correction_kl": (False,), "off_policy_mask_threshold": (None,), "use_adaptive_entropy": (False,),
+    "entropy_coef_min": (0.0,), "entropy_coef_max": (1.0,), "entropy_coef_delta": (0.005,), "entropy_target": (0.2,),
+}
+
+
+def refuse_grpo_options(trainer, kwargs, options):
+    if not kwargs.get("unsloth_sampler_kl_coef") and kwargs.get("unsloth_sampler_kl_estimator") == "k3":
+        kwargs = {**kwargs, "unsloth_sampler_kl_estimator": "k1"}  # it estimates no KL term, as on CUDA
+    unused = [
+        f"{name}={kwargs[name]!r}" for name, off in sorted(options.items()) if name in kwargs and kwargs[name] not in off
+    ]
+    if unused:
+        raise ValueError(f"Unsloth MLX {trainer} does not support {', '.join(unused)}.")
+
+
 def resolve_grpo_config(config):
     """CUDA Unsloth's GRPOConfig rewrites, then TRL 0.24's ``__post_init__``."""
     for name in ("chat_template_kwargs", "model_init_kwargs"):
@@ -3603,7 +3633,7 @@ def resolve_grpo_config(config):
         )
     if config.mask_truncated_completions is None:
         config.mask_truncated_completions = False
-    if getattr(config, "rollout_logprobs_as_old", None) is None:
+    if config.trains_grpo_loss and getattr(config, "rollout_logprobs_as_old", None) is None:
         config.rollout_logprobs_as_old = os.environ.get("UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD", "0") == "1"
     if config.rollout_logprobs_as_old and config.loss_type == "vespo":
         warnings.warn(
@@ -3662,10 +3692,11 @@ def resolve_grpo_config(config):
     count = config.num_generations_eval
     if count is not None and (not isinstance(count, (int, np.integer)) or isinstance(count, bool) or count < 1):
         raise ValueError("Unsloth MLX GRPO: num_generations_eval must be a positive integer.")
-    _resolve_scalerl_options(config)
+    if config.trains_grpo_loss:
+        _resolve_scalerl_options(config)
+        grpo_distillation_coef(config)
+        grpo_objective(config)
     _resolve_prefix_grouper(config)
-    grpo_distillation_coef(config)
-    grpo_objective(config)
     grpo_sampling(config)
 
 
@@ -3795,3 +3826,164 @@ def grpo_distillation_terminal_ids(config, tokenizer):
             "'<|im_end|>,<|endoftext|>'."
         )
     return tuple(ids)
+
+
+# log(float32 max) / 2, so exp of it squared (in the gradient) stays finite, as CUDA Unsloth caps it.
+_LOG_RATIO_CAP = 44.361419677734375
+
+
+def rloo_advantages(rewards_per_func, reward_weights, num_generations, *, kl=None, beta=0.0,
+                    reward_clip_range=None, normalize=False):
+    """TRL's RLOO advantages: unscorable rows (every reward None) leave the leave-one-out baseline and get 0."""
+    rewards_per_func = np.asarray(rewards_per_func, dtype=np.float64)
+    raw = np.nansum(rewards_per_func * np.asarray(reward_weights, dtype=np.float64)[None, :], axis=1)
+    raw[np.isnan(rewards_per_func).all(axis=1)] = np.nan
+    rewards = raw if reward_clip_range is None else np.clip(raw, *reward_clip_range)
+    if kl is not None:
+        rewards = rewards - beta * np.asarray(kl, dtype=np.float64)
+    groups = rewards.reshape(-1, num_generations)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        counts = (~np.isnan(groups)).sum(axis=1, keepdims=True)
+        baselines = (np.nansum(groups, axis=1, keepdims=True) - groups) / (counts - 1)
+        advantages = (groups - baselines).reshape(-1)
+        if normalize:
+            advantages = (advantages - np.nanmean(advantages)) / (np.nanstd(advantages, ddof=1) + 1e-4)
+        group_std = np.nanstd(groups, axis=1, ddof=1) if num_generations > 1 else np.zeros(len(groups))
+        stats = {
+            "reward": float(np.nanmean(raw)),
+            "reward_std": float(np.nanstd(raw, ddof=1)),
+            "frac_reward_zero_std": float(np.isclose(group_std, 0.0).mean()),
+        }
+    return np.nan_to_num(advantages, nan=0.0).astype(np.float32), stats
+
+
+class RLOOBatchPlan(GRPOBatchPlan):
+    """A GRPO plan whose advantages are RLOO's; beta scores the policy and reference before advantages need them."""
+
+    def __init__(self, *args, beta=0.0, reward_clip_range=None, normalize_advantages=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.beta = float(beta)
+        self.reward_clip_range = reward_clip_range
+        self.normalize_advantages = bool(normalize_advantages)
+        self._kl = None
+
+    def _finish_generation(self, visit, prompts, read, encoded, results):
+        self._kl = self._sequence_kl(visit, prompts, encoded, results) if self.beta else None
+        return super()._finish_generation(visit, prompts, read, encoded, results)
+
+    def _sequence_kl(self, visit, prompts, encoded, results):
+        cut = self._cut(results)
+        sequences = [tuple(self._prompt_ids[prompt]) + tuple(ids) for prompt, (ids, _) in zip(prompts, cut)]
+        prompt_lengths = np.array([len(self._prompt_ids[prompt]) for prompt in prompts])
+        media = [encoded[prompt][1:3] for prompt in prompts] if encoded else None
+        # Rows are still in generation order, not the layout a vision family's compiled step was surveyed for.
+        self._eager_generation = self._families is not None
+        try:
+            policy = self._score(
+                lambda batch, lengths, indices, prefix: mx.stop_gradient(
+                    self._logps(self._model, batch, lengths, indices, prefix)),
+                visit, sequences, prompt_lengths, media,
+            )
+            reference = self._score(
+                lambda batch, lengths, indices, prefix: self._reference_policy.forward(
+                    self._model, batch, lengths,
+                    response_scorer=lambda model, batch, lengths: self._reference_logps(
+                        model, batch, lengths, indices, prefix),
+                ),
+                visit, sequences, prompt_lengths, media,
+            )
+        finally:
+            self._eager_generation = False
+        kept = [not (self.mask_truncated_completions and truncated) for _, truncated in cut]
+        kl = np.array([
+            float((p[start - 1:] - r[start - 1:]).sum()) if keep else 0.0
+            for p, r, start, keep in zip(policy, reference, prompt_lengths, kept)
+        ])
+        tokens = sum(len(ids) for (ids, _), keep in zip(cut, kept) if keep)
+        self._record("kl", kl.sum() / max(tokens, 1))
+        return kl
+
+    def _warn_truncation(self, rate):
+        pass  # GRPO's only, as in CUDA Unsloth
+
+    def _advantages(self, rewards, truncated):
+        return rloo_advantages(
+            rewards, self._reward_weights, self.num_generations, kl=self._kl, beta=self.beta,
+            reward_clip_range=self.reward_clip_range, normalize=self.normalize_advantages,
+        )
+
+
+def rloo_terms(objective, new, advantages, mask, old=None):
+    """TRL's RLOO clipped objective on the sequence-summed log-ratio, per sequence; also the uncapped ratio."""
+    keep = mask > 0
+    zero = mx.array(0.0, mx.float32)
+    new = mx.where(keep, new, zero)
+    if isinstance(old, tuple):  # old log-probs not yet known are the step's own
+        old = mx.where(old[1], old[0], mx.stop_gradient(new))
+    old = mx.stop_gradient(new) if old is None else mx.where(keep, old, zero)
+    log_ratio = ((new - old) * mask).sum(-1)
+    cap = mx.where(advantages > 0, mx.array(np.log1p(objective.epsilon_high), mx.float32), mx.array(_LOG_RATIO_CAP))
+    coef_1 = mx.exp(mx.minimum(log_ratio, cap))
+    coef_2 = mx.clip(coef_1, 1 - objective.epsilon, 1 + objective.epsilon_high)
+    per_sequence = -mx.minimum(coef_1 * advantages, coef_2 * advantages)
+    return per_sequence, mx.exp(mx.stop_gradient(log_ratio))
+
+
+RLOO_CLIP_METRICS = (
+    "clip_ratio/low_mean", "clip_ratio/low_min", "clip_ratio/high_mean", "clip_ratio/high_max",
+    "clip_ratio/region_mean",
+)
+
+
+def rloo_stats(objective, coef_1, advantages, mask, entropies=None):
+    """TRL's RLOO micro-batch metrics: clipping per sequence (min / max over sequences), entropy per token."""
+    low = ((coef_1 < 1 - objective.epsilon) & (advantages < 0)).astype(mx.float32)
+    high = ((coef_1 > 1 + objective.epsilon_high) & (advantages > 0)).astype(mx.float32)
+    values = [mask.sum(-1).mean(), low.mean(), low.min(), high.mean(), high.max(), mx.maximum(low, high).mean()]
+    if entropies is not None:
+        values.append((entropies * mask).sum() / mx.maximum(mask.sum(), mx.array(1.0)))
+    return mx.stop_gradient(mx.stack([*values, mx.array(1.0)]).astype(mx.float32))
+
+
+def make_rloo_loss_fn(objective, *, scorer=None, report_logps=False, differentiated=True):
+    """RLOO's mean per-sequence loss over a GRPO micro-batch; entropy is logged on the logits path only (not CCE)."""
+    entropy = False if scorer is None else None
+    logps = grpo_logps(objective.temperature, scorer, differentiated=differentiated, entropy=entropy)
+    names = ("completion_length", *RLOO_CLIP_METRICS, *(("entropy",) if entropy is not None else ()))
+
+    def loss_fn(
+        model, batch, lengths, normalizers, advantages, kept, old=None, ref=None, cce_indices=None, weights=None,
+        prefix=None,
+    ):
+        new, entropies = logps(model, batch, lengths, cce_indices, prefix), None
+        if entropy is not None:
+            new, entropies = new
+        mask = _response_mask(_preference_ids(batch)[:, 1:], lengths) * kept[:, None].astype(mx.float32)
+        per_sequence, coef_1 = rloo_terms(objective, new, advantages, mask, old=old)
+        stats = rloo_stats(objective, coef_1, advantages, mask, entropies)
+        stats = (stats, mx.stop_gradient(new)) if report_logps else stats
+        return per_sequence.mean(), mx.array(1, dtype=mx.int32), stats
+
+    loss_fn._unsloth_supervised_tokens = _supervised_tokens
+    loss_fn._unsloth_preference_metrics = names
+    loss_fn._unsloth_preference_stats_width = len(names) + 1
+    loss_fn._unsloth_preference_report = lambda summed: {
+        name: summed[index] / summed[len(names)] for index, name in enumerate(names)
+    }
+    loss_fn._unsloth_cce_compaction = bool(getattr(scorer, "compaction", False))
+    loss_fn._unsloth_grpo_scorer = scorer
+    if scorer is not None:
+        loss_fn._unsloth_cce_backend = "runtime-cce"
+    return loss_fn
+
+
+def make_rloo_eval_fn(objective, *, scorer=None):
+    loss_fn = make_rloo_loss_fn(objective, scorer=scorer, differentiated=False)
+
+    def eval_fn(model, batch, *rest):
+        loss, _, stats = loss_fn(model, batch, *rest)
+        return loss, mx.array(_preference_ids(batch).shape[0], dtype=mx.int32), stats
+
+    eval_fn.__dict__.update(loss_fn.__dict__)
+    return eval_fn

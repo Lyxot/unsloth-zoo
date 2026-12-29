@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import itertools
 import json
 import math
 import re
@@ -6541,27 +6542,33 @@ def test_grpo_samples_through_a_vllm_engine_only_with_lora(tmp_path, monkeypatch
         assert params["stop_token_ids"] == stops and params["ignore_eos"]
 
 
-def test_grpo_trains_and_evaluates_through_the_vllm_engine(tmp_path, monkeypatch):
-    from unsloth_zoo.mlx import grpo as grpo_module, vllm_utils
-    from unsloth_zoo.mlx.trainer import MLXGRPOTrainer
+@pytest.mark.parametrize("stem", ["GRPO", "RLOO"])
+def test_grpo_trains_and_evaluates_through_the_vllm_engine(tmp_path, monkeypatch, stem):
+    from unsloth_zoo.mlx import grpo as grpo_module, trainer as mlx_trainer, vllm_utils
 
     plans = []
 
     def fake_vllm(self, visit, prompts, encoded):
-        plans.append(id(self))
+        plans.append((id(self), self._vllm_placeholders, self.sampling.top_p))
         return [grpo_module._VLLMRollout(types.SimpleNamespace(token_ids=[1, 2], logprobs=types.SimpleNamespace(
             token_ids=[1, 2], logprobs=[-1.0, -2.0])), head=0) for _ in prompts]
     monkeypatch.setattr(grpo_module.GRPOBatchPlan, "_generate_vllm", fake_vllm)
     monkeypatch.setattr(vllm_utils, "plain_lora", lambda model: True)  # the stand-in LoRA module is not mlx-lm's LoRALinear
+    monkeypatch.setattr(vllm_utils, "image_placeholders", lambda model: (9,))
     model, calls = _tiny_model(lora=True), []
     model.vllm_engine, model._unsloth_vllm_shared = object(), True
-    trainer = MLXGRPOTrainer(model, DecodingTokenizer(), _grpo_rows(), eval_dataset=_grpo_rows(2),
-                             reward_funcs=lambda completions, **_: [0.0] * len(completions),
-                             args=_grpo_config(tmp_path, max_steps=2, eval_steps=2, per_device_eval_batch_size=4))
+    common = {key: value for key, value in _generation_common(tmp_path, max_steps=2).items() if not key.startswith(("generat", "num_generation_"))}  # noqa: E501
+    SamplingParams = type("SamplingParams", (), {"__init__": lambda self, top_p=1.0: setattr(self, "_set_kwargs", {"top_p": top_p})})  # noqa: E501
+    args = {"GRPO": lambda: _grpo_config(tmp_path, vllm_sampling_params=SamplingParams(top_p=0.5), max_steps=2, eval_steps=2, per_device_eval_batch_size=4),
+            "RLOO": lambda: mlx_trainer.MLXRLOOConfig(**common, num_generations=2, max_completion_length=4, per_device_eval_batch_size=4, vllm_sampling_params=SamplingParams(top_p=0.5))}[stem]()  # noqa: E501
+    trainer = getattr(mlx_trainer, f"MLX{stem}Trainer")(model, DecodingTokenizer(), _grpo_rows(), eval_dataset=_grpo_rows(2),
+                                                        reward_funcs=lambda completions, **_: [0.0] * len(completions), args=args)  # noqa: E501
     _run_generation_trainer(trainer, monkeypatch, calls)
-    assert calls == [] and len(set(plans)) == 2
+    assert calls == [] and len(set(plans)) == 2 and {plan[1:] for plan in plans} == {((9,), 0.5)}
     logged = {name for entry in trainer.state.log_history for name in entry}
-    assert {"sampling/importance_sampling_ratio/mean", "eval_sampling/importance_sampling_ratio/mean"} <= logged
+    importance = {"sampling/importance_sampling_ratio/mean", "eval_sampling/importance_sampling_ratio/mean"}
+    assert importance & logged == (importance if stem == "GRPO" else set())
+    assert bool(getattr(trainer.args, "vllm_importance_sampling_correction", None)) == (stem == "GRPO")
 
 
 def _grpo_config(tmp_path, **overrides):
@@ -6676,7 +6683,7 @@ def test_grpo_adaptive_entropy_updates_once_per_window_and_resumes(tmp_path, mon
 
     def build():
         args = _grpo_config(
-            tmp_path, beta=0.0, save_steps=1, eval_steps=1, use_adaptive_entropy=True,
+            tmp_path, beta=0.0, save_steps=1, eval_steps=1, use_adaptive_entropy=True, entropy_coef=None,
             entropy_target=100.0, entropy_coef_delta=0.1, entropy_coef_max=0.15,
         )
         return MLXGRPOTrainer(
@@ -6796,3 +6803,127 @@ def test_the_grpo_trainer_evaluates_without_changing_its_training_run(tmp_path, 
     assert [entry["kl"] for entry in trainer.state.log_history if "kl" in entry] == [0.0] * 4 == [evaluated[f"eval_{s}_kl"] for s in "aabb"]
     assert "| a_Reward: 1.0000 | b_Reward: 1.0000" in printed and printed.count("Prompt | Completion | <lambda> | Advantage") == 4 + 4
 
+
+
+@pytest.mark.parametrize("normalize,clip,beta", [(False, None, 0.0), (True, (-1.0, 2.5), 0.05)])
+def test_rloo_advantages_loss_and_gradient_match_trl(normalize, clip, beta):
+    import numpy as np
+    import torch
+    import mlx.core as mx
+    from unsloth_zoo.mlx.grpo import GRPOBatchPlan, GRPOObjective, rloo_advantages, rloo_stats, rloo_terms
+
+    g = torch.Generator().manual_seed(0)
+    per_func, kl, weights = torch.randn(9, 2, generator=g) * 2, torch.randn(9, generator=g) * 3, torch.tensor([1.0, 0.5])
+    per_func[4] = per_func[6] = per_func[7] = float("nan")  # one unscorable sibling; a group left with one scorable row
+    per_func[1, 0] = float("nan")
+    # TRL 1.19 RLOOTrainer._generate_and_score_completions
+    rewards = (per_func * weights).nansum(1)
+    rewards[torch.isnan(per_func).all(1)] = float("nan")
+    rewards = rewards.clamp(*clip) if clip else rewards
+    rewards = rewards - beta * kl
+    grouped = rewards.view(-1, 3)
+    counts, total = (~torch.isnan(grouped)).sum(1, keepdim=True), torch.nansum(grouped, 1, keepdim=True)
+    want = rewards - ((total - grouped) / (counts - 1)).view(-1)
+    if normalize:
+        want = (want - torch.nanmean(want)) / (want[~torch.isnan(want)].std() + 1e-4)
+    want = torch.nan_to_num(want)
+    got, stats = rloo_advantages(per_func.numpy(), weights.tolist(), 3, kl=kl.numpy(), beta=beta, reward_clip_range=clip, normalize=normalize)  # noqa: E501
+    assert np.allclose(got, want.numpy(), atol=1e-5) and got[4] == got[8] == 0 and got[3] != 0
+    raw = (per_func * weights).nansum(1)[~torch.isnan(per_func).all(1)]
+    assert stats["reward"] == pytest.approx(raw.mean().item(), rel=1e-5) and stats["reward_std"] == pytest.approx(raw.std().item(), rel=1e-5)  # noqa: E501
+    unscorable = rloo_advantages(np.full((2, 1), np.nan, np.float32), [1.0], 2)[1]
+    plan = types.SimpleNamespace(_metrics={"reward": [1.0, unscorable["reward"], 3.0], "reward_std": [unscorable["reward_std"]]})  # noqa: E501
+    pooled = GRPOBatchPlan.pop_metrics(plan)
+    assert pooled["reward"] == 2.0 and math.isnan(pooled["reward_std"])
+    # TRL's _compute_loss with CUDA Unsloth's ratio cap; rows 0 and 1 overflow float32, row 2 is masked.
+    new = torch.randn(9, 5, generator=g) * 0.3 - 2
+    old = new + 0.4 * torch.randn(9, 5, generator=g)
+    old[:2] -= 40  # row 1's advantage is made positive below
+    mask = (torch.rand(9, 5, generator=g) > 0.3).float()
+    mask[2] = 0
+    advantages = want.clone()
+    advantages[0], advantages[1] = -abs(advantages[0]) - 0.5, abs(advantages[1]) + 0.5
+    leaf = new.clone().requires_grad_()
+    log_ratio = (leaf * mask).sum(1) - (old * mask).sum(1)
+    cap = torch.where(advantages > 0, torch.tensor(0.28).log1p(), torch.tensor(44.361419677734375))
+    coef_1 = torch.exp(torch.minimum(log_ratio, cap))
+    loss = -torch.min(coef_1 * advantages, coef_1.clamp(0.8, 1.28) * advantages).mean()
+    loss.backward()
+    objective = GRPOObjective("grpo", 0.0, 0.2, 0.28)
+    as_mx = lambda t: mx.array(t.detach().numpy())  # noqa: E731
+    A, M, O = as_mx(advantages), as_mx(mask), as_mx(old)
+    mean = lambda values: rloo_terms(objective, values, A, M, old=O)[0].mean()  # noqa: E731
+    assert mean(as_mx(new)).item() == pytest.approx(loss.item(), rel=1e-5) and math.isfinite(loss.item())
+    assert np.allclose(np.array(mx.grad(mean)(as_mx(new))), leaf.grad.numpy(), rtol=1e-4, atol=1e-6)
+    ratio = np.array(rloo_terms(objective, as_mx(new), A, M, old=O)[1])[1:]  # uncapped, for the clip metrics
+    assert np.allclose(ratio, log_ratio[1:].exp().detach().numpy(), rtol=1e-4) and ratio[0] > 1.28
+    # TRL's metrics: clipping per sequence, low_min / high_max over the micro-batch's sequences; entropy per token.
+    full = torch.exp(log_ratio.detach())
+    low, high = ((full < 0.8) & (advantages < 0)).float(), ((full > 1.28) & (advantages > 0)).float()
+    entropies = torch.rand(9, 5, generator=g)
+    want_stats = [mask.sum(1).mean(), low.mean(), low.min(), high.mean(), high.max(), torch.maximum(low, high).mean(), (entropies * mask).sum() / mask.sum(), 1.0]  # noqa: E501
+    got = rloo_stats(objective, rloo_terms(objective, as_mx(new), A, M, old=O)[1], A, M, as_mx(entropies))
+    assert np.allclose(np.array(got), [float(v) for v in want_stats], rtol=1e-5) and float(high.max()) == 1.0
+    # Old log-probs a first pass has not kept yet are the step's own: a ratio of exactly 1.
+    unknown, known = (rloo_terms(objective, as_mx(new), A, M, old=(O, mx.array(flag)))[1] for flag in (False, True))
+    assert np.allclose(np.array(unknown), 1.0) and np.allclose(np.array(known), np.array(rloo_terms(objective, as_mx(new), A, M, old=O)[1]))  # noqa: E501
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_rloo_plan_penalizes_each_reward_by_its_completions_kl(monkeypatch, masked):
+    import numpy as np
+    import mlx.core as mx
+    from functools import partial
+    from unsloth_zoo.mlx import generate as generate_module
+    from unsloth_zoo.mlx.grpo import GRPOSampling, create_grpo_batch_plan, RLOOBatchPlan, rloo_advantages
+
+    sizes, rewards = (4, 17, 30, 43), [0.0, 1.0, 3.0, 1.0]
+    model = type("Model", (), {"__call__": lambda self, ids: ids.astype(mx.float32)[..., None] * mx.arange(16).astype(mx.float32) * 0.01})()  # noqa: E501
+    reference = types.SimpleNamespace(forward=lambda model, batch, lengths, *, response_scorer: response_scorer(model, batch, lengths) - 0.1)  # noqa: E501
+    monkeypatch.setattr(generate_module, "generate_batch", lambda model, tokenizer, requests, defaults=None: [types.SimpleNamespace(token_ids=[3 + row] * sizes[row], finish_reason="length", capped=row != 2) for row in range(len(requests))])  # noqa: E501
+    plan = create_grpo_batch_plan(
+        [{"prompt": "a" * n} for n in (130, 170)], DecodingTokenizer(), num_generations=2, batch_size=2,
+        steps_per_generation=2, num_iterations=1, grad_accum=2, sampling=GRPOSampling(max_tokens=60),
+        max_seq_length=256, shuffle=False, num_batches=2, plan_class=partial(RLOOBatchPlan, beta=0.5),
+        mask_truncated_completions=masked,
+    )
+    plan.bind(model, [lambda completion_ids, **_: rewards], reference_policy=reference, trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))  # noqa: E501
+    # Policy minus reference is 0.1 at every position, so each KL counts completion tokens only; masking leaves
+    # the one a vLLM stop string ended.
+    kl = 0.1 * np.array(sizes) * [not masked or row == 2 for row in range(4)]
+    want = dict(zip(sizes, rloo_advantages(np.array(rewards)[:, None], [1.0], 2, kl=kl, beta=0.5)[0]))
+    got = {int(end - start): float(a) for batch in (plan[0], plan[1]) for (start, end), a in zip(np.array(batch[1]), np.array(batch[3]))}  # noqa: E501
+    assert got == pytest.approx(want, abs=1e-5) and plan.pop_metrics()["kl"] == pytest.approx(0.1, rel=1e-5)
+
+
+@pytest.mark.parametrize("beta", [0.0, 0.05])
+def test_the_rloo_trainer_trains_with_its_own_loss_and_plan(tmp_path, monkeypatch, beta):
+    from unsloth_zoo.mlx.grpo import grpo_prefix_grouping, RLOOBatchPlan, make_rloo_loss_fn
+    from unsloth_zoo.mlx.trainer import MLXRLOOConfig, MLXRLOOTrainer
+
+    [monkeypatch.setenv(f"UNSLOTH_GRPO_{name}", value) for name, value in (("KL_CAP", "x"), ("ROLLOUT_LOGPROBS_AS_OLD", "1"), ("LOSS_AGGREGATION", "prompt"), ("PREFIX_GROUPER", "1"))]  # GRPO's loss settings never reach this trainer  # noqa: E501
+    common = {key: value for key, value in _generation_common(tmp_path, max_steps=2, num_generations=2, max_completion_length=4).items() if not key.startswith(("generat", "num_generation_", "eval_steps"))}  # noqa: E501
+    with pytest.raises(ValueError, match=r"RLOO does not support entropy_coef=0.1, scale_rewards='batch'\.$"):  # k3 of no KL
+        MLXRLOOConfig(**common, scale_rewards="batch", entropy_coef=0.1, delta=None, loss_aggregation="token", unsloth_sampler_kl_estimator="k3")  # noqa: E501
+    scores = itertools.count() if beta else itertools.repeat(0)  # tied rewards still report entropy
+    trainer = MLXRLOOTrainer(_tiny_model(lora=True), DecodingTokenizer(), _grpo_rows(), eval_dataset=_grpo_rows()[:2], reward_funcs=lambda completions, **_: [float(next(scores)) for _ in completions], args=MLXRLOOConfig(**common, beta=beta, per_device_eval_batch_size=2, eval_steps=2))  # noqa: E501
+    assert dataclasses.replace(trainer.args, steps_per_generation=None).beta == beta  # nor its refusals the resolved values
+    assert grpo_prefix_grouping(MLXRLOOConfig(**common, loss_type="bnpo", prefix_grouper=True), objective=trainer._objective(trainer.args))  # noqa: E501
+    ran, advantaged = [], []
+
+    def counted(*args, **kwargs):
+        loss_fn = make_rloo_loss_fn(*args, **kwargs)
+        run = lambda *a, **k: ran.append(kwargs.get("differentiated", True)) or loss_fn(*a, **k)  # noqa: E731
+        run.__dict__.update(loss_fn.__dict__)
+        return run
+
+    for module in ("grpo", "trainer"):  # evaluation and training build it from their own module
+        monkeypatch.setattr(f"unsloth_zoo.mlx.{module}.make_rloo_loss_fn", counted)
+    monkeypatch.setattr(RLOOBatchPlan, "_advantages", lambda self, *a, f=RLOOBatchPlan._advantages: advantaged.append(self.beta) or f(self, *a))  # noqa: E501
+    assert _run_generation_trainer(trainer, monkeypatch, [])["train_steps"] == 2
+    assert {True, False} <= set(ran) and set(advantaged) == {beta}  # training and evaluation losses ran
+    assert any("eval_loss" in entry for entry in trainer.state.log_history)
+    assert trainer._preference_reference_provenance["objective"] == "rloo"
+    assert any("kl" in entry for entry in trainer.state.log_history) == (beta != 0)
+    logged = next(entry for entry in trainer.state.log_history if "clip_ratio/high_max" in entry)
+    assert logged["entropy"] > 0 and "clip_ratio/low_min" in logged  # TRL's RLOO metrics, on the logits path
