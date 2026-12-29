@@ -29,7 +29,7 @@ from . import generate as generate_module
 from .generate import GenerationDefaults, GenerationRequest, SamplingParams
 from .preference import (
     PromptVideo, _answer_cross_attention, _bind_prompt_media, _chat_template, _follows_prompt_layout,
-    _generation_media, _make_preference_cce_scorer, _prompt_audio, _prompt_inputs, _preference_ids,
+    _generation_media, _log_sigmoid, _make_preference_cce_scorer, _prompt_audio, _prompt_inputs, _preference_ids,
     _prepare_scoring_batch, _prompt_has_part, _require_text_turns, _supports_joint_media,
     _preference_logits, _reference_scorer, _response_mask, _supervised_tokens, _vision_media_items, shared_prompt_rung,
 )
@@ -793,14 +793,14 @@ def _reward_callbacks(func, callbacks):
 
 def calculate_rewards(
     reward_funcs, rows, *, prompts, completions, completion_ids, trainer_state,
-    log_extra=None, log_metric=None, media=None,
+    log_extra=None, log_metric=None, media=None, excluded=("prompt", "completion", "completion_ids"),
 ):
     """(len(rows), len(reward_funcs)) float32 rewards, NaN where a function returned None; functions are called as TRL calls them."""
     rewards = np.full((len(rows), len(reward_funcs)), np.nan, dtype=np.float32)
     if not reward_funcs:
         return rewards
     columns = dict.fromkeys(
-        key for row in rows for key in row if key not in ("prompt", "completion", "completion_ids")
+        key for row in rows for key in row if key not in excluded
     )
     kwargs = {key: [row.get(key) for row in rows] for key in columns}
     kwargs["trainer_state"] = trainer_state
@@ -2005,7 +2005,7 @@ class GRPOBatchPlan:
         chunk = self._schedule[self._generation_start(index) % len(self._schedule)]
         if self._npr is not None:
             chunk = self._npr_extremes
-        low = self._width(min(len(self._prompt_ids[prompt]) for prompt in chunk) + 1)
+        low = self._width(min(self._scored_prompt_length(prompt) for prompt in chunk) + 1)
         high = self._width(max(
             len(self._prompt_ids[prompt]) + self._max_tokens[prompt] for prompt in chunk
         ))
@@ -2212,7 +2212,7 @@ class GRPOBatchPlan:
         return [features.get(prompts[row]) for row in order]
 
     def configure_cce_compaction(self, enabled=True):
-        self._cce_bounds = (min(map(len, self._prompt_ids)), max(self._max_tokens)) if enabled else None
+        self._cce_bounds = (min(map(self._scored_prompt_length, range(len(self._prompt_ids)))), max(self._max_tokens)) if enabled else None
 
     def prepare_cce_batch(self, index, batch):
         """Every fetch, an eager refetch included, already carries the indices old and reference log-probs were scored with."""
@@ -2496,7 +2496,8 @@ class GRPOBatchPlan:
         extra, logged = {}, {}
         rewards = calculate_rewards(
             self._reward_funcs, rows, prompts=reward_prompts, completions=completions,
-            completion_ids=completion_ids, trainer_state=self._trainer_state,
+            completion_ids=self._reward_ids(completion_ids, results), trainer_state=self._trainer_state,
+            excluded=self.reward_excluded_columns,
             media=media,
             log_extra=lambda column, values: extra.setdefault(column, []).extend(values),
             log_metric=lambda name, value: logged.setdefault(name, []).append(float(value)),
@@ -2568,6 +2569,7 @@ class GRPOBatchPlan:
         prompt_lengths = prompt_lengths[order]
         media = [encoded[prompts[row]][1:3] for row in order] if encoded else None
         eager = eager or any(_vlm_batch_carries_audio(inputs) for *_, inputs in encoded.values())
+        sequences, prompt_lengths = self._scored_sequences(sequences, prompt_lengths, media)
         self._features = self._shared_image_features(prompts, encoded, order)
         if self._families is not None:
             # A family that left its survey trains eagerly, so its old and reference log-probs are scored eagerly too.
@@ -2682,6 +2684,18 @@ class GRPOBatchPlan:
             rows.append((np.concatenate([np.full((pad, ids.shape[1]), -1, np.int32), ids.astype(np.int32)]),
                          np.concatenate([np.zeros((pad, ids.shape[1]), np.float32), logps.astype(np.float32)])))
         return rows
+
+    def _scored_sequences(self, sequences, prompt_lengths, media):
+        return sequences, prompt_lengths
+
+    def _scored_prompt_length(self, prompt):
+        """A lower bound on the prompt's length in _scored_sequences' rows."""
+        return len(self._prompt_ids[prompt])
+
+    reward_excluded_columns = ("prompt", "completion", "completion_ids")
+
+    def _reward_ids(self, completion_ids, results):
+        return completion_ids
 
     def _advantages(self, rewards, truncated):
         return group_advantages(rewards, self._reward_weights, self.num_generations, self.scale_rewards)
@@ -4140,3 +4154,150 @@ def make_rloo_eval_fn(objective, *, scorer=None):
 
     eval_fn.__dict__.update(loss_fn.__dict__)
     return eval_fn
+
+
+ONLINE_DPO_LOSS_TYPES = ("sigmoid", "ipo")
+
+ONLINE_DPO_METRICS = (
+    "rewards/chosen", "rewards/rejected", "rewards/margins", "rewards/accuracies",
+    "logps/chosen", "logps/rejected", "objective/kl", "objective/entropy", "objective/non_score_reward",
+)
+
+# TRL renders conversations for a judge with this instead of the model's chat template.
+SIMPLE_CHAT_TEMPLATE = (
+    "{% for message in messages %}{{message['role'].capitalize() + ': ' + message['content'] + '\n\n'}}{% endfor %}"
+    "{% if add_generation_prompt %}{{ 'Assistant:' }}{% endif %}"
+)
+
+
+class OnlineDPOBatchPlan(GRPOBatchPlan):
+    """Rows stay in generation order, so a prompt's two completions share a micro-batch; +1 marks the chosen one."""
+
+    reward_excluded_columns = ("prompt", "completion_ids")  # TRL hands Online DPO rewards a reference completion
+
+    def _reward_ids(self, completion_ids, results):
+        declared = _eos_ids(_config_get(getattr(self._model, "config", None), "eos_token_id"))
+        if not declared:
+            declared = _eos_ids(_config_get(getattr(self._model, "_config", None), "eos_token_id"))
+        eos = declared[0] if self._tokenizer.eos_token_id in declared else self._tokenizer.eos_token_id
+        return [
+            [*ids, eos] if ids and ids[-1] not in self.stop_ids and not getattr(result, "capped", True) else ids
+            for ids, result in zip(completion_ids, results)
+        ]
+
+    def __init__(self, *args, missing_eos_penalty=None, judged=False, max_length=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.missing_eos_penalty = missing_eos_penalty
+        self.judged = judged
+        self.max_length = max_length
+
+    def _shuffled(self, visit, rows):
+        return np.arange(rows)
+
+    def _scored_sequences(self, sequences, prompt_lengths, media):
+        """TRL's cut: each row keeps its last max_length - (micro-batch's longest completion) prompt tokens; images whole."""
+        if self.max_length is None or media is not None:
+            return sequences, prompt_lengths
+        sequences, prompt_lengths = list(sequences), np.array(prompt_lengths)
+        for start in range(0, len(sequences), self.batch_size):
+            rows = range(start, min(start + self.batch_size, len(sequences)))
+            room = max(self.max_length - max(len(sequences[row]) - prompt_lengths[row] for row in rows), 1)
+            for row in rows:
+                cut = max(int(prompt_lengths[row]) - room, 0)
+                sequences[row], prompt_lengths[row] = sequences[row][cut:], prompt_lengths[row] - cut
+        return sequences, prompt_lengths
+
+    def _scored_prompt_length(self, prompt):
+        length = len(self._prompt_ids[prompt])
+        return length if self.max_length is None else min(length, max(self.max_length - self._max_tokens[prompt], 1))
+
+    def _warn_truncation(self, rate):
+        pass  # GRPO's only, as in CUDA Unsloth
+
+    def _advantages(self, rewards, truncated):
+        rewards = np.nansum(rewards * np.asarray(self._reward_weights, dtype=np.float32)[None, :], axis=1)
+        if self.missing_eos_penalty is not None:
+            rewards = rewards - np.float32(self.missing_eos_penalty) * truncated
+        first, second = rewards[0::2], rewards[1::2]
+        signs = np.where(first >= second, 1.0, -1.0).astype(np.float32)
+        margin = np.where(first >= second, first - second, second - first)
+        stats = {"val/contain_eos_token": float(1 - truncated.mean())}
+        if not self.judged:  # a judge's 1/0 picks are not scores
+            stats.update({"objective/scores": float(rewards.mean()), "objective/scores_margin": float(margin.mean())})
+        return np.stack([signs, -signs], axis=1).reshape(-1), stats
+
+
+def judge_reward(judge):
+    """A pairwise judge as a reward function over consecutive completion pairs: 1 for its pick, 0 for the other."""
+    import jinja2
+
+    template = jinja2.Environment().from_string(SIMPLE_CHAT_TEMPLATE)
+
+    def text(content):  # a vision prompt's messages hold image and text parts
+        if isinstance(content, str):
+            return content
+        return "".join(part.get("text", "") for part in content if part.get("type") == "text")
+
+    def render(messages):
+        if not _is_conversational_prompt(messages):
+            return messages
+        return template.render(messages=[{**message, "content": text(message["content"])} for message in messages])
+
+    def reward(prompts, completions, **_):
+        texts = [render(completion) for completion in completions]
+        ranks = judge.judge([render(prompt) for prompt in prompts[0::2]], list(zip(texts[0::2], texts[1::2])))
+        return [float(value) for rank in ranks for value in ((1, 0) if rank == 0 else (0, 1))]
+
+    reward.__name__ = type(judge).__name__
+    return reward
+
+
+def _pairs(values, signs):
+    """Each pair's (chosen, rejected) values."""
+    return (values * (signs > 0)).reshape(-1, 2).sum(-1), (values * (signs < 0)).reshape(-1, 2).sum(-1)
+
+
+def make_online_dpo_loss_fn(beta, loss_type, *, scorer=None, differentiated=True):
+    """TRL's Online DPO loss over a micro-batch of completion pairs, scored on raw logits; the mean over pairs."""
+    logps = grpo_logps(1.0, scorer, differentiated=differentiated)
+
+    def loss_fn(
+        model, batch, lengths, normalizers, advantages, kept, old=None, ref=None, cce_indices=None, weights=None,
+        prefix=None,
+    ):
+        mask = _response_mask(_preference_ids(batch)[:, 1:], lengths)
+        sequence = (logps(model, batch, lengths, cce_indices, prefix) * mask).sum(-1)
+        reference = (ref * mask).sum(-1)
+        chosen, rejected = _pairs(sequence, advantages)
+        ref_chosen, ref_rejected = _pairs(reference, advantages)
+        logits = (chosen - rejected) - (ref_chosen - ref_rejected)
+        if loss_type == "sigmoid":
+            losses = -_log_sigmoid(beta * logits)
+        else:
+            losses = (logits - 1 / (2 * beta)) ** 2
+        chosen_reward = beta * mx.stop_gradient(chosen - ref_chosen)
+        rejected_reward = beta * mx.stop_gradient(rejected - ref_rejected)
+        kl = mx.stop_gradient(sequence - reference)
+        stats = mx.stack([
+            chosen_reward.mean(), rejected_reward.mean(), (chosen_reward - rejected_reward).mean(),
+            (chosen_reward > rejected_reward).astype(mx.float32).mean(),
+            mx.stop_gradient(chosen).mean(), mx.stop_gradient(rejected).mean(), kl.mean(),
+            -mx.stop_gradient(sequence).mean(), -beta * kl.mean(), mx.array(1.0),
+        ]).astype(mx.float32)
+        # An evaluation weighs each batch by its pairs; training averages micro-steps alike.
+        weight = losses.shape[0] if not differentiated else 1
+        return losses.mean(), mx.array(weight, dtype=mx.int32), stats
+
+    def report(summed):
+        count = summed[len(ONLINE_DPO_METRICS)]
+        return {**{name: summed[i] / count for i, name in enumerate(ONLINE_DPO_METRICS)}, "beta": beta}
+
+    loss_fn._unsloth_supervised_tokens = _supervised_tokens
+    loss_fn._unsloth_preference_metrics = ONLINE_DPO_METRICS
+    loss_fn._unsloth_preference_stats_width = len(ONLINE_DPO_METRICS) + 1
+    loss_fn._unsloth_preference_report = report
+    loss_fn._unsloth_cce_compaction = bool(getattr(scorer, "compaction", False))
+    loss_fn._unsloth_grpo_scorer = scorer
+    if scorer is not None:
+        loss_fn._unsloth_cce_backend = "runtime-cce"
+    return loss_fn

@@ -673,6 +673,10 @@ from .grpo import (
     make_rloo_eval_fn,
     make_rloo_loss_fn,
     refuse_grpo_options,
+    ONLINE_DPO_LOSS_TYPES,
+    OnlineDPOBatchPlan,
+    judge_reward,
+    make_online_dpo_loss_fn,
 )
 from .compile import (
     build_compile_policy,
@@ -1834,6 +1838,8 @@ class MLXTrainingConfig:
             "shared_prompt_min_token_ratio",
             "normalize_advantages",
             "reward_clip_range",
+            "missing_eos_penalty",
+            "reward_model_path",
             "unsloth_distillation_coef",
             "unsloth_distillation_teacher",
             "unsloth_distillation_terminal_tokens",
@@ -2071,6 +2077,62 @@ class MLXRLOOConfig(MLXGRPOConfig):
         refuse_grpo_options("RLOO", kwargs, GRPO_LOSS_OPTIONS)
         super().__init__(*args, **kwargs)
         GRPOObjective(loss_type=self.loss_type)  # checks the name
+
+
+@dataclass(init=False)
+class MLXOnlineDPOConfig(MLXTrainingConfig):
+    """TRL's OnlineDPOConfig; per_device_train_batch_size counts prompts, each sampled twice. Prompts are sampled one
+    optimizer step at a time, so an epoch's last partial step is dropped, as for GRPO."""
+
+    trains_grpo_loss = False
+    reward_model_path: str | None = field(default=None, kw_only=True)
+    max_new_tokens: int = field(default=64, kw_only=True)
+    max_length: int = field(default=512, kw_only=True)
+    temperature: float = field(default=0.9, kw_only=True)
+    top_p: float = field(default=1.0, kw_only=True)
+    top_k: int | None = field(default=0, kw_only=True)
+    min_p: float | None = field(default=None, kw_only=True)
+    repetition_penalty: float = field(default=1.0, kw_only=True)
+    generation_kwargs: dict | None = field(default=None, kw_only=True)
+    missing_eos_penalty: float | None = field(default=None, kw_only=True)
+    beta: list[float] = field(default_factory=lambda: [0.1], kw_only=True)
+    loss_type: str = "sigmoid"
+    disable_dropout: bool = field(default=True, kw_only=True)
+    use_vllm: bool = field(default=False, kw_only=True)
+    reward_weights: list[float] | None = field(default=None, kw_only=True)
+    model_init_kwargs: dict | str | None = field(default=None, kw_only=True)
+    trust_remote_code: bool = field(default=False, kw_only=True)
+    chat_template_kwargs: dict | str | None = field(default=None, kw_only=True)
+    vllm_sampling_params: object = field(default=None, kw_only=True)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for name in ("model_init_kwargs", "chat_template_kwargs"):
+            if isinstance(value := getattr(self, name), str):
+                setattr(self, name, json.loads(value))
+        if isinstance(self.beta, (list, tuple)):
+            if len(self.beta) != 1:
+                raise ValueError(
+                    "Unsloth MLX Online DPO: a per-epoch beta list is not supported; pass one beta."
+                )
+            self.beta = self.beta[0]
+        self.beta = float(self.beta)
+        if self.loss_type not in ONLINE_DPO_LOSS_TYPES:
+            raise ValueError(
+                f"Unsloth MLX Online DPO: loss_type must be one of {', '.join(ONLINE_DPO_LOSS_TYPES)}, "
+                f"got {self.loss_type!r}."
+            )
+        if not 0 < self.temperature < 10:
+            raise ValueError(f"Unsloth MLX Online DPO: temperature={self.temperature} must lie between 0 and 10.")
+        # What the GRPO trainer reads outside the plan options below.
+        self.sync_ref_model = False
+        self.log_completions = False
+        self.num_completions_to_print = None
+        grpo_sampling(self)
+
+    @property
+    def max_completion_length(self):  # GRPO's name, read live so a later max_new_tokens edit reaches the rollout
+        return self.max_new_tokens
 
 
 @dataclass(init=False)
@@ -4833,6 +4895,9 @@ class MLXTrainer:
             distributed_pad_mode="empty",
         )
 
+    def _derived_metrics(self, logs):
+        return {}
+
     def _evaluate(self, eval_batches, loss_fn, is_vlm=False):
         """Returns (avg_loss, perplexity); perplexity is None for a preference objective."""
         self.model.eval()
@@ -4865,6 +4930,8 @@ class MLXTrainer:
                         loss_fn, stats.tolist(),
                     ).items():
                         metrics[f"{prefix}{name}"] = metric
+                scope = {name[len(prefix):]: metric for name, metric in metrics.items() if name.startswith(prefix)}
+                metrics.update((f"{prefix}{name}", metric) for name, metric in self._derived_metrics(scope).items())
                 return value
 
             if isinstance(eval_batches, dict):
@@ -6448,7 +6515,7 @@ class MLXTrainer:
         if preference_kind == "grpo":
             batches.bind(
                 model, self.reward_funcs, trainer_state=self.state,
-                reward_weights=args.reward_weights, reference_policy=_sampling_reference,
+                reward_weights=self._grpo_reward_weights(args), reference_policy=_sampling_reference,
                 rollout_context=_training_patches_paused,
                 keep_completions=bool(args.log_completions),
                 scorer=loss_fn._unsloth_grpo_scorer,
@@ -7169,7 +7236,7 @@ class MLXTrainer:
                         plan = self._create_grpo_eval_plan(eval_dataset, eval_batch_size, batches)
                         plan.bind(
                             model, self.reward_funcs, trainer_state=self.state,
-                            reward_weights=args.reward_weights,
+                            reward_weights=self._grpo_reward_weights(args),
                             reference_policy=_sampling_reference,
                             rollout_context=_training_patches_paused,
                             keep_completions=bool(args.log_completions),
@@ -7567,6 +7634,7 @@ class MLXTrainer:
                     logs["entropy_coef"] = adaptive.coefficient
                 batches.warn_rollout_mismatch(logs)
                 logs.update(batches.pop_metrics())
+                logs.update(self._derived_metrics(logs))
                 if args.log_completions and batches.completions is not None:
                     _main_print(format_completions(
                         batches.completions, current_step, args.num_completions_to_print,
@@ -7746,7 +7814,7 @@ class MLXTrainer:
                 _rewards = " | ".join(
                     f"{key[len('eval_'):-len('reward')]}Reward: {value:.4f}"
                     for key, value in (self._last_eval_metrics or {}).items()
-                    if key.startswith("eval_") and key.endswith("reward")
+                    if key.startswith("eval_") and key.endswith("reward") and not key.endswith("objective/non_score_reward")
                 )
                 _main_print(
                     f"  Eval  {current_step}/{total_steps} | "
@@ -9768,17 +9836,12 @@ class MLXGRPOTrainer(MLXTrainer):
             raise ValueError("Unsloth MLX GRPO: reward_funcs needs at least one reward function.")
         self._grpo_teacher_model = self._grpo_distillation_teacher(args, teacher_model)
         self._grpo_terminal_ids = grpo_distillation_terminal_ids(args, self.tokenizer)
-        eval_batch_size = args.per_device_eval_batch_size or args.per_device_train_batch_size
-        generations = args.num_generations_eval or args.num_generations
-        if self.eval_dataset is not None and eval_batch_size % generations:
+        if self.eval_dataset is not None:
+            self._check_grpo_eval_batch(args)
+        weights = self._grpo_reward_weights(args)
+        if weights is not None and len(weights) != len(self.reward_funcs):
             raise ValueError(
-                f"Unsloth MLX GRPO: per_device_eval_batch_size={eval_batch_size} must be "
-                f"divisible by the {generations} generations evaluation samples per prompt "
-                "(num_generations_eval, else num_generations), so each evaluation batch holds whole groups."
-            )
-        if args.reward_weights is not None and len(args.reward_weights) != len(self.reward_funcs):
-            raise ValueError(
-                f"Unsloth MLX GRPO: {len(args.reward_weights)} reward_weights for "
+                f"Unsloth MLX GRPO: {len(weights)} reward_weights for "
                 f"{len(self.reward_funcs)} reward functions."
             )
         # The vLLM engine samples rollouts only for plain LoRA on an engine sharing the trained base.
@@ -9810,6 +9873,19 @@ class MLXGRPOTrainer(MLXTrainer):
 
     def _uses_reference(self, args):
         return float(args.beta) != 0.0
+
+    def _grpo_reward_weights(self, args):
+        return args.reward_weights
+
+    def _check_grpo_eval_batch(self, args):
+        eval_batch_size = args.per_device_eval_batch_size or args.per_device_train_batch_size
+        generations = args.num_generations_eval or args.num_generations
+        if eval_batch_size % generations:
+            raise ValueError(
+                f"Unsloth MLX GRPO: per_device_eval_batch_size={eval_batch_size} must be "
+                f"divisible by the {generations} generations evaluation samples per prompt "
+                "(num_generations_eval, else num_generations), so each evaluation batch holds whole groups."
+            )
 
     def _grpo_distillation_teacher(self, args, teacher_model):
         """Validate the on-policy distillation options; returns the separate teacher, None for the adapter-off base."""
@@ -10055,6 +10131,84 @@ class MLXRLOOTrainer(MLXGRPOTrainer):
             mask_truncated_completions=args.mask_truncated_completions, max_prompt_length=args.max_prompt_length,
             chat_template_kwargs=args.chat_template_kwargs,
             seed=args.seed, plan_class=self._rloo_plan_class(args), **self._grpo_vision_options(),
+        )
+
+
+class MLXOnlineDPOTrainer(MLXGRPOTrainer):
+    """MLX Online DPO trainer matching TRL's OnlineDPOTrainer: two samples per prompt from the current policy, ranked by
+    reward_funcs (functions, reward models or reward_model_path) or a pairwise judge; the reference is ref_model, the
+    adapters-disabled model or the starting weights."""
+
+    reward_model_class = _ProcessorRewardModel
+    config_class = MLXOnlineDPOConfig
+    checkpoint_objective = "online_dpo"
+
+    def __init__(
+        self, *args, ref_model=None, reward_funcs=None, judge=None, reward_processing_classes=None,
+        reward_model=None, reward_processing_class=None, **kwargs,
+    ):
+        self.ref_model = ref_model
+        self.judge = judge
+        if reward_funcs is None:
+            reward_funcs = reward_model
+        if reward_processing_classes is None:
+            reward_processing_classes = reward_processing_class
+        if judge is not None:
+            if reward_funcs is not None:
+                warnings.warn("Unsloth MLX Online DPO: both a judge and reward functions were given; using the judge.")
+            reward_funcs, reward_processing_classes = [judge_reward(judge)], None
+        if reward_funcs is None:
+            config = kwargs.get("args") or next((a for a in args if isinstance(a, MLXOnlineDPOConfig)), None)
+            path = getattr(config, "reward_model_path", None)
+            if path is None:
+                raise ValueError("Unsloth MLX Online DPO: pass reward_funcs, a judge or reward_model_path.")
+            reward_funcs = path
+        super().__init__(
+            *args, reward_funcs=reward_funcs, reward_processing_classes=reward_processing_classes, **kwargs,
+        )
+
+    def _uses_reference(self, args):
+        return True
+
+    def _derived_metrics(self, logs):
+        # TRL's rlhf_reward is the per-row mean of score plus non-score reward, so the sum of their means.
+        if "objective/scores" in logs and "objective/non_score_reward" in logs:
+            return {"objective/rlhf_reward": logs["objective/scores"] + logs["objective/non_score_reward"]}
+        return {}
+
+    def _grpo_reward_weights(self, args):
+        return None if self.judge is not None else args.reward_weights  # a judge ignores them, as in TRL
+
+    def _check_grpo_eval_batch(self, args):
+        pass  # each prompt brings both of its completions
+
+    def _grpo_loss_fns(self, model, args, plan):
+        scorer = _make_preference_cce_scorer(model, temperature=1.0) if args.use_cce else None
+        loss_fn = make_online_dpo_loss_fn(args.beta, args.loss_type, scorer=scorer)
+        eval_loss = make_online_dpo_loss_fn(args.beta, args.loss_type, scorer=scorer, differentiated=False)
+        return loss_fn, eval_loss, f"Online DPO loss (beta={args.beta}, loss_type={args.loss_type})"
+
+    def _plan_class(self, args):
+        return partial(
+            OnlineDPOBatchPlan, missing_eos_penalty=None if self.judge is not None else args.missing_eos_penalty,
+            judged=self.judge is not None, max_length=args.max_length,
+        )
+
+    def _grpo_plan_options(self, args):
+        return dict(
+            num_generations=2, batch_size=2 * args.per_device_train_batch_size,
+            steps_per_generation=args.gradient_accumulation_steps, num_iterations=1,
+            grad_accum=args.gradient_accumulation_steps, **self._grpo_sampling_options(args), score_temperature=1.0,
+            max_seq_length=args.max_seq_length, with_reference=True, seed=args.seed,
+            plan_class=self._plan_class(args), chat_template_kwargs=args.chat_template_kwargs, **self._grpo_vision_options(),
+        )
+
+    def _create_grpo_eval_plan(self, dataset, batch_size, train_plan):
+        args = self.args
+        return create_grpo_eval_plan(
+            dataset, self.tokenizer, num_generations=2, batch_size=2 * batch_size, **self._grpo_sampling_options(args),
+            score_temperature=1.0, max_seq_length=args.max_seq_length, with_reference=True, seed=args.seed,
+            plan_class=self._plan_class(args), chat_template_kwargs=args.chat_template_kwargs, **self._grpo_vision_options(),
         )
 
 
